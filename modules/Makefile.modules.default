@@ -1,0 +1,19 @@
+MODULE_CFLAGS += -I../../src/
+ML_MODULES_STATIC ?=
+ML_MODULES_DYNAMIC ?= \
+	raw_rec \
+	mj_rec \
+	mlv_play \
+	mlv_rec \
+	file_man \
+	pic_view \
+	dual_iso \
+	silent \
+	autoexpo \
+	arkanoid \
+	deflick \
+	lua \
+	bench \
+	selftest \
+	adv_int \
+	edmac \
