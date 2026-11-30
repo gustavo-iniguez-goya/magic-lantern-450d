@@ -1,0 +1,160 @@
+
+/home/$HOME/work/ROM1.BIN:     file format binary
+
+
+Disassembly of section .data:
+
+ffc3e1bc <.data+0x43e1bc>:
+ffc3e1bc:	e92d41f0 	push	{r4, r5, r6, r7, r8, lr}
+ffc3e1c0:	e59f820c 	ldr	r8, [pc, #524]	; 0xffc3e3d4
+ffc3e1c4:	e5982000 	ldr	r2, [r8]
+ffc3e1c8:	e24dd008 	sub	sp, sp, #8
+ffc3e1cc:	e3a0c0bd 	mov	ip, #189	; 0xbd
+ffc3e1d0:	e5923000 	ldr	r3, [r2]
+ffc3e1d4:	e3a01002 	mov	r1, #2
+ffc3e1d8:	e59f21f8 	ldr	r2, [pc, #504]	; 0xffc3e3d8
+ffc3e1dc:	e3a00000 	mov	r0, #0
+ffc3e1e0:	e58dc000 	str	ip, [sp]
+ffc3e1e4:	eb03251a 	bl	0xffd07654
+ffc3e1e8:	e5983000 	ldr	r3, [r8]
+ffc3e1ec:	e5930014 	ldr	r0, [r3, #20]
+ffc3e1f0:	eb0314d4 	bl	0xffd03548
+ffc3e1f4:	eb0313ee 	bl	0xffd031b4
+ffc3e1f8:	e5982000 	ldr	r2, [r8]
+ffc3e1fc:	e592c018 	ldr	ip, [r2, #24]
+ffc3e200:	e1a03000 	mov	r3, r0
+ffc3e204:	e3a01002 	mov	r1, #2
+ffc3e208:	e59f21cc 	ldr	r2, [pc, #460]	; 0xffc3e3dc
+ffc3e20c:	e3a00000 	mov	r0, #0
+ffc3e210:	e58dc000 	str	ip, [sp]
+ffc3e214:	eb03250e 	bl	0xffd07654
+ffc3e218:	eb02fe8d 	bl	0xffcfdc54
+ffc3e21c:	e59f61bc 	ldr	r6, [pc, #444]	; 0xffc3e3e0
+ffc3e220:	e5965000 	ldr	r5, [r6]
+ffc3e224:	e3550000 	cmp	r5, #0
+ffc3e228:	e1a07000 	mov	r7, r0
+ffc3e22c:	0a000005 	beq	0xffc3e248
+ffc3e230:	eb02fe8a 	bl	0xffcfdc60
+ffc3e234:	e59f21a8 	ldr	r2, [pc, #424]	; 0xffc3e3e4
+ffc3e238:	e3a00000 	mov	r0, #0
+ffc3e23c:	e3a01004 	mov	r1, #4
+ffc3e240:	eb032503 	bl	0xffd07654
+ffc3e244:	ea00001f 	b	0xffc3e2c8
+ffc3e248:	e59f3198 	ldr	r3, [pc, #408]	; 0xffc3e3e8
+ffc3e24c:	e59f1198 	ldr	r1, [pc, #408]	; 0xffc3e3ec
+ffc3e250:	e5930000 	ldr	r0, [r3]
+ffc3e254:	e1a02005 	mov	r2, r5
+ffc3e258:	eb020d5e 	bl	0xffcc17d8
+ffc3e25c:	e1a04000 	mov	r4, r0
+ffc3e260:	e1a00007 	mov	r0, r7
+ffc3e264:	eb02fe7d 	bl	0xffcfdc60
+ffc3e268:	e3140001 	tst	r4, #1
+ffc3e26c:	0a000003 	beq	0xffc3e280
+ffc3e270:	e1a00005 	mov	r0, r5
+ffc3e274:	e3a01006 	mov	r1, #6
+ffc3e278:	e59f2170 	ldr	r2, [pc, #368]	; 0xffc3e3f0
+ffc3e27c:	eb0324f4 	bl	0xffd07654
+ffc3e280:	e59f216c 	ldr	r2, [pc, #364]	; 0xffc3e3f4
+ffc3e284:	e3a01004 	mov	r1, #4
+ffc3e288:	e1a00005 	mov	r0, r5
+ffc3e28c:	eb0324f0 	bl	0xffd07654
+ffc3e290:	e59f3160 	ldr	r3, [pc, #352]	; 0xffc3e3f8
+ffc3e294:	e1a01005 	mov	r1, r5
+ffc3e298:	e5930000 	ldr	r0, [r3]
+ffc3e29c:	eb0303d4 	bl	0xffcff1f4
+ffc3e2a0:	eb02fe6b 	bl	0xffcfdc54
+ffc3e2a4:	e5966000 	ldr	r6, [r6]
+ffc3e2a8:	e3560000 	cmp	r6, #0
+ffc3e2ac:	e1a07000 	mov	r7, r0
+ffc3e2b0:	0a00000a 	beq	0xffc3e2e0
+ffc3e2b4:	eb02fe69 	bl	0xffcfdc60
+ffc3e2b8:	e59f213c 	ldr	r2, [pc, #316]	; 0xffc3e3fc
+ffc3e2bc:	e1a00005 	mov	r0, r5
+ffc3e2c0:	e3a01004 	mov	r1, #4
+ffc3e2c4:	eb0324e2 	bl	0xffd07654
+ffc3e2c8:	e59f3130 	ldr	r3, [pc, #304]	; 0xffc3e400
+ffc3e2cc:	e59f2130 	ldr	r2, [pc, #304]	; 0xffc3e404
+ffc3e2d0:	e5930000 	ldr	r0, [r3]
+ffc3e2d4:	e1a0e00f 	mov	lr, pc
+ffc3e2d8:	e592f000 	ldr	pc, [r2]
+ffc3e2dc:	ea000039 	b	0xffc3e3c8
+ffc3e2e0:	e5983000 	ldr	r3, [r8]
+ffc3e2e4:	e5932000 	ldr	r2, [r3]
+ffc3e2e8:	e3520000 	cmp	r2, #0
+ffc3e2ec:	0a000007 	beq	0xffc3e310
+ffc3e2f0:	e59f3110 	ldr	r3, [pc, #272]	; 0xffc3e408
+ffc3e2f4:	e59f2110 	ldr	r2, [pc, #272]	; 0xffc3e40c
+ffc3e2f8:	e5930000 	ldr	r0, [r3]
+ffc3e2fc:	e5921000 	ldr	r1, [r2]
+ffc3e300:	eb020b1f 	bl	0xffcc0f84
+ffc3e304:	e3a00e19 	mov	r0, #400	; 0x190
+ffc3e308:	e2800001 	add	r0, r0, #1
+ffc3e30c:	eb0209de 	bl	0xffcc0a8c
+ffc3e310:	e59fc0f8 	ldr	ip, [pc, #248]	; 0xffc3e410
+ffc3e314:	e1a03006 	mov	r3, r6
+ffc3e318:	e1a01006 	mov	r1, r6
+ffc3e31c:	e59f20f0 	ldr	r2, [pc, #240]	; 0xffc3e414
+ffc3e320:	e59f00f0 	ldr	r0, [pc, #240]	; 0xffc3e418
+ffc3e324:	e58dc000 	str	ip, [sp]
+ffc3e328:	e58d6004 	str	r6, [sp, #4]
+ffc3e32c:	e59f40e8 	ldr	r4, [pc, #232]	; 0xffc3e41c
+ffc3e330:	eb01d05b 	bl	0xffcb24a4
+ffc3e334:	eb01cfb9 	bl	0xffcb2220
+ffc3e338:	e59fc0e0 	ldr	ip, [pc, #224]	; 0xffc3e420
+ffc3e33c:	e5983000 	ldr	r3, [r8]
+ffc3e340:	e58c6000 	str	r6, [ip]
+ffc3e344:	e5931014 	ldr	r1, [r3, #20]
+ffc3e348:	e1a02006 	mov	r2, r6
+ffc3e34c:	e59f50d0 	ldr	r5, [pc, #208]	; 0xffc3e424
+ffc3e350:	e5940000 	ldr	r0, [r4]
+ffc3e354:	eb020eec 	bl	0xffcc1f0c
+ffc3e358:	e5940000 	ldr	r0, [r4]
+ffc3e35c:	e3a01005 	mov	r1, #5
+ffc3e360:	eb01be5d 	bl	0xffcadcdc
+ffc3e364:	e1a01005 	mov	r1, r5
+ffc3e368:	e1a02006 	mov	r2, r6
+ffc3e36c:	e5940000 	ldr	r0, [r4]
+ffc3e370:	eb020fa7 	bl	0xffcc2214
+ffc3e374:	e1a01005 	mov	r1, r5
+ffc3e378:	e1a02006 	mov	r2, r6
+ffc3e37c:	e5940000 	ldr	r0, [r4]
+ffc3e380:	eb020fd5 	bl	0xffcc22dc
+ffc3e384:	e1a02006 	mov	r2, r6
+ffc3e388:	e59f1098 	ldr	r1, [pc, #152]	; 0xffc3e428
+ffc3e38c:	e5940000 	ldr	r0, [r4]
+ffc3e390:	eb020fb3 	bl	0xffcc2264
+ffc3e394:	eb01fd70 	bl	0xffcbd95c
+ffc3e398:	e5983000 	ldr	r3, [r8]
+ffc3e39c:	e5930018 	ldr	r0, [r3, #24]
+ffc3e3a0:	eb01d008 	bl	0xffcb23c8
+ffc3e3a4:	e59f3080 	ldr	r3, [pc, #128]	; 0xffc3e42c
+ffc3e3a8:	e5940000 	ldr	r0, [r4]
+ffc3e3ac:	e5931000 	ldr	r1, [r3]
+ffc3e3b0:	eb020f6d 	bl	0xffcc216c
+ffc3e3b4:	e59f2074 	ldr	r2, [pc, #116]	; 0xffc3e430
+ffc3e3b8:	e3a03001 	mov	r3, #1
+ffc3e3bc:	e1a00007 	mov	r0, r7
+ffc3e3c0:	e5823000 	str	r3, [r2]
+ffc3e3c4:	eb02fe25 	bl	0xffcfdc60
+ffc3e3c8:	e28dd008 	add	sp, sp, #8
+ffc3e3cc:	e8bd81f0 	pop	{r4, r5, r6, r7, r8, pc}
+ffc3e3d0:	e1a0f00e 	mov	pc, lr
+ffc3e3d4:	0000da74 	andeq	sp, r0, r4, ror sl
+ffc3e3d8:	ffc3e0cc 			; <UNDEFINED> instruction: 0xffc3e0cc
+ffc3e3dc:	ffc3e0f8 			; <UNDEFINED> instruction: 0xffc3e0f8
+ffc3e3e0:	0000da7c 	andeq	sp, r0, ip, ror sl
+ffc3e3e4:	ffc3e118 			; <UNDEFINED> instruction: 0xffc3e118
+ffc3e3e8:	0002fefc 	strdeq	pc, [r2], -ip
+ffc3e3ec:	ffc3ff4c 			; <UNDEFINED> instruction: 0xffc3ff4c
+ffc3e3f0:	ffc3e148 			; <UNDEFINED> instruction: 0xffc3e148
+ffc3e3f4:	ffc3e168 			; <UNDEFINED> instruction: 0xffc3e168
+ffc3e3f8:	0000da78 	andeq	sp, r0, r8, ror sl
+ffc3e3fc:	ffc3e18c 			; <UNDEFINED> instruction: 0xffc3e18c
+ffc3e400:	0000da90 	muleq	r0, r0, sl
+ffc3e404:	0000da8c 	andeq	sp, r0, ip, lsl #21
+ffc3e408:	0002ff00 	andeq	pc, r2, r0, lsl #30
+ffc3e40c:	0002ff04 	andeq	pc, r2, r4, lsl #30
+ffc3e410:	ffc3fc08 			; <UNDEFINED> instruction: 0xffc3fc08
+ffc3e414:	ffc3edc8 			; <UNDEFINED> instruction: 0xffc3edc8
+ffc3e418:	ffc3fb08 			; <UNDEFINED> instruction: 0xffc3fb08
+ffc3e41c:	0002ff0c 	andeq	pc, r2, ip, lsl #30

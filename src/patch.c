@@ -95,13 +95,13 @@ static void cache_require(int lock)
     {
         if (!cache_locked())
         {
-            printf("Locking cache\n");
+            DebugMsg(DM_MAGIC, 3, "Locking cache");
             cache_lock();
         }
     }
     else
     {
-        printf("Unlocking cache\n");
+        DebugMsg(DM_MAGIC, 3, "Unlocking cache");
         cache_unlock();
     }
 }
@@ -180,7 +180,10 @@ static int do_patch(uint32_t* addr, uint32_t value, int is_instruction)
     
     if (IS_ROM_PTR(addr))
     {
-        /* todo: check for conflicts (@g3gg0?) */
+        /* Conflicts are rejected by patch_memory_work(): the patches[]
+         * registry refuses a duplicate address and the old_value check
+         * catches a value changed by someone else.  Here we only have to
+         * ensure the cache slot for this address is free. */
         cache_require(1);
         
         int cache_type = is_instruction ? TYPE_ICACHE : TYPE_DCACHE;
@@ -557,6 +560,19 @@ static void* get_matrix_patch_addr(struct matrix_patch * p, int row_index, int c
     return (void*)p->addr + row_index * p->row_size + col_index * p->col_size;
 }
 
+static int matrix_patch_has_element(struct matrix_patch * p, uintptr_t addr)
+{
+    for (int r = 0; r < p->num_rows; r++)
+    {
+        for (int c = 0; c < p->num_columns; c++)
+        {
+            if ((uintptr_t)get_matrix_patch_addr(p, r, c) == addr)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 enum masked {NOT_MASKED, MASKED};
 static uint32_t get_matrix_patch_current_value(struct matrix_patch * p, int row_index, int col_index, enum masked masked)
 {
@@ -637,8 +653,21 @@ int patch_memory_matrix(
             err = E_PATCH_ALREADY_PATCHED;
             goto end;
         }
-        
-        /* todo: check matrices too */
+
+        /* also reject overlaps between individual matrix elements, not just
+         * equal base addresses (e.g. two arrays that intersect) */
+        for (int r = 0; r < num_rows; r++)
+        {
+            for (int c = 0; c < num_columns; c++)
+            {
+                uintptr_t element = (uintptr_t)addr + r * row_size + c * col_size;
+                if (matrix_patch_has_element(&matrix_patches[i], element))
+                {
+                    err = E_PATCH_ALREADY_PATCHED;
+                    goto end;
+                }
+            }
+        }
     }
     
     /* do we have room for a new patch? */

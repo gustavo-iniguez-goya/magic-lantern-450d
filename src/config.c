@@ -48,6 +48,40 @@ extern struct config_var _config_vars_start[];
 extern struct config_var _config_vars_end[];
 static struct semaphore *config_save_sem = 0;
 
+/*
+ * Config files are tiny, but on this port every FIO_CreateFile() is a
+ * delete+create and costs about 256 KB of FAT/directory writes.  A normal
+ * save rewrites all module config files even when only one setting changed.
+ * Keep the hash of the payload last loaded/saved and skip files that are
+ * already up to date.
+ */
+#define CONFIG_FILE_MAX_SIZE 10240
+
+static uint32_t config_hash_update(uint32_t h, const void* data, int len)
+{
+    const uint8_t* p = (const uint8_t*) data;
+    for (int i = 0; i < len; i++)
+    {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t config_hash(const void* data, int len)
+{
+    return config_hash_update(2166136261u, data, len);
+}
+
+static int config_file_exists(const char* filename)
+{
+    uint32_t size = 0;
+    return FIO_GetFileSize(filename, &size) == 0 && size > 0;
+}
+
+static uint32_t magic_cfg_hash = 0;
+static int magic_cfg_hash_valid = 0;
+
 
 static struct config *config_parse_line(const char *line)
 {
@@ -182,17 +216,11 @@ static void config_auto_parse(struct config *cfg)
 }
 
 
-int config_save_file(const char *filename)
+static void config_build_file_payload(char* msg, int max_size, uint32_t* hash, int* count_out)
 {
     int count = 0;
 
-    DebugMsg( DM_MAGIC, 3, "%s: saving to %s", __func__, filename );
-    
-    #define MAX_SIZE 10240
-    char* msg = fio_malloc(MAX_SIZE);
-    msg[0] = '\0';
-  
-    snprintf( msg, MAX_SIZE,
+    snprintf( msg, max_size,
         "# Magic Lantern %s (%s)\n"
         "# Built on %s by %s\n",
         build_version,
@@ -201,10 +229,63 @@ int config_save_file(const char *filename)
         build_user
     );
 
+    uint32_t h = config_hash(msg, strlen(msg));
+
+    for(struct config_var *var = _config_vars_start; var < _config_vars_end ; var++ )
+    {
+        if (*(int*)var->value == var->default_value)
+            continue;
+
+        int len = strlen(msg);
+        int avail = max_size - len - 1;
+        if (avail <= 0)
+            break;
+
+        int n = snprintf(msg + len, avail,
+            "%s = %d\r\n",
+            var->name,
+            *(int*) var->value
+        );
+
+        if (n > avail) n = avail;
+        if (n > 0)
+        {
+            h = config_hash_update(h, msg + len, n);
+            count++;
+        }
+    }
+
+    *hash = h;
+    if (count_out) *count_out = count;
+}
+
+int config_save_file(const char *filename)
+{
+    DebugMsg( DM_MAGIC, 3, "%s: saving to %s", __func__, filename );
+
+    char* msg = fio_malloc(CONFIG_FILE_MAX_SIZE);
+    if (!msg)
+        return -1;
+
+    uint32_t hash;
+    int count;
+    config_build_file_payload(msg, CONFIG_FILE_MAX_SIZE, &hash, &count);
+
+    if (magic_cfg_hash_valid && hash == magic_cfg_hash && config_file_exists(filename))
+    {
+        ML_TRACE(2, "[ML] config_save %s unchanged", filename);
+        fio_free(msg);
+        return count;
+    }
+
+    /*
+     * The timestamp is deliberately not part of the hash above: it changes
+     * on every save and would defeat the unchanged-file check.
+     */
     struct tm now;
     LoadCalendarFromRTC( &now );
 
-    snprintf(msg + strlen(msg), MAX_SIZE - strlen(msg),
+    snprintf(msg + strlen(msg), CONFIG_FILE_MAX_SIZE - strlen(msg),
         "# Configuration saved on %04d/%02d/%02d %02d:%02d:%02d\n",
         now.tm_year + 1900,
         now.tm_mon + 1,
@@ -214,34 +295,31 @@ int config_save_file(const char *filename)
         now.tm_sec
     );
 
-    for(struct config_var *var = _config_vars_start; var < _config_vars_end ; var++ )
-    {
-        if (*(int*)var->value == var->default_value)
-            continue;
-
-        snprintf(msg + strlen(msg), MAX_SIZE - strlen(msg) - 1,
-            "%s = %d\r\n",
-            var->name,
-            *(int*) var->value
-        );
-
-        count++;
-    }
-    
     FILE * file = FIO_CreateFile( filename );
-    if(!file)
+    if (!file)
     {
         fio_free(msg);
         return -1;
     }
-    
-    FIO_WriteFile(file, msg, strlen(msg));
 
+    int len = strlen(msg);
+    ML_TRACE(2, "[ML] config_save %s writing %d bytes", filename, len);
+    int written = FIO_WriteFile(file, msg, len);
     FIO_CloseFile( file );
-    
+
+    if (written == len)
+    {
+        magic_cfg_hash = hash;
+        magic_cfg_hash_valid = 1;
+    }
+    else
+    {
+        magic_cfg_hash_valid = 0;
+    }
+
     fio_free(msg);
-    
-    return count;
+
+    return (written == len) ? count : -1;
 }
 
 
@@ -279,6 +357,20 @@ error:
 }
 
 int config_autosave = 1;
+int config_save_in_progress = 0;
+unsigned int config_save_done_ms = 0;
+
+static int config_save_defer_flag = 0;
+
+void config_save_defer(int defer)
+{
+    config_save_defer_flag = defer;
+}
+
+int config_save_deferred(void)
+{
+    return config_save_defer_flag;
+}
 
 int config_flag_file_setting_load(char* file)
 {
@@ -457,6 +549,104 @@ module_config_parse(module_entry_t * module) {
     }
 }
 
+static void module_config_build(module_entry_t *module, char* msg, int max_size,
+                                uint32_t* hash, int* count_out)
+{
+    snprintf( msg, max_size,
+        "# Config file for module %s (%s)\n\n",
+        module->name, module->filename
+    );
+
+    uint32_t h = config_hash(msg, strlen(msg));
+    int count = 0;
+
+    for (module_config_t * mconfig = module->config; mconfig && mconfig->name; mconfig++)
+    {
+        if (*(int*)mconfig->ref->value == mconfig->ref->default_value)
+            continue;
+
+        int len = strlen(msg);
+        int avail = max_size - len - 1;
+        if (avail <= 0)
+            break;
+
+        int n = snprintf(msg + len, avail,
+            "%s = %d\r\n",
+            mconfig->ref->name,
+            *(int*) mconfig->ref->value
+        );
+
+        if (n > avail) n = avail;
+        if (n > 0)
+        {
+            h = config_hash_update(h, msg + len, n);
+            count++;
+        }
+    }
+
+    *hash = h;
+    if (count_out) *count_out = count;
+}
+
+/* Hash the module config payload exactly as module_config_build() would write
+ * it, but into a small stack line buffer instead of the 10 KB heap buffer.
+ * module_config_load() only needs the hash; the text is needed only when the
+ * file is actually written.  Keep this in sync with module_config_build(). */
+static uint32_t module_config_hash(module_entry_t *module, int* count_out)
+{
+    char line[160];
+    uint32_t h = 2166136261u;
+    int total = 0;
+    int count = 0;
+
+    int n = snprintf(line, sizeof(line),
+        "# Config file for module %s (%s)\n\n",
+        module->name, module->filename
+    );
+    if (n < 0)
+        n = 0;
+    if (n > (int)sizeof(line) - 1)
+        n = (int)sizeof(line) - 1;
+    if (n > CONFIG_FILE_MAX_SIZE - 1)
+        n = CONFIG_FILE_MAX_SIZE - 1;
+
+    h = config_hash_update(h, line, n);
+    total = n;
+
+    for (module_config_t * mconfig = module->config; mconfig && mconfig->name; mconfig++)
+    {
+        if (*(int*)mconfig->ref->value == mconfig->ref->default_value)
+            continue;
+
+        int avail = CONFIG_FILE_MAX_SIZE - total - 1;
+        if (avail <= 0)
+            break;
+
+        n = snprintf(line, sizeof(line),
+            "%s = %d\r\n",
+            mconfig->ref->name,
+            *(int*) mconfig->ref->value
+        );
+
+        if (n < 0)
+            n = 0;
+        if (n > (int)sizeof(line) - 1)
+            n = (int)sizeof(line) - 1;
+        if (n > avail)
+            n = avail;
+
+        if (n > 0)
+        {
+            h = config_hash_update(h, line, n);
+            count++;
+            total += n;
+        }
+    }
+
+    if (count_out) *count_out = count;
+    return h;
+}
+
 unsigned int module_config_load(char *filename, module_entry_t *module)
 {
     if (!module->config)
@@ -469,6 +659,22 @@ unsigned int module_config_load(char *filename, module_entry_t *module)
     module_config_parse(module);
     fio_free(config_file_buf);
     config_file_buf = 0;
+
+    /*
+     * Remember the payload that represents the values just loaded.  If the
+     * values do not change, module_config_save() can skip the costly
+     * delete+create of this file.
+     *
+     * Hash the payload without allocating the 10 KB text buffer: at boot the
+     * relocate block can leave both allocator pools below their reserve
+     * (PITFALLS 15.8a), and a failed 10 KB TMP|DMA allocation must not turn
+     * into an "No allocator" warning for every module.  The hash is only an
+     * optimisation, so it must not depend on a successful heap allocation.
+     */
+    uint32_t hash = module_config_hash(module, 0);
+    module->config_hash = hash;
+    module->config_hash_valid = 1;
+
     return 0;
 }
 
@@ -477,34 +683,31 @@ unsigned int module_config_save(char *filename, module_entry_t *module)
     if (!module->config)
         return -1;
 
-    char* msg = fio_malloc(MAX_SIZE);
-    msg[0] = '\0';
+    char* msg = fio_malloc(CONFIG_FILE_MAX_SIZE);
+    if (!msg)
+        return -1;
 
-    snprintf( msg, MAX_SIZE,
-        "# Config file for module %s (%s)\n\n",
-        module->name, module->filename
-    );
-    
-    int count = 0;
-    for (module_config_t * mconfig = module->config; mconfig && mconfig->name; mconfig++)
-    {
-        if (*(int*)mconfig->ref->value == mconfig->ref->default_value)
-            continue;
-
-        snprintf(msg + strlen(msg), MAX_SIZE - strlen(msg) - 1,
-            "%s = %d\r\n",
-            mconfig->ref->name,
-            *(int*) mconfig->ref->value
-        );
-        
-        count++;
-    }
+    uint32_t hash;
+    int count;
+    module_config_build(module, msg, CONFIG_FILE_MAX_SIZE, &hash, &count);
     
     if (count == 0)
     {
         /* everything is default, just delete the config file */
-        FIO_RemoveFile(filename);
-        goto finish;
+        if (config_file_exists(filename))
+            FIO_RemoveFile(filename);
+        module->config_hash = hash;
+        module->config_hash_valid = 1;
+        fio_free(msg);
+        return 0;
+    }
+
+    if (module->config_hash_valid && module->config_hash == hash &&
+        config_file_exists(filename))
+    {
+        ML_TRACE(3, "[ML] config_save %s unchanged", filename);
+        fio_free(msg);
+        return 0;
     }
     
     FILE * file = FIO_CreateFile( filename );
@@ -513,13 +716,24 @@ unsigned int module_config_save(char *filename, module_entry_t *module)
         fio_free(msg);
         return -1;
     }
-    
-    FIO_WriteFile(file, msg, strlen(msg));
 
+    int len = strlen(msg);
+    ML_TRACE(2, "[ML] config_save %s writing %d bytes", filename, len);
+    int written = FIO_WriteFile(file, msg, len);
     FIO_CloseFile( file );
-finish:
+
+    if (written == len)
+    {
+        module->config_hash = hash;
+        module->config_hash_valid = 1;
+    }
+    else
+    {
+        module->config_hash_valid = 0;
+    }
+
     fio_free(msg);
-    return 0;
+    return (written == len) ? 0 : -1;
 }
 
 #endif
@@ -899,6 +1113,7 @@ static struct menu_entry cfg_menus[] = {
 void config_load()
 {
 #ifdef CONFIG_CONFIG_FILE
+    uint32_t t0 = get_ms_clock_value();
     config_selected = 1;
     config_preset_name = config_choose_startup_preset();
 
@@ -911,6 +1126,25 @@ void config_load()
     char config_file[0x80];
     snprintf(config_file, sizeof(config_file), "%smagic.cfg", get_config_dir());
     config_parse_file(config_file);
+
+    /*
+     * Remember what magic.cfg would look like with the values just loaded.
+     * config_save_file() can then skip the delete+create when nothing changed.
+     */
+    if (config_file_exists(config_file))
+    {
+        char* hash_buf = fio_malloc(CONFIG_FILE_MAX_SIZE);
+        if (hash_buf)
+        {
+            uint32_t hash;
+            config_build_file_payload(hash_buf, CONFIG_FILE_MAX_SIZE, &hash, 0);
+            magic_cfg_hash = hash;
+            magic_cfg_hash_valid = 1;
+            fio_free(hash_buf);
+        }
+    }
+
+    ML_TRACE(2, "[ML] config_load %s took %dms", config_file, (int)(get_ms_clock_value() - t0));
 #endif
 
     config_ok = 1;
@@ -920,7 +1154,15 @@ void config_load()
 void config_save()
 {
 #ifdef CONFIG_CONFIG_FILE
+    uint32_t t0 = get_ms_clock_value();
     take_semaphore(config_save_sem, 0);
+
+    /*
+     * Keep background card writers (trace snapshot, intprog log) out of the
+     * way for every caller, not only for the menu autosave path.
+     */
+    config_save_in_progress = 1;
+
     update_disp_mode_bits_from_params();
     char config_file[0x80];
     snprintf(config_file, sizeof(config_file), "%smagic.cfg", get_config_dir());
@@ -932,6 +1174,11 @@ void config_save()
     #endif
     if (config_deleted) config_autosave = 1; /* this can be improved, because it's not doing a proper "undo" */
     config_deleted = 0;
+
+    config_save_done_ms = (unsigned int)get_ms_clock_value();
+    config_save_in_progress = 0;
+
+    ML_TRACE(2, "[ML] config_save %s took %dms", config_file, (int)(get_ms_clock_value() - t0));
     give_semaphore(config_save_sem);
 #endif
 }

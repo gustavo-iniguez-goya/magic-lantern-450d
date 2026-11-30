@@ -1,0 +1,15 @@
+PST1
+name=Kodak Portra 800
+code=P800
+curve=0,66,128,188,255
+gains=270,258,244
+saturation=240
+vibrance=-26
+split_balance=128
+split_shadow=1,0,-1
+split_highlight=6,3,-4
+sharpness=2
+sharp_threshold=5
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0

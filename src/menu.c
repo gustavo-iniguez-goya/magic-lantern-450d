@@ -36,9 +36,12 @@
 #include "menuhelp.h"
 #include "console.h"
 #include "debug.h"
+#include "boot-log.h"
+#include "dm-spy.h"
 #include "lvinfo.h"
 #include "powersave.h"
 #include "timer.h"
+#include "shoot.h"
 
 #ifdef CONFIG_QEMU
 #define GUIMODE_ML_MENU 0
@@ -101,6 +104,11 @@ extern struct semaphore * gui_sem;
 static struct semaphore * menu_redraw_sem;
 static int menu_damage;
 static int menu_shown = false;
+static int canon_menu_piggybacked = 0;
+static int menu_idle_valid = 0;
+static int menu_backup_valid = 0;
+static uint8_t* menu_backup = 0;
+static int menu_backup_failed = 0;
 static int menu_lv_transparent_mode; // for ISO, kelvin...
 static int config_dirty = 0;
 
@@ -191,6 +199,32 @@ static int g_submenu_width = 0;
 //~ #define g_submenu_width 720
 static int redraw_flood_stop = 0;
 
+/*
+ * Lightweight state trace for the 450D LiveView menu flicker.
+ * Logs only when one of the relevant fields changes, so it does not flood
+ * dm.log.  Read with Debug -> DebugMsg Log (dm-spy).
+ */
+static void menu_trace_state(const char* where)
+{
+    extern int lv_disp_mode;
+    static int last_gui = -1, last_mode = -1, last_shown = -1;
+    static int last_bmp = -1, last_fb = -1, last_idle = -1, last_disp = -1;
+    int gui = gui_state;
+    int mode = CURRENT_GUI_MODE;
+    int shown = menu_shown;
+    int bmp = bmp_is_on();
+    int fb = canon_gui_front_buffer_disabled();
+    int idle = bmp_is_drawing_to_idle();
+    int disp = lv_disp_mode;
+    if (gui == last_gui && mode == last_mode && shown == last_shown &&
+        bmp == last_bmp && fb == last_fb && idle == last_idle && disp == last_disp)
+        return;
+    last_gui = gui; last_mode = mode; last_shown = shown;
+    last_bmp = bmp; last_fb = fb; last_idle = idle; last_disp = disp;
+    ML_TRACE(1, "[ML] %s: lv=%d gui=%d mode=%d shown=%d bmp=%d fb=%d idle=%d disp=%d",
+             where, lv, gui, mode, shown, bmp, fb, idle, disp);
+}
+
 #define MENU_REDRAW 1
 
 static int hist_countdown = 3; // histogram is slow, so draw it less often
@@ -224,6 +258,8 @@ static struct menu * menu_find_by_name(const char * name,  int icon);
 void menu_toggle_submenu();
 
 extern int gui_state;
+extern void apply_pending_expo();
+extern void apply_pending_picstyle();
 void menu_enable_lv_transparent_mode()
 {
     if (lv) menu_lv_transparent_mode = 1;
@@ -1122,8 +1158,10 @@ static void placeholder_copy(struct menu_entry * dst, struct menu_entry * src)
     dst->jhidden = jhidden;
 }
 
-/* if we find a placeholder entry, use it for changing the menu order */
-/* todo: check interference with menu customization */
+/* If a placeholder with the same name exists, swap the real entry into its
+ * position.  placeholder_copy() keeps starred/hidden/jhidden from the
+ * placeholder, so "My Menu" and hide choices survive a module reload.  The
+ * stale entry is intentionally left in place, hidden, to restore later. */
 static void
 menu_update_placeholder(struct menu * menu, struct menu_entry * new_entry)
 {
@@ -1253,6 +1291,28 @@ menu_add(
     menu_add_base(name, new_entry, count, true);
 }
 
+static void menu_unlink_submenu(struct menu_entry * entry)
+{
+    if (!entry || !entry->children) return;
+
+    /* Unlink nested submenus first.  Clearing only the outer menu leaves
+     * orphaned struct menu objects that a later menu_find_by_name() can
+     * reuse with stale children. */
+    for (struct menu_entry * child = entry->children;
+         child && !MENU_IS_EOL(child);
+         child++)
+    {
+        menu_unlink_submenu(child);
+    }
+
+    struct menu * submenu = menu_find_by_name(entry->name, ICON_ML_SUBMENU);
+    if (submenu)
+    {
+        // printf("unlink submenu %s\n", submenu->name);
+        submenu->children = 0;
+    }
+}
+
 static void menu_remove_entry(struct menu * menu, struct menu_entry * entry)
 {
     if (menu->children == entry)
@@ -1270,17 +1330,8 @@ static void menu_remove_entry(struct menu * menu, struct menu_entry * entry)
         entry->next->prev = entry->prev;
     }
     
-    /* remove the submenu */
-    /* fixme: won't work with composite submenus */
-    if (entry->children)
-    {
-        struct menu * submenu = menu_find_by_name( entry->name, ICON_ML_SUBMENU);
-        if (submenu)
-        {
-            // printf("unlink submenu %s\n", submenu->name);
-            submenu->children = 0;
-        }
-    }
+    /* remove the submenu, including any nested submenus */
+    menu_unlink_submenu(entry);
     
     /* look for placeholder */
     for (struct menu_entry * placeholder = entry->prev; placeholder; placeholder = placeholder->prev)
@@ -1828,10 +1879,11 @@ static void menu_draw_icon(int x, int y, int type, intptr_t arg, int warn)
             
             //~ if (i == 0) dice_icon(x, y, i-1, N-1, 40, 40);
             //~ else dice_icon(x, y, i-1, N-1, COLOR_GREEN1, 50);
-            if (i == 0) //maru(x, y, color_off);
-                slider(x, y, i-1, N-1, color_off, color_off);
-            else slider(x, y, i-1, N-1, color_slider_off_fg, color_slider_bg); return;
-
+            if (i != 0){ //maru(x, y, color_off);
+                slider(x, y, i-1, N-1, color_slider_off_fg, color_slider_bg);
+		return;
+	    }
+	    slider(x, y, i-1, N-1, color_off, color_off);
             return;
         }
         //~ case MNI_SIZE: //size_icon(x, y, arg & 0xFFFF, arg >> 16, color_slider_fg); return;
@@ -2250,13 +2302,28 @@ static void display_customize_marker(struct menu_entry * entry, int x, int y)
 static void print_help_line(int color, int x, int y, char* msg)
 {
     int fnt = FONT(FONT_MED, color, MENU_BG_COLOR_HEADER_FOOTER);
+    int maxw = 720 - 2*x;
     int len = bmp_string_width(fnt, msg);
     
-    if (len > 720 - 2*x)
+    if (len > maxw)
     {
+#if defined(CONFIG_450D)
+        /* The 450D font backend crashes when a long line is rendered with
+         * FONT_ALIGN_JUSTIFIED.  Truncate it to fit instead of trying to
+         * squeeze it.  This also covers long module .help/.help2 strings. */
+        char truncated[MENU_MAX_HELP_LEN];
+        int room = maxw - bmp_string_width(FONT_MED, "...");
+        int n = bmp_strlen_clipped(FONT_MED, msg, room);
+        if (n < 0) n = 0;
+        if (n > (int)sizeof(truncated) - 4) n = sizeof(truncated) - 4;
+        memcpy(truncated, msg, n);
+        memcpy(truncated + n, "...", 4);
+        msg = truncated;
+#else
         /* squeeze long lines (if the help text is just a bit too long) */
         /* TODO: detect if squeezing fails and beep or print the help line in red; requires changes in the font backend */
-        fnt |= FONT_ALIGN_JUSTIFIED | FONT_TEXT_WIDTH(720 - 2*x);
+        fnt |= FONT_ALIGN_JUSTIFIED | FONT_TEXT_WIDTH(maxw);
+#endif
     }
     
     bmp_printf(
@@ -2528,17 +2595,51 @@ skip_name:
         if (!help2 || !help2[0]) // default help just list the choices
         {
             int num = NUM_CHOICES(entry);
-            if (num > 2 && num < 10)
+            /*
+             * Keep this list short.  Picture Style has 9 choices; printing
+             * all of them as one justified help line crashes the 450D font
+             * backend.  The full list is still available in the pickbox.
+             */
+            if (num > 2 && num < 6)
             {
+                /*
+                 * The rendered width matters as much as the number of
+                 * choices: five long labels (for example Tl_video's
+                 * Output dir) already exceed the 700 px justification
+                 * threshold and crash the 450D font backend.
+                 *
+                 * Build each candidate first, leave a margin below 700 px,
+                 * and never leave a dangling " / " when stopping early.
+                 */
+                int have = 0;
                 help2_buf[0] = 0;
+
                 for (int i = entry->min; i <= entry->max; i++)
                 {
-                    int len = bmp_string_width(FONT_MED, help2);
-                    if (len > 700) break;
-                    STR_APPEND(help2_buf, "%s%s", pickbox_string(entry, i), i < entry->max ? " / " : ".");
+                    char cand[MENU_MAX_HELP_LEN];
+                    snprintf(cand, sizeof(cand), "%s%s",
+                             pickbox_string(entry, i),
+                             i < entry->max ? " / " : ".");
+
+                    int width = bmp_string_width(FONT_MED, help2_buf) +
+                                bmp_string_width(FONT_MED, cand);
+                    if (width > 600) break;
+
+                    STR_APPEND(help2_buf, "%s", cand);
+                    have = 1;
                 }
-                help_color = 50;
-                help2 = help2_buf;
+
+                if (have)
+                {
+                    int len = strlen(help2_buf);
+                    if (len >= 3 && !strncmp(help2_buf + len - 3, " / ", 3))
+                    {
+                        help2_buf[len - 3] = '.';
+                        help2_buf[len - 2] = 0;
+                    }
+                    help_color = 50;
+                    help2 = help2_buf;
+                }
             }
         }
 
@@ -3774,6 +3875,7 @@ menu_entry_select(
         submenu_level = MAX(submenu_level - 1, 0);
         return;
     }
+
     
     // don't perform actions on empty items (can happen on empty submenus)
     if (!is_visible(entry))
@@ -4046,14 +4148,84 @@ static void menu_make_sure_selection_is_valid()
 CONFIG_INT("menu.upside.down", menu_upside_down, 0);
 
 static void
-menu_redraw_do()
+menu_redraw_do_inner()
 {
         menu_damage = 0;
+
+        /*
+         * Keep the previous finished image available while a new one is
+         * being rendered into the idle buffer.  The LV watchdog can copy
+         * this backup to the real buffer, so a keypress-triggered redraw
+         * does not show Canon's LV frame for 150-250ms.  This is an LV-only
+         * safety copy; allocating a second BMP_VRAM_SIZE block in photo mode
+         * starves the screenshot/config paths on the 450D.  If the block is
+         * not available, skip it for this menu session instead of retrying on
+         * every redraw.
+         */
+#ifdef CONFIG_450D
+        if (menu_idle_valid && lv)
+#else
+        if (menu_idle_valid)
+#endif
+        {
+            uint8_t* idle = bmp_vram_idle();
+            if (idle)
+            {
+                if (!menu_backup && !menu_backup_failed)
+                {
+                    menu_backup = malloc(BMP_VRAM_SIZE);
+                    if (!menu_backup)
+                    {
+                        menu_backup_failed = 1;
+                        boot_log("menu backup: no %d KB screen buffer",
+                                 (int)(BMP_VRAM_SIZE / 1024));
+                        ML_TRACE(1, "[ML] menu backup alloc failed (%d KB)",
+                                 (int)(BMP_VRAM_SIZE / 1024));
+                    }
+                }
+                if (menu_backup)
+                {
+                    memcpy(menu_backup, BMP_VRAM_START(idle), BMP_VRAM_SIZE);
+                    menu_backup_valid = 1;
+                }
+            }
+        }
+        menu_idle_valid = 0;
         //~ g_submenu_width = 720;
+
+        static int last_skip_reason = -1;
+        int skip_reason = 0;
         
-        if (!DISPLAY_IS_ON) return;
-        if (sensor_cleaning) return;
-        if (gui_state == GUISTATE_MENUDISP) return;
+        if (!DISPLAY_IS_ON)
+        {
+            skip_reason = 1;
+        }
+        else if (sensor_cleaning)
+        {
+            skip_reason = 2;
+            if (lv && menu_shown) bmp_on();
+        }
+        else if (gui_state == GUISTATE_MENUDISP && !(menu_shown && lv && canon_menu_piggybacked))
+        {
+            skip_reason = 3;
+            /*
+             * piggyback_canon_menu() mutes the bitmap palette in LiveView.
+             * If we return here without restoring it, the second time the
+             * ML menu is opened the screen stays black (and blinks when a
+             * later redraw finally runs).  Restore the palette even when we
+             * cannot draw over Canon's menu yet.
+             */
+            if (lv && menu_shown) bmp_on();
+        }
+
+        if (skip_reason != last_skip_reason)
+        {
+            last_skip_reason = skip_reason;
+            ML_TRACE(1, "[ML] menu_redraw_do: skip=%d lv=%d gui=%d mode=%d shown=%d bmp=%d idle=%d",
+                     skip_reason, lv, gui_state, CURRENT_GUI_MODE, menu_shown,
+                     bmp_is_on(), bmp_is_drawing_to_idle());
+        }
+        if (skip_reason) return;
         
         if (menu_help_active)
         {
@@ -4188,6 +4360,70 @@ menu_redraw_do()
     #ifdef CONFIG_VXWORKS   
     set_ml_palette();    
     #endif
+
+    /* The idle buffer now holds a complete opaque menu image. */
+    if (!menu_lv_transparent_mode)
+    {
+        menu_idle_valid = 1;
+        menu_backup_valid = 0;
+    }
+}
+
+/*
+ * Debug instrumentation: measure how long a menu redraw takes.  If the camera
+ * gets slower while browsing (e.g. the Expo submenu), dm.log will show the
+ * redraws growing from a few ms to hundreds of ms.
+ */
+static void
+menu_redraw_do()
+{
+    /*
+     * 450D LiveView: Canon clears WINSYS_BMP_DIRTY_BIT_NEG during its own
+     * drawing sequence.  Re-arm it around every ML menu redraw so Canon
+     * cannot paint its LV UI over the menu between redraws.
+     */
+    if (menu_shown) canon_gui_disable_front_buffer(0);
+
+    uint32_t t0 = get_ms_clock_value();
+    menu_redraw_do_inner();
+    uint32_t dt = get_ms_clock_value() - t0;
+
+    if (menu_shown) canon_gui_disable_front_buffer(0);
+
+    if (menu_shown)
+    {
+        ML_TRACE(3, "[ML] menu_redraw_do %dms submenu=%d lv=%d layout=%d os=%d,%d,%d,%d upside=%d",
+                 (int) dt, submenu_level, lv, get_screen_layout(),
+                 os.x0, os.y0, os.x_ex, os.y_ex, menu_upside_down);
+    }
+
+    if (dt > 100)
+    {
+        ML_TRACE(1, "[ML] SLOW menu_redraw_do: %dms", (int) dt);
+    }
+}
+
+/*
+ * 450D LiveView: Canon repaints the real BMP buffer and clears the dirty bit.
+ * Re-rendering the whole menu takes 150-250ms, but the idle buffer already
+ * holds the finished menu image.  Copy it back instead of redrawing.
+ */
+static void menu_repaint_from_idle()
+{
+    if (!menu_shown || !lv) return;
+    if (menu_lv_transparent_mode) return;
+    if (!bmp_is_on()) bmp_on();
+
+    uint8_t* src = 0;
+    if (menu_idle_valid)
+        src = bmp_vram_idle();
+    else if (menu_backup_valid && menu_backup)
+        src = menu_backup;
+    if (!src) return;
+
+    uint8_t* real = bmp_vram_real();
+    if (!real) return;
+    memcpy(BMP_VRAM_START(real), src, BMP_VRAM_SIZE);
 }
 
 void menu_benchmark()
@@ -4570,6 +4806,25 @@ handle_ml_menu_keys(struct event * event)
                 break;
             }
         }
+        else
+        {
+            /*
+             * On this port SET/WB make Canon close its piggybacked dialog,
+             * which triggers a long display/JPEG transition.  Let the right
+             * arrow enter edit mode for adjustable entries instead, so ISO,
+             * shutter, etc. can be changed with up/down and exited with left.
+             */
+            struct menu_entry * entry = get_selected_entry(menu);
+            if (entry && !entry->children &&
+                (entry->edit_mode == EM_MANY_VALUES ||
+                 entry->edit_mode == EM_MANY_VALUES_LV))
+            {
+                edit_mode = 1;
+                menu_damage = 1;
+                ML_TRACE(3, "[ML] right-arrow edit mode: %s", entry->name);
+                break;
+            }
+        }
     case BGMT_WHEEL_RIGHT:
         menu_damage = 1;
         if (menu_help_active) { menu_help_next_page(); break; }
@@ -4585,6 +4840,12 @@ handle_ml_menu_keys(struct event * event)
             if(entry && uses_caret_editing(entry))
             {
                 caret_move(entry, 1);
+                menu_damage = 1;
+                break;
+            }
+            if (edit_mode && !menu_lv_transparent_mode)
+            {
+                edit_mode = 0;
                 menu_damage = 1;
                 break;
             }
@@ -4701,6 +4962,8 @@ handle_ml_menu_keys(struct event * event)
     
     if (menu_needs_full_redraw) menu_redraw_full();
     else menu_redraw();
+    ML_TRACE(3, "[ML] menu key %d full=%d mode=%d submenu=%d edit=%d",
+             button_code, menu_needs_full_redraw, menu_mode, submenu_level, edit_mode);
     keyrepeat_ack(button_code);
     hist_countdown = 3;
     return 0;
@@ -4759,14 +5022,20 @@ void
 gui_stop_menu( )
 {
     if (gui_menu_shown())
+    {
+        ML_TRACE(2, "[ML] gui_stop_menu (gui_state=%d mode=%d)", gui_state, CURRENT_GUI_MODE);
         give_semaphore(gui_sem);
+    }
 }
 
 void
 gui_open_menu( )
 {
     if (!gui_menu_shown())
+    {
+        ML_TRACE(2, "[ML] gui_open_menu (gui_state=%d mode=%d)", gui_state, CURRENT_GUI_MODE);
         give_semaphore(gui_sem);
+    }
 }
 
 int FAST
@@ -4793,17 +5062,40 @@ open_canon_menu()
 // pump a few redraws quickly, to mask Canon's back menu
 void menu_redraw_flood()
 {
+    ML_TRACE(1, "[ML] redraw_flood: start lv=%d gui=%d mode=%d shown=%d",
+             lv, gui_state, CURRENT_GUI_MODE, menu_shown);
     if (!lv) msleep(100);
     else if (EXT_MONITOR_CONNECTED) msleep(300);
     for (int i = 0; i < 5; i++)
     {
         if (redraw_flood_stop) break;
         if (!menu_shown) break;
-        canon_gui_enable_front_buffer(0);
+
+        /*
+         * In photo mode, briefly let Canon draw its menu backdrop and paint
+         * the ML menu over it.  In LiveView this makes Canon's LV UI flash
+         * through the ML menu, so keep the front buffer locked there.
+         */
+        if (!lv) canon_gui_enable_front_buffer(0);
+        ML_TRACE(3, "[ML] redraw_flood: iter %d lv=%d fb=%d bmp=%d idle=%d",
+                 i, lv, canon_gui_front_buffer_disabled(), bmp_is_on(), bmp_is_drawing_to_idle());
         menu_redraw_full();
         msleep(20);
     }
     msleep(50);
+
+    /*
+     * The flood runs asynchronously and may still be enabling the front
+     * buffer after menu_open() has disabled it.  If the ML menu is still
+     * shown, leave Canon's refresh disabled so Canon cannot paint its menu
+     * back over ours (visible as a continuously flickering ML menu).
+     * Do not touch it when the menu is closing; menu_close() enables it.
+     */
+    if (menu_shown)
+        canon_gui_disable_front_buffer(0);
+
+    ML_TRACE(1, "[ML] redraw_flood: end shown=%d fb=%d bmp=%d idle=%d",
+             menu_shown, canon_gui_front_buffer_disabled(), bmp_is_on(), bmp_is_drawing_to_idle());
     redraw_flood_stop = 1;
 }
 
@@ -4813,20 +5105,54 @@ static void start_redraw_flood()
     task_create("menu_redraw_flood", 0x1c, 0, menu_redraw_flood, 0);
 }
 
+/*
+ * Set when ML opened Canon's menu as a backdrop for the ML menu.
+ *
+ * On this port GUIMODE_ML_MENU is 2 outside LiveView, which is also Canon's
+ * menu mode.  When the ML menu closes, gui_state can still be
+ * GUISTATE_MENUDISP; the old code returned early in that state and left
+ * Canon's menu open.  ML then re-enabled the front buffer and asked for a
+ * redraw over that menu, which eventually froze the GUI or produced Canon
+ * error 99.  Remember whether the menu was ours so we can close it explicitly
+ * without dismissing a dialog the user opened.
+ */
 static void piggyback_canon_menu()
 {
 #ifdef GUIMODE_ML_MENU
     int new_gui_mode = GUIMODE_ML_MENU;
     if (!new_gui_mode) return;
-    if (sensor_cleaning) return;
-    if (gui_state == GUISTATE_MENUDISP) return;
+    if (sensor_cleaning)
+    {
+        ML_TRACE(1, "[ML] piggyback skipped: sensor cleaning");
+        return;
+    }
+    if (gui_state == GUISTATE_MENUDISP)
+    {
+        ML_TRACE(1, "[ML] piggyback skipped: gui_state=MENUDISP");
+        return;
+    }
     NotifyBoxHide();
+
     if (new_gui_mode != (int)CURRENT_GUI_MODE) 
     { 
-        start_redraw_flood();
+        canon_menu_piggybacked = 1;
+        ML_TRACE(1, "[ML] piggyback: mode %d -> %d", CURRENT_GUI_MODE, new_gui_mode);
+        /*
+         * The flood is for masking Canon's photo-mode menu backdrop.
+         * In LiveView each full menu redraw takes 75-230ms and the flood
+         * makes the initial open blink badly, so do a single redraw instead
+         * (menu_open() issues it after the mode switch).
+         */
+        if (!lv) start_redraw_flood();
         if (lv) bmp_off(); // mask out the underlying Canon menu :)
+        menu_trace_state("piggyback:bmp_off");
         SetGUIRequestMode(new_gui_mode); msleep(200); 
         // bmp will be enabled after first redraw
+        menu_trace_state("piggyback:after_sleep");
+    }
+    else
+    {
+        ML_TRACE(1, "[ML] piggyback: already in mode %d", new_gui_mode);
     }
 #endif
 }
@@ -4834,9 +5160,37 @@ static void piggyback_canon_menu()
 static void close_canon_menu()
 {
 #ifdef GUIMODE_ML_MENU
-    if (CURRENT_GUI_MODE == 0) return;
     if (sensor_cleaning) return;
-    if (gui_state == GUISTATE_MENUDISP) return;
+
+    if (gui_state == GUISTATE_MENUDISP)
+    {
+        if (!canon_menu_piggybacked)
+            return; // a Canon dialog the user opened; leave it alone
+
+        ML_TRACE(1, "[ML] close_canon_menu: closing piggybacked Canon menu");
+        canon_menu_piggybacked = 0;
+
+        if (lv) bmp_off(); // mask out the underlying Canon menu :)
+
+        /*
+         * SetGUIRequestMode(0) is ignored while gui_state is MENUDISP.
+         * The MENU button is what actually leaves Canon's menu.
+         */
+        fake_simple_button(BGMT_MENU);
+        for (int i = 0; i < 20 && gui_state == GUISTATE_MENUDISP; i++)
+            msleep(50);
+
+        if (gui_state == GUISTATE_MENUDISP)
+        {
+            SetGUIRequestMode(0);
+            msleep(100);
+        }
+        // bitmap will be re-enabled in the caller
+        return;
+    }
+
+    canon_menu_piggybacked = 0;
+    if (CURRENT_GUI_MODE == 0) return;
     if (lv) bmp_off(); // mask out the underlying Canon menu :)
     SetGUIRequestMode(0);
     msleep(100);
@@ -4853,6 +5207,11 @@ static void close_canon_menu()
 static void menu_open() 
 { 
     if (menu_shown) return;
+
+    uint32_t t0 = get_ms_clock_value();
+    ML_TRACE(2, "[ML] menu_open: lv=%d gui_state=%d mode=%d", lv, gui_state, CURRENT_GUI_MODE);
+    ML_TRACE(2, "[ML] camera state: shoot_mode=%d iso=%d tv=%d av=%d",
+             shooting_mode, lens_info.raw_iso, lens_info.raw_shutter, lens_info.aperture);
 
     
     // start in my menu, if configured
@@ -4881,18 +5240,35 @@ static void menu_open()
     //~ menu_hidden_should_display_help = 0;
     if (lv) menu_zebras_mirror_dirty = 1;
 
+    menu_trace_state("menu_open:shown");
+
+    /*
+     * Open/switch the Canon backdrop first, then lock it.  In LiveView the
+     * MENU button opens Canon's static menu; that is more reliable than
+     * SetGUIRequestMode(28), which leaves Canon refreshing the LV bitmap.
+     */
     piggyback_canon_menu();
+    menu_trace_state("menu_open:after_piggyback");
+    canon_gui_disable_front_buffer(0);
+    menu_trace_state("menu_open:locked");
     canon_gui_disable_front_buffer(0);
     if (lv && EXT_MONITOR_CONNECTED) clrscr();
 
     CancelDateTimer();
 
     menu_redraw_full();
+
+    ML_TRACE(2, "[ML] menu_open done in %dms", (int)(get_ms_clock_value() - t0));
+    menu_trace_state("menu_open:done");
 }
 static void menu_close() 
 { 
     if (!menu_shown) return;
     menu_shown = false;
+    menu_trace_state("menu_close:start");
+
+    uint32_t t0 = get_ms_clock_value();
+    ML_TRACE(2, "[ML] menu_close: lv=%d gui_state=%d mode=%d", lv, gui_state, CURRENT_GUI_MODE);
 
     customize_mode = 0;
     update_disp_mode_bits_from_params();
@@ -4901,9 +5277,34 @@ static void menu_close()
     menu_lv_transparent_mode = 0;
     
     close_canon_menu();
+    menu_trace_state("menu_close:after_canon");
+    apply_pending_expo();
+    apply_pending_picstyle();
     canon_gui_enable_front_buffer(0);
-    redraw();
+    menu_trace_state("menu_close:enabled");
+
+    /*
+     * Do not post MLEV_REDRAW while Canon still owns the display.  On this
+     * port GUI_Control(-7) is rejected in that state (the DryOS log ends with
+     * "GUI_Control_Post(-7)"), and the GUI can freeze.  If the piggybacked
+     * menu could not be closed, leave Canon's display alone.
+     */
+    if (gui_state != GUISTATE_MENUDISP)
+        redraw();
     if (lv) bmp_on();
+
+    ML_TRACE(2, "[ML] menu_close done in %dms", (int)(get_ms_clock_value() - t0));
+    menu_trace_state("menu_close:done");
+
+    /* Do not keep the 86 KB menu snapshot while shooting. */
+    if (menu_backup)
+    {
+        free(menu_backup);
+        menu_backup = 0;
+    }
+    menu_backup_failed = 0;
+    menu_backup_valid = 0;
+    menu_idle_valid = 0;
 }
 
 /*
@@ -4949,7 +5350,8 @@ menu_task( void* unused )
                 ?   /* repeat delay when holding a key */
                     COERCE(100 + keyrep_countdown*5, 20, 100)
                 :   /* otherwise (no keys held) */
-                    (transparent_menu_magic_zoom ? 2000 : 500 );
+                    (transparent_menu_magic_zoom ? 2000 :
+                     (lv && menu_shown) ? 10 : 500);
 
         int rc = take_semaphore( gui_sem, dt );
 
@@ -4994,17 +5396,50 @@ menu_task( void* unused )
                 /* should we still display the menu? */
                 if (sensor_cleaning ||
                     initial_mode != shooting_mode ||
-                    gui_state == GUISTATE_MENUDISP ||
+                    (gui_state == GUISTATE_MENUDISP && !(lv && canon_menu_piggybacked)) ||
                     (!DISPLAY_IS_ON && CURRENT_GUI_MODE != GUIMODE_PLAY))
                 {
                     /* close ML menu */
+                    ML_TRACE(1, "[ML] menu_task: closing menu (clean=%d mode_changed=%d menudisp=%d display=%d lv=%d gui=%d mode=%d)",
+                             sensor_cleaning, initial_mode != shooting_mode,
+                             gui_state == GUISTATE_MENUDISP, DISPLAY_IS_ON,
+                             lv, gui_state, CURRENT_GUI_MODE);
                     gui_stop_menu();
                     continue;
                 }
 
+#ifdef CONFIG_450D
+                /*
+                 * LV watchdog: Canon clears the dirty bit while repainting
+                 * its own bitmap.  Re-arm it and copy the already rendered
+                 * menu back from the idle buffer.  This is far cheaper than
+                 * a full 150-250ms menu redraw.
+                 */
+                if (lv && menu_shown)
+                {
+                    static int repaint_count = 0;
+                    canon_gui_disable_front_buffer(0);
+                    menu_repaint_from_idle();
+                    canon_gui_disable_front_buffer(0);
+#ifdef CONFIG_VXWORKS
+                    /* Canon may change the palette while repainting LV. */
+                    set_ml_palette();
+#endif
+                    if ((++repaint_count % 100) == 0)
+                        ML_TRACE(3, "[ML] menu_task: LV idle repaint #%d fb=%d", repaint_count,
+                                 canon_gui_front_buffer_disabled());
+                    if (!menu_damage) continue;
+                }
+#endif
+
                 /* redraw either periodically (every 500ms),
                  * or on request (menu_damage) */
-                if ((!menu_help_active && !menu_lv_transparent_mode) || menu_damage) {
+                if ((!menu_help_active && !menu_lv_transparent_mode &&
+                     !(lv && canon_menu_piggybacked)) || menu_damage) {
+                    ML_TRACE(3, "[ML] menu_task: redraw request damage=%d help=%d transparent=%d lv=%d gui=%d mode=%d fb=%d bmp=%d idle=%d",
+                             menu_damage, menu_help_active, menu_lv_transparent_mode,
+                             lv, gui_state, CURRENT_GUI_MODE,
+                             canon_gui_front_buffer_disabled(), bmp_is_on(), bmp_is_drawing_to_idle());
                     menu_redraw();
                 }
             }
@@ -5013,11 +5448,21 @@ menu_task( void* unused )
                 /* menu no longer displayed */
                 /* if we changed anything in the menu, save config */
                 extern int config_autosave;
-                if (config_autosave && (config_dirty || menu_flags_save_dirty) && NOT_RECORDING && !ml_shutdown_requested)
+                if (config_autosave && (config_dirty || menu_flags_save_dirty) && NOT_RECORDING && !ml_shutdown_requested && !config_save_deferred())
                 {
+                    /* Tell the user why leaving the menu takes a moment:
+                     * config_save() writes magic.cfg and module settings to
+                     * the card from this task.  Draw once before the blocking
+                     * write so the message is on screen while it runs. */
+                    statusbar_message("Saving settings, wait...", 0);
+                    intervalometer_statusbar_step(1);
+
+                    uint32_t t0 = get_ms_clock_value();
                     config_save();
+                    ML_TRACE(2, "[ML] config_save took %dms", (int)(get_ms_clock_value() - t0));
                     config_dirty = 0;
                     menu_flags_save_dirty = 0;
+                    statusbar_clear();
                 }
             }
         }
@@ -5512,7 +5957,7 @@ static void menu_save_flags(char* filename)
     FILE * file = FIO_CreateFile(filename);
     if (!file)
         goto end;
-    
+
     FIO_WriteFile(file, cfg, strlen(cfg));
 
     FIO_CloseFile( file );

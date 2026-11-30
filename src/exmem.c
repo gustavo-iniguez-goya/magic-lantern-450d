@@ -4,6 +4,7 @@
 #include "bmp.h"
 #include "property.h"
 #include "lens.h"
+#include "boot-log.h"
 
 extern void* _malloc(size_t size);
 extern void _free(void* ptr);
@@ -52,19 +53,33 @@ static void freeCBR_nowait(unsigned int a)
 
 void _shoot_free_suite(struct memSuite * hSuite)
 {
+    if (!hSuite)
+        return;
+
     FreeMemoryResource(hSuite, freeCBR, 0);
-    take_semaphore(free_sem, 0);
+    if (take_semaphore(free_sem, 1000))
+    {
+        /* No completion: do not wedge the caller while it holds mem_sem. */
+        boot_log_alloc_error("shoot free timeout suite=%x task=%s",
+                             (unsigned int)hSuite,
+                             get_current_task_name() ? get_current_task_name() : "?");
+    }
     if (hSuite == entire_memory_allocated) entire_memory_allocated = 0;
 }
 
 static void allocCBR(unsigned int priv, struct memSuite * hSuite)
 {
     alloc_msg_t *suite_info = (alloc_msg_t *)priv;
-    
-    /* in case we timed out last time, immediately free the newly allocated suite (its the one that timed out) */
+    if (!suite_info)
+        return;
+
+    /* in case we timed out last time, immediately free the newly allocated suite (its the one that timed out).
+     * Canon can also complete a failed request with a NULL suite, so never
+     * pass NULL to FreeMemoryResource. */
     if(suite_info->timed_out)
     {
-        FreeMemoryResource(hSuite, freeCBR_nowait, 0);
+        if (hSuite)
+            FreeMemoryResource(hSuite, freeCBR_nowait, 0);
         _free(suite_info);
         return;
     }
@@ -128,7 +143,9 @@ unsigned int exmem_clear(struct memSuite * hSuite, char fill)
 static struct memSuite *shoot_malloc_suite_int(size_t size, int relaxed)
 {
     alloc_msg_t *suite_info = _malloc(sizeof(alloc_msg_t));
-    
+    if (!suite_info)
+        return NULL;
+
     suite_info->ret = NULL;
     suite_info->timed_out = 0;
     suite_info->size = size;
@@ -139,16 +156,36 @@ static struct memSuite *shoot_malloc_suite_int(size_t size, int relaxed)
     int r = take_semaphore(suite_info->sem, 1000);
     if (r)
     {
+        /* The request is left queued; allocCBR() frees the late suite and this
+         * bookkeeping structure when (if) it completes. */
         suite_info->timed_out = 1;
+        boot_log_alloc_error("shoot alloc timeout size=%d task=%s", (int)size,
+                             get_current_task_name() ? get_current_task_name() : "?");
         return NULL;
     }
     
     struct memSuite * hSuite = suite_info->ret;
     _free(suite_info);
+
+    /* A stale completion (see the timed_out race above) can hand back no
+     * suite even though the semaphore was given.  Never dereference NULL. */
+    if (!hSuite)
+    {
+        boot_log_alloc_error("shoot alloc null suite size=%d task=%s", (int)size,
+                             get_current_task_name() ? get_current_task_name() : "?");
+        return NULL;
+    }
     
     if(!relaxed)
     {
-        ASSERT((int)size <= hSuite->size);
+        if ((int)size > hSuite->size)
+        {
+            /* Should not happen; report and release instead of asserting. */
+            boot_log_alloc_error("shoot alloc short suite %d>%d",
+                                 (int)size, (int)hSuite->size);
+            FreeMemoryResource(hSuite, freeCBR_nowait, 0);
+            return NULL;
+        }
     }
     
     return hSuite;
@@ -209,6 +246,8 @@ struct memSuite * _shoot_malloc_suite_contig(size_t size)
     if(size > 0)
     {
         alloc_msg_t *suite_info = _malloc(sizeof(alloc_msg_t));
+        if (!suite_info)
+            return NULL;
         
         suite_info->ret = NULL;
         suite_info->timed_out = 0;
@@ -221,13 +260,31 @@ struct memSuite * _shoot_malloc_suite_contig(size_t size)
         if (r)
         {
             suite_info->timed_out = 1;
+            boot_log_alloc_error("shoot contig timeout size=%d task=%s", (int)size,
+                                 get_current_task_name() ? get_current_task_name() : "?");
             return NULL;
         }
         
         struct memSuite * hSuite = suite_info->ret;
         _free(suite_info);
-        
-        ASSERT((int)size <= hSuite->size);
+
+        if (!hSuite)
+        {
+            boot_log_alloc_error("shoot contig null suite size=%d task=%s", (int)size,
+                                 get_current_task_name() ? get_current_task_name() : "?");
+            return NULL;
+        }
+
+        if ((int)size > hSuite->size)
+        {
+            /* Should not happen; release instead of asserting. */
+            boot_log_alloc_error("shoot contig short suite %d>%d task=%s",
+                                 (int)size, (int)hSuite->size,
+                                 get_current_task_name() ? get_current_task_name() : "?");
+            FreeMemoryResource(hSuite, freeCBR_nowait, 0);
+            return NULL;
+        }
+
         return hSuite;
     }
     else
@@ -273,9 +330,20 @@ void _shoot_free(void* ptr)
     if (!ptr) return;
     if ((intptr_t)ptr & 3) return;
     struct memSuite * hSuite = *(struct memSuite **)(ptr - 4);
+    if (!hSuite)
+    {
+        boot_log_alloc_error("shoot free null suite ptr=%x", (unsigned int)ptr);
+        return;
+    }
     //~ printf("shoot_free(%x) hSuite=%x\n", ptr, hSuite);
     FreeMemoryResource(hSuite, freeCBR, 0);
-    take_semaphore(free_sem, 0);
+    if (take_semaphore(free_sem, 1000))
+    {
+        /* Lost completion: report and continue.  Hanging here used to freeze
+         * the whole of ML because the caller holds mem_sem. */
+        boot_log_alloc_error("shoot free timeout ptr=%x suite=%x",
+                             (unsigned int)ptr, (unsigned int)hSuite);
+    }
     if (hSuite == entire_memory_allocated) entire_memory_allocated = 0;
 }
 
@@ -599,32 +667,29 @@ void _srm_free(void* ptr)
 
 int _srm_get_max_region()
 {
-    if (!srm_buffer_size)
-    {
-        /* do a quick test malloc just to check the size */
-        void* test_suite = _srm_malloc_suite(1);
-        if (test_suite) _srm_free_suite(test_suite);
-    }
-    
-    return srm_buffer_size;
+    /* Must not allocate: this is called from the allocator search with
+     * mem_sem held, and probing costs a full SRM job request.  The real size
+     * is learned by the first actual allocation. */
+    if (srm_buffer_size)
+        return srm_buffer_size;
+
+    /* Same assumption as _shoot_get_free_space(). */
+    return (int)(32 * 1024 * 1024);
 }
 
 int _srm_get_free_space()
 {
-    if (!srm_malloc_hSuite)
+    if (srm_allocated)
     {
-        if (srm_allocated)
-        {
-            /* somebody else already allocated everything */
-            return 0;
-        }
+        /* somebody else already allocated everything */
+        return 0;
     }
-    
+
     if (!srm_buffer_size)
     {
-        /* do a quick test malloc just to check the size */
-        void* test_suite = _srm_malloc_suite(1);
-        if (test_suite) _srm_free_suite(test_suite);
+        /* Unknown until the first allocation; assume the typical RAW buffer
+         * size instead of probing (a probe allocates a shooting buffer). */
+        return (int)(32 * 1024 * 1024);
     }
     
     if (srm_malloc_hSuite)

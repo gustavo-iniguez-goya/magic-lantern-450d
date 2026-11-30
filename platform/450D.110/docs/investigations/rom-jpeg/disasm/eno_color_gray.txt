@@ -1,0 +1,92 @@
+
+/home/x/work/ROM1.BIN:     file format binary
+
+
+Disassembly of section .data:
+
+ffbde70c <.data+0x3de70c>:
+ffbde70c:	e92d4ff0 	push	{r4, r5, r6, r7, r8, r9, sl, fp, lr}
+ffbde710:	e24dd008 	sub	sp, sp, #8
+ffbde714:	e590e980 	ldr	lr, [r0, #2432]	; 0x980
+ffbde718:	e1a0e10e 	lsl	lr, lr, #2
+ffbde71c:	e5917004 	ldr	r7, [r1, #4]
+ffbde720:	e591c018 	ldr	ip, [r1, #24]
+ffbde724:	e58de000 	str	lr, [sp]
+ffbde728:	e08ca002 	add	sl, ip, r2
+ffbde72c:	e59029c0 	ldr	r2, [r0, #2496]	; 0x9c0
+ffbde730:	e5918008 	ldr	r8, [r1, #8]
+ffbde734:	e58d2004 	str	r2, [sp, #4]
+ffbde738:	e3570000 	cmp	r7, #0
+ffbde73c:	e1a0b003 	mov	fp, r3
+ffbde740:	e59099c4 	ldr	r9, [r0, #2500]	; 0x9c4
+ffbde744:	da000042 	ble	0xffbde854
+ffbde748:	e59d3000 	ldr	r3, [sp]
+ffbde74c:	e1a04009 	mov	r4, r9
+ffbde750:	e3570008 	cmp	r7, #8
+ffbde754:	b1a06007 	movlt	r6, r7
+ffbde758:	a3a06008 	movge	r6, #8
+ffbde75c:	e25be000 	subs	lr, fp, #0
+ffbde760:	e0849103 	add	r9, r4, r3, lsl #2
+ffbde764:	e1a0500a 	mov	r5, sl
+ffbde768:	da000035 	ble	0xffbde844
+ffbde76c:	e5943000 	ldr	r3, [r4]
+ffbde770:	e59d2004 	ldr	r2, [sp, #4]
+ffbde774:	e35e0008 	cmp	lr, #8
+ffbde778:	b1a0c00e 	movlt	ip, lr
+ffbde77c:	a3a0c008 	movge	ip, #8
+ffbde780:	e2560001 	subs	r0, r6, #1
+ffbde784:	e7921103 	ldr	r1, [r2, r3, lsl #2]
+ffbde788:	e2844010 	add	r4, r4, #16
+ffbde78c:	e1a02005 	mov	r2, r5
+ffbde790:	4a000027 	bmi	0xffbde834
+ffbde794:	e35c0008 	cmp	ip, #8
+ffbde798:	979ff10c 	ldrls	pc, [pc, ip, lsl #2]
+ffbde79c:	ea000020 	b	0xffbde824
+ffbde7a0:	ffbde824 			; <UNDEFINED> instruction: 0xffbde824
+ffbde7a4:	ffbde818 			; <UNDEFINED> instruction: 0xffbde818
+ffbde7a8:	ffbde80c 			; <UNDEFINED> instruction: 0xffbde80c
+ffbde7ac:	ffbde800 			; <UNDEFINED> instruction: 0xffbde800
+ffbde7b0:	ffbde7f4 			; <UNDEFINED> instruction: 0xffbde7f4
+ffbde7b4:	ffbde7e8 			; <UNDEFINED> instruction: 0xffbde7e8
+ffbde7b8:	ffbde7dc 			; <UNDEFINED> instruction: 0xffbde7dc
+ffbde7bc:	ffbde7d0 			; <UNDEFINED> instruction: 0xffbde7d0
+ffbde7c0:	ffbde7c4 			; <UNDEFINED> instruction: 0xffbde7c4
+ffbde7c4:	e5d1300e 	ldrb	r3, [r1, #14]
+ffbde7c8:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde7cc:	e5c23007 	strb	r3, [r2, #7]
+ffbde7d0:	e5d1300c 	ldrb	r3, [r1, #12]
+ffbde7d4:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde7d8:	e5c23006 	strb	r3, [r2, #6]
+ffbde7dc:	e5d1300a 	ldrb	r3, [r1, #10]
+ffbde7e0:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde7e4:	e5c23005 	strb	r3, [r2, #5]
+ffbde7e8:	e5d13008 	ldrb	r3, [r1, #8]
+ffbde7ec:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde7f0:	e5c23004 	strb	r3, [r2, #4]
+ffbde7f4:	e5d13006 	ldrb	r3, [r1, #6]
+ffbde7f8:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde7fc:	e5c23003 	strb	r3, [r2, #3]
+ffbde800:	e5d13004 	ldrb	r3, [r1, #4]
+ffbde804:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde808:	e5c23002 	strb	r3, [r2, #2]
+ffbde80c:	e5d13002 	ldrb	r3, [r1, #2]
+ffbde810:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde814:	e5c23001 	strb	r3, [r2, #1]
+ffbde818:	e5d13000 	ldrb	r3, [r1]
+ffbde81c:	e2433080 	sub	r3, r3, #128	; 0x80
+ffbde820:	e5c23000 	strb	r3, [r2]
+ffbde824:	e2500001 	subs	r0, r0, #1
+ffbde828:	e2811010 	add	r1, r1, #16
+ffbde82c:	e0822008 	add	r2, r2, r8
+ffbde830:	5affffd7 	bpl	0xffbde794
+ffbde834:	e24ee008 	sub	lr, lr, #8
+ffbde838:	e35e0000 	cmp	lr, #0
+ffbde83c:	e2855008 	add	r5, r5, #8
+ffbde840:	caffffc9 	bgt	0xffbde76c
+ffbde844:	e2477008 	sub	r7, r7, #8
+ffbde848:	e3570000 	cmp	r7, #0
+ffbde84c:	e08aa188 	add	sl, sl, r8, lsl #3
+ffbde850:	caffffbc 	bgt	0xffbde748
+ffbde854:	e28dd008 	add	sp, sp, #8
+ffbde858:	e8bd8ff0 	pop	{r4, r5, r6, r7, r8, r9, sl, fp, pc}
+ffbde85c:	e1a0f00e 	mov	pc, lr

@@ -1381,6 +1381,11 @@ ST_FUNC void tcc_set_num_callers(int n);
 #define fprintf(stderr, ...) printf(# __VA_ARGS__)
 
 /* hacked I/O functions from tcc-glue.c */
+int _tcc_open(const char *pathname, int flags);
+int _tcc_close(int fd);
+int _tcc_read(int fd, void *buf, int size);
+int _tcc_lseek(int fd, int offset, int whence);
+void _tcc_exit(int code);
 #define open _tcc_open
 #define close _tcc_close
 #define read _tcc_read

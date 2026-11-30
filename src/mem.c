@@ -20,6 +20,13 @@
 #include "menu.h"
 #include "edmac.h"
 #include "util.h"
+#include "shoot.h"
+#include "boot-log.h"
+#include "config.h"
+
+/* Linker-provided ML image bounds, used only to label report addresses.
+ * Also used by src/boot-hack.c and src/installer.c, so present on any port. */
+extern uint32_t _text_start[], _bss_end[];
 
 #ifdef MEM_DEBUG
 #define dbg_printf(fmt,...) { printf(fmt, ## __VA_ARGS__); }
@@ -28,12 +35,28 @@
 #endif
 
 #define MEMCHECK_CHECK          /* disable if running in qemu with -d memcheck */
-#define MEM_SEC_ZONE 16
+/* Reserved head/tail zone per block.  Upstream uses 32.  With 16 the first
+ * 16 bytes of user data share the header's 32-byte cache line; on this
+ * VxWorks port an uncacheable payload write could leave the line with a
+ * stale id while the magic stayed valid ("ID Error ... alias=both", refused
+ * free, leak).  32 keeps the header fields in their own line on every
+ * allocation, including large pano2/yuv12 buffers. */
+#define MEM_SEC_ZONE 32
+#ifdef FEATURE_MEMCHECK_SWEEP
+#define MEMCHECK_ENTRIES 512    /* diagnostics build: keep more block origins */
+#else
 #define MEMCHECK_ENTRIES 256
+#endif
 #define HISTORY_ENTRIES 1024
 
 #define JUST_FREED 0xF12EEEED   /* FREEED */
 #define UNTRACKED 0xFFFFFFFF
+
+/* Stored in the last word of the reserved head zone.  If it does not match,
+ * allocator/flags/length cannot be trusted: the block was overwritten by a
+ * buffer underflow, by Canon reclaiming the memory, or the pointer is not a
+ * memcheck block at all.  Never call a free function through a bad header. */
+#define MEMCHECK_MAGIC 0x4D4C4D43u  /* "MLMC" */
 
 /* used for faking the cacheable flag (internally we must use the same flag as returned by allocator) */
 #define UNCACHEABLE_FLAG 0x8000
@@ -101,6 +124,13 @@ struct mem_allocator
 /* Canon stubs */
 extern int GetMemoryInformation(int* total, int* free);
 extern int GetSizeOfMaxRegion(int* max_region);
+
+#ifdef CONFIG_VXWORKS
+/* VxWorks TCB query also used by src/tasks.c.  For task_id 0 it returns the
+ * current task.  info[10] = stack size, info[12] = used, info[13] = free
+ * (the 0xEE stack-fill high-water mark).  Returns 0 on success. */
+extern int get_task_info(int task_id, int *info);
+#endif
 
 int GetFreeMemForAllocateMemory()
 {
@@ -243,7 +273,11 @@ struct memcheck_hdr
     uint16_t flags;
     unsigned int length;    /* maybe this too, depending on allocator */
     unsigned int id;        /* on double free attempts, we will read this one after free */
+    unsigned int magic;     /* MEMCHECK_MAGIC; occupies bytes 12..15 of the head zone */
 };
+
+/* The header must fit entirely in the reserved head zone. */
+typedef char memcheck_hdr_fits[(MEM_SEC_ZONE >= sizeof(struct memcheck_hdr)) ? 1 : -1];
 
 struct memcheck_entry
 {
@@ -257,9 +291,82 @@ struct memcheck_entry
 static struct memcheck_entry memcheck_entries[MEMCHECK_ENTRIES];
 static unsigned int memcheck_bufpos = 0;
 
+/* Allocation sites lost because the tracking table was full, and entries
+ * reclaimed from earlier failures.  Visible in Debug -> Free Memory. */
+static int memcheck_untracked_blocks = 0;
+static int memcheck_reclaimed_entries = 0;
+static int memcheck_refused_frees = 0;
+static unsigned int memcheck_refused_bytes = 0;
+
 static volatile int last_error = 0;
+static int last_error_reported = 0;
+/* Set while the low-priority sweep holds mem_sem: the strip and the boot log
+ * take bmp_lock / use FIO-adjacent paths, and a task holding bmp_lock may be
+ * waiting for mem_sem.  The sweep reports after releasing mem_sem. */
+static volatile int memcheck_defer_report = 0;
 static char last_error_msg_short[20] = "";
-static char last_error_msg[100] = "";
+static char last_error_msg[320] = "";
+
+/* Periodic guard sweep, so the first corruption is timestamped even if the
+ * user never opens Debug -> Free Memory.  Hidden flag: mem.sweep=<ms>,
+ * 0 disables it.  Port-gated: it costs a task and a 1 Hz mem_sem hold, which
+ * only the diagnostic build should pay. */
+#ifdef FEATURE_MEMCHECK_SWEEP
+static CONFIG_INT("mem.sweep", mem_sweep_ms, 1000);
+#endif
+
+/* Surface memory failures on the 450D status strip.  Corruption reports have
+ * priority over ordinary allocation failures, and repeated identical
+ * allocation failures do not spam the strip. */
+#if defined(CONFIG_450D)
+static int mem_statusbar_corruption = 0;
+static int mem_statusbar_suspended = 0;
+static char mem_statusbar_last[24] = "";
+
+/* Boot-time probes (module relocate sizing) must not raise the persistent
+ * status error: they only predict a later allocation, and the failure is
+ * already in BOOT.LOG and Debug -> Free Memory.  Keep this window tiny and
+ * always resume it. */
+void mem_statusbar_warn_suspend(int suspend)
+{
+    mem_statusbar_suspended = suspend;
+}
+
+static void mem_statusbar_warn(const char* short_msg, int corruption)
+{
+    if (mem_statusbar_suspended)
+        return;
+
+    if (!short_msg || !short_msg[0])
+        return;
+
+    if (!corruption && mem_statusbar_corruption)
+        return;
+
+    if (corruption)
+        mem_statusbar_corruption = 1;
+
+    if (strcmp(mem_statusbar_last, short_msg) == 0)
+        return;
+
+    snprintf(mem_statusbar_last, sizeof(mem_statusbar_last), "%s", short_msg);
+
+    char warn[64];
+    snprintf(warn, sizeof(warn), "WARNING: %s", short_msg);
+    statusbar_error_msg(warn);
+}
+#else
+void mem_statusbar_warn_suspend(int suspend)
+{
+    (void)suspend;
+}
+
+static void mem_statusbar_warn(const char* short_msg, int corruption)
+{
+    (void)short_msg;
+    (void)corruption;
+}
+#endif
 
 static char* file_name_without_path(const char* file)
 {
@@ -267,6 +374,49 @@ static char* file_name_without_path(const char* file)
     char* fn = (char*)file + strlen(file) - 1;
     while (fn > file && *(fn-1) != '/') fn--;
     return fn;
+}
+
+/* Which task holds mem_sem and what it is doing.  A task stuck inside a Canon
+ * allocator or resource call *while holding mem_sem* blocks every other ML
+ * allocation forever, and the boot trace simply stops at whatever that task was
+ * doing.  The watchdog below writes the owner and the operation from another
+ * task (FIO does not need mem_sem), which is the only way to see the deadlock
+ * on the card.  See PITFALLS 15.8a / 15.10.
+ *
+ * Recorded *after* take_semaphore() returns, so the fields always name the
+ * holder, never a waiter: with several tasks queued on mem_sem, the waiter that
+ * wrote the fields last would otherwise mask the task that is actually stuck. */
+static volatile const char* mem_owner_task = 0;
+static volatile unsigned int mem_owner_since = 0;
+static volatile int mem_owner_reported = 0;
+static char mem_owner_what[72] = "";
+
+static void mem_owner_what_set(const char* what, int size, const char* file, unsigned int line)
+{
+    if (!what)
+        what = "?";
+
+    if (file)
+        snprintf(mem_owner_what, sizeof(mem_owner_what), "%s %dB %s:%d",
+                 what, size, file_name_without_path(file), (int)line);
+    else
+        snprintf(mem_owner_what, sizeof(mem_owner_what), "%s %dB", what, size);
+}
+
+static void mem_owner_begin(const char* what, int size, const char* file, unsigned int line)
+{
+    const char* task = get_current_task_name();
+
+    mem_owner_what_set(what, size, file, line);
+    mem_owner_reported = 0;
+    mem_owner_since = get_ms_clock_value();
+    mem_owner_task = task ? task : "?";
+}
+
+static void mem_owner_end(void)
+{
+    mem_owner_task = 0;
+    mem_owner_since = 0;
 }
 
 /* warning: can't call this twice in the same printf */
@@ -329,107 +479,433 @@ static const char * format_memory_size_and_flags( unsigned size, unsigned flags)
     return str;
 }
 
-/* second arg is optional, -1 if not available */
-static unsigned int memcheck_check(unsigned int ptr, unsigned int entry)
+/* Report label for a block address.  The address may be either cache alias, so
+ * normalise with CACHEABLE() first; ML's own image is identified from the
+ * linker symbols, not from hardcoded addresses.  The extra 450D bands are
+ * empirical (both aliases resolve to the cacheable address above) and only
+ * refine the label - an unknown region is reported as "ram". */
+static const char* mem_region_name(unsigned int ptr)
+{
+    unsigned int p = (unsigned int)CACHEABLE((void*)ptr);
+
+    if (p >= (unsigned int)_text_start && p < (unsigned int)_bss_end)
+        return "mlram";
+
+#ifdef CONFIG_450D
+    if (p < 0x00980000) return "low";
+    if (p >= 0x07000000 && p < 0x08000000) return "shoot";
+    if (p >= 0x05000000 && p < 0x06000000) return "srm";
+#endif
+
+    return "ram";
+}
+
+static const char* mem_allocator_name(unsigned int allocator)
+{
+    if (allocator < COUNT(allocators))
+        return allocators[allocator].name;
+    return "unk";
+}
+
+/* True when both addresses refer to the same physical block, whichever alias
+ * the allocator returned and whichever alias the caller holds. */
+static int mem_same_block(unsigned int a, unsigned int b)
+{
+    return (unsigned int)CACHEABLE((void*)a) == (unsigned int)CACHEABLE((void*)b);
+}
+
+/* True when this header view names the live entry for `base`: valid magic, a
+ * tracked id, and that entry still points at this block. */
+static int memcheck_hdr_names_block(struct memcheck_hdr * hdr, unsigned int base)
+{
+    if (hdr->magic != MEMCHECK_MAGIC)
+        return 0;
+    if (hdr->id >= MEMCHECK_ENTRIES)
+        return 0;
+
+    unsigned int ptr = memcheck_entries[hdr->id].ptr;
+    return ptr && ptr != (unsigned int)PTR_INVALID && mem_same_block(ptr, base);
+}
+
+/* Return the header view that belongs to this live block.
+ *
+ * The header is written through whichever alias the allocator returned
+ * (cacheable for AllocateMemory/shoot_malloc), while the caller of a MEM_DMA
+ * block holds the other alias.  After the allocator reuses an address, the
+ * other view can still contain the *previous* block's header: same magic, old
+ * id, and for a same-size block even the same length.  Trust only the view
+ * that names a tracked entry for this pointer; if neither does, prefer the
+ * cacheable view (where the header is normally written).  This is used for the
+ * header fields only - the guard checks below still look at the DRAM view, so
+ * a real DMA overrun is still caught. */
+static struct memcheck_hdr * memcheck_live_hdr(unsigned int base)
+{
+    struct memcheck_hdr * hdr_u = (struct memcheck_hdr *)base;
+    unsigned int base_c = (unsigned int)CACHEABLE((void*)base);
+
+    if (base_c == base)
+        return hdr_u;
+
+    struct memcheck_hdr * hdr_c = (struct memcheck_hdr *)base_c;
+
+    if (memcheck_hdr_names_block(hdr_c, base))
+        return hdr_c;
+    if (memcheck_hdr_names_block(hdr_u, base))
+        return hdr_u;
+    if (hdr_c->magic == MEMCHECK_MAGIC)
+        return hdr_c;
+    return hdr_u;
+}
+
+/* Write [base, base+len) back to DRAM and drop its cache line(s).
+ *
+ * memcheck's header and guard bytes are CPU data, but the blocks are DMA
+ * buffers whose payload goes through the other alias.  Writing the header
+ * through the cacheable alias and then flushing the line keeps DRAM and both
+ * views coherent; otherwise a dirty line written by a previous free (with the
+ * old JUST_FREED id) can be evicted over the next allocation's header.  Drop
+ * the line rather than only cleaning it: a cached-clean guard would later let
+ * the tail check treat a real DMA overrun as an artifact. */
+static void memcheck_flush_region(unsigned int base, unsigned int len)
+{
+    if (!len)
+        return;
+
+    unsigned int first = (unsigned int)CACHEABLE((void*)base) & ~31u;
+    unsigned int last = (unsigned int)CACHEABLE((void*)(base + len - 1)) & ~31u;
+
+    for (;;)
+    {
+        clean_invalidate_d_cache_line((void*)first);
+        if (first >= last)
+            break;
+        first += 32;
+    }
+
+    drain_write_buffer();
+}
+
+/* Head zone: reserved bytes still 0xA5, magic intact.  Returns 2 on damage. */
+static unsigned int memcheck_head_bad(unsigned char* base, unsigned int* where)
+{
+    unsigned int bad = 0;
+
+    for (int pos = sizeof(struct memcheck_hdr); pos < MEM_SEC_ZONE; pos++)
+    {
+        if (base[pos] != 0xA5)
+        {
+            bad = 2;
+            *where = (unsigned int)pos;
+        }
+    }
+
+    if (((struct memcheck_hdr *)base)->magic != MEMCHECK_MAGIC)
+    {
+        bad = 2;
+        *where = MEM_SEC_ZONE;
+    }
+
+    return bad;
+}
+
+/* Tail zone: reserved bytes still 0xA5.  Returns 4 on damage, and the number
+ * of bytes past the end of the data that were touched. */
+static unsigned int memcheck_tail_bad(unsigned char* base, unsigned int len, unsigned int* over)
+{
+    unsigned int bad = 0;
+
+    /* 24 MB is above the largest allocation this port makes; a larger value
+     * is a garbage length and walking it could read far outside the block. */
+    if (len >= (24u * 1024 * 1024))
+        return 0;
+
+    for (int pos = 0; pos < MEM_SEC_ZONE; pos++)
+    {
+        int pos2 = MEM_SEC_ZONE + (int)len + pos;
+        if (base[pos2] != 0xA5)
+        {
+            bad = 4;
+            *over = (unsigned int)(pos + 1);
+        }
+    }
+
+    return bad;
+}
+
+/* second arg is optional, 0xFFFFFFFF if not available */
+static unsigned int memcheck_check(unsigned int ptr, unsigned int entry,
+                                   const char* free_file, unsigned int free_line)
 {
 #ifndef MEMCHECK_CHECK
     return 0;
 #endif
 
     unsigned int failed = 0;
-    unsigned int failed_pos = 0;
-    
-    for(int pos = sizeof(struct memcheck_hdr); pos < MEM_SEC_ZONE; pos++)
+    unsigned int failed_head = 0;
+    unsigned int failed_over = 0;
+
+    /* Never dereference something that cannot be an ML pointer.  A bad free or
+     * a stale entry used to make memcheck read arbitrary addresses.  Check the
+     * cacheable address: on DryOS ports the caller's pointer for a DMA block is
+     * the |0x40000000 alias, which a raw range test would reject. */
+    if (!IS_ML_PTR(CACHEABLE((void*)ptr)))
     {
-        unsigned char value = ((unsigned char *)ptr)[pos];
-        // dbg_printf("free check %d %x\n ", pos, value);
-        if (value != 0xA5)
+        if (!last_error)
         {
-            failed |= 2;
-            failed_pos = pos;
+            last_error = 32;
+            snprintf(last_error_msg_short, sizeof(last_error_msg_short), "bad ptr");
+            snprintf(last_error_msg, sizeof(last_error_msg),
+                "bad pointer %x, not an ML address, free %s:%d task %s",
+                ptr, free_file ? free_file : "?", (int)free_line,
+                get_current_task_name() ? get_current_task_name() : "?");
+            if (!memcheck_defer_report)
+            {
+                last_error_reported = 1;
+                mem_statusbar_warn(last_error_msg_short, 1);
+                boot_log_mem_error(last_error_msg);
+            }
         }
-    }
-    for(int pos = 0; pos < MEM_SEC_ZONE; pos++)
-    {
-        int pos2 = MEM_SEC_ZONE + ((struct memcheck_hdr *)ptr)->length + pos;
-        unsigned char value = ((unsigned char *)ptr)[pos2];
-        // dbg_printf("free check %d %x\n ", pos2, value);
-        if (value != 0xA5)
-        {
-            failed |= 4;
-            failed_pos = pos2;
-        }
+        return 32;
     }
 
-    unsigned int id = ((struct memcheck_hdr *)ptr)->id;
+    /* The header is written through whichever alias the allocator returned
+     * (cacheable for AllocateMemory/shoot_malloc), but the caller holds the
+     * uncacheable alias for MEM_DMA blocks, and __mem_free() derives the base
+     * from that pointer.  With a write-back D-cache the two views can differ:
+     * the cached one has our header, the uncached one still has the previous
+     * contents of that DRAM.  Check both and say which one was used, instead
+     * of reporting stale DRAM as corruption. */
+    unsigned int ptr_c = (unsigned int)CACHEABLE((void*)ptr);
+    int have_alias = (ptr_c != ptr);
+
+    struct memcheck_hdr * hdr_u = (struct memcheck_hdr *)ptr;
+    struct memcheck_hdr * hdr_c = (struct memcheck_hdr *)ptr_c;
+
+    unsigned int head_u = 0, head_c = 0;
+    memcheck_head_bad((unsigned char*)hdr_u, &head_u);
+    if (have_alias)
+        memcheck_head_bad((unsigned char*)hdr_c, &head_c);
+    else
+        head_c = head_u;
+
+    struct memcheck_hdr * hdr = hdr_u;
+    const char* alias = have_alias ? "u-ok" : "same";
+
+    if (have_alias)
+    {
+        if ((head_u & 2) && !(head_c & 2))
+        {
+            /* Uncached view is stale, cached view has our header. */
+            hdr = hdr_c;
+            alias = "cache";
+            failed |= 2;
+            failed_head = MEM_SEC_ZONE;
+        }
+        else if (head_u & 2)
+        {
+            alias = "bad";
+            failed |= 2;
+            failed_head = MEM_SEC_ZONE;
+        }
+        else if (head_c & 2)
+        {
+            /* DRAM has our header, the cached view is stale. */
+            alias = "cache-old";
+        }
+        else
+        {
+            alias = "both";
+        }
+    }
+    else if (head_u & 2)
+    {
+        failed |= 2;
+        failed_head = MEM_SEC_ZONE;
+    }
+
+    /* The header fields (length, id) come from the view that belongs to this
+     * block, not necessarily from the view used for the guards: see
+     * memcheck_live_hdr().  A reused DMA block otherwise reports the previous
+     * block's id ("ID error") until the header line reaches DRAM. */
+    struct memcheck_hdr * hdr_f = memcheck_live_hdr(ptr);
+
+    /* Tail zone; the offset comes from the live header, the bytes from the
+     * view chosen above.  If it looks damaged, look again through the other
+     * alias: a dirty guard line that never reached DRAM is the same kind of
+     * artifact. */
+    if (hdr->magic == MEMCHECK_MAGIC)
+    {
+        unsigned int len = hdr_f->length;
+        unsigned int tail = memcheck_tail_bad((unsigned char*)hdr, len, &failed_over);
+
+        if ((tail & 4) && have_alias)
+        {
+            struct memcheck_hdr * other = (hdr == hdr_u) ? hdr_c : hdr_u;
+            unsigned int over2 = 0;
+            if (other->magic == MEMCHECK_MAGIC &&
+                !memcheck_tail_bad((unsigned char*)other, len, &over2))
+            {
+                tail = 0;
+                failed_over = 0;
+                if (hdr == hdr_u) alias = "tail-cache";
+            }
+        }
+
+        failed |= tail;
+    }
+
+    unsigned int id = hdr_f->id;
     int id_ok = 0;
+    char id_str[16] = "bad";
 
     if (id == UNTRACKED)
     {
         /* we no longer keep track of this block => nothing to check */
+        snprintf(id_str, sizeof(id_str), "untracked");
     }
     else if (id == JUST_FREED) /* already freed? */
     {
         failed |= 16;
-    }
-    else if (id != entry && entry != 0xFFFFFFFF) /* wrong ID? */
-    {
-        failed |= 8;
+        snprintf(id_str, sizeof(id_str), "freed");
     }
     else if (id >= MEMCHECK_ENTRIES) /* out of range? */
     {
         failed |= 8;
+        snprintf(id_str, sizeof(id_str), "range %d", (int)id);
+    }
+    else if (id != entry && entry != 0xFFFFFFFF)
+    {
+        /* Sweep: the entry index is authoritative and the block is known by
+         * pointer.  A header naming another slot is the previous owner's
+         * header (memcheck_live_hdr) or a stale one; the pointer recovery
+         * below still names this block, so this is not corruption.  Only the
+         * free path keeps the hard ID checks. */
+        snprintf(id_str, sizeof(id_str), "stale %d", (int)id);
     }
     else /* ID looks alright */
     {
         id_ok = 1;
+        snprintf(id_str, sizeof(id_str), "tracked %d", (int)id);
+    }
+
+    /* The ID may belong to a different block: the allocator's base and the
+     * caller's pointer can be two aliases of the same block, so compare
+     * physical addresses. */
+    if (id_ok && !mem_same_block(memcheck_entries[id].ptr, ptr))
+    {
+        id_ok = 0;
+        snprintf(id_str, sizeof(id_str), "stale %d", (int)id);
+    }
+
+    /* Last resort: find the entry that points at this block, whatever the id
+     * field says.  This recovers the allocation site for untracked/garbage
+     * headers. */
+    if (!id_ok)
+    {
+        for (int i = 0; i < MEMCHECK_ENTRIES; i++)
+        {
+            if (memcheck_entries[i].ptr && mem_same_block(memcheck_entries[i].ptr, ptr))
+            {
+                id = i;
+                id_ok = 1;
+                snprintf(id_str, sizeof(id_str), "found %d", i);
+                break;
+            }
+        }
     }
 
     if (failed && !last_error)
     {
         last_error = failed;
 
-        int flags = ((struct memcheck_hdr *)ptr)->flags;
-        int size = ((struct memcheck_hdr *)ptr)->length;
-        int allocator = ((struct memcheck_hdr *)ptr)->allocator;
+        int flags = hdr_f->flags;
+        int size = (int)hdr_f->length;
+        int allocator = hdr_f->allocator;
+        unsigned int w0 = ((unsigned int *)hdr_u)[0];
+        unsigned int w1 = ((unsigned int *)hdr_u)[1];
+        unsigned int w2 = ((unsigned int *)hdr_u)[2];
+        unsigned int w3 = ((unsigned int *)hdr_u)[3];
 
-        char* file = "unk";
+        char size_str[24];
+        if (hdr_f->magic == MEMCHECK_MAGIC)
+            snprintf(size_str, sizeof(size_str), "%s",
+                     format_memory_size_and_flags(size, flags));
+        else
+            snprintf(size_str, sizeof(size_str), "?");
+
+        const char* file = "unk";
         int line = 0;
-        char* task_name = "unk";
-        char* allocator_name = "unk";
+        const char* task_name = "unk";
         if (id_ok)
         {
-            file = (char*) memcheck_entries[id].file;
+            file = memcheck_entries[id].file ? (char*) memcheck_entries[id].file : "unk";
             line = memcheck_entries[id].line;
-            task_name = memcheck_entries[id].task_name;
+            task_name = memcheck_entries[id].task_name ? (char*) memcheck_entries[id].task_name : "unk";
         }
         else
         {
-            task_name = current_task->name;
-        }
-        
-        if (allocator >= 0 && allocator < COUNT(allocators))
-        {
-            allocator_name = allocators[allocator].name;
+            /* Unknown origin; the current task is reported as "found by". */
+            task_name = "?";
         }
 
-        char err_flags[20] = "";
+        char err_flags[40] = "";
         if (failed & 2) STR_APPEND(err_flags, "underflow,");
         if (failed & 4) STR_APPEND(err_flags, "overflow,");
         if (failed & 8) STR_APPEND(err_flags, "ID error,");
         if (failed & 16) STR_APPEND(err_flags, "double free,");
-        if (failed & ~(2|4|8|16)) STR_APPEND(err_flags, "unknown error,");
-        err_flags[strlen(err_flags)-1] = 0;
-        int index_err = (failed & 6);
-        snprintf(last_error_msg_short, sizeof(last_error_msg_short), err_flags);
+        if (failed & ~(2u|4u|8u|16u)) STR_APPEND(err_flags, "unknown error,");
+        if (strlen(err_flags)) err_flags[strlen(err_flags)-1] = 0;
+
+        /* Keep the wording on the status strip short: it reports the first
+         * flags only, e.g. "WARNING: underflow,overflow". */
+        snprintf(last_error_msg_short, sizeof(last_error_msg_short),
+                 "%s%s%s",
+                 (failed & 2) ? "underflow" : "",
+                 (failed & 2) && (failed & 4) ? "," : "",
+                 (failed & 4) ? "overflow" : "");
+        if (!last_error_msg_short[0])
+            snprintf(last_error_msg_short, sizeof(last_error_msg_short), "%s", err_flags);
+
+        /* One line with everything needed to identify the block and the
+         * moment: address, region, alias state, both call sites, allocator,
+         * size, id and the raw header as seen through the caller's alias. */
         snprintf(last_error_msg, sizeof(last_error_msg),
-            "%s[%d/%d] %s(%s) at %s:%d, task %s.",
-            err_flags, index_err ? failed_pos - MEM_SEC_ZONE : 0, index_err ? size : 0,
-            allocator_name, format_memory_size_and_flags(size, flags),
-            file, line, task_name
-        );
+            "%s ptr=%x %s alias=%s alloc-by %s:%d %s, found by %s:%d %s, "
+            "alloc=%s(%d) len=%d(%s) id=%s head=+%d over=+%d mfree=%d "
+            "hdr=%x,%x,%x,%x",
+            err_flags, ptr, mem_region_name(ptr), alias,
+            file, line, task_name,
+            free_file ? free_file : "?", (int)free_line,
+            get_current_task_name() ? get_current_task_name() : "?",
+            mem_allocator_name(allocator), allocator,
+            size, size_str, id_str,
+            (int)failed_head, (int)failed_over, (int)MALLOC_FREE_MEMORY,
+            w0, w1, w2, w3);
+
+        /* A differing second view is exactly the stale-DRAM case above; keep
+         * it in the report so a real header overwrite can be told apart. */
+        if (have_alias)
+        {
+            unsigned int c0 = ((unsigned int *)hdr_c)[0];
+            unsigned int c1 = ((unsigned int *)hdr_c)[1];
+            unsigned int c2 = ((unsigned int *)hdr_c)[2];
+            unsigned int c3 = ((unsigned int *)hdr_c)[3];
+            if (c0 != w0 || c1 != w1 || c2 != w2 || c3 != w3)
+            {
+                int used = strlen(last_error_msg);
+                if (used < (int)sizeof(last_error_msg) - 1)
+                    snprintf(last_error_msg + used, sizeof(last_error_msg) - used,
+                             " hdrc=%x,%x,%x,%x", c0, c1, c2, c3);
+            }
+        }
+
+        if (!memcheck_defer_report)
+        {
+            last_error_reported = 1;
+            mem_statusbar_warn(last_error_msg_short, 1);
+            boot_log_mem_error(last_error_msg);
+        }
     }
-    
     if (entry < COUNT(memcheck_entries))
     {
         memcheck_entries[entry].failed |= failed;
@@ -444,19 +920,112 @@ static unsigned int memcheck_get_failed()
     
     for(buf_pos = 0; buf_pos < MEMCHECK_ENTRIES; buf_pos++)
     {
-        if(memcheck_entries[buf_pos].ptr)
+        unsigned int ptr = memcheck_entries[buf_pos].ptr;
+
+        /* PTR_INVALID marks a block that failed a previous check.  It is not
+         * a pointer: reading a header from it used to turn one corruption into
+         * permanent garbage reports ("unk(...) at unk:0"). */
+        if(!ptr || ptr == (unsigned int)PTR_INVALID)
+            continue;
+
+        memcheck_check(ptr, buf_pos, 0, 0);
+        
+        /* marked as failed? */
+        if(memcheck_entries[buf_pos].failed)
         {
-            memcheck_check(memcheck_entries[buf_pos].ptr, buf_pos);
-            
-            /* marked as failed? */
-            if(memcheck_entries[buf_pos].failed)
-            {
-                return memcheck_entries[buf_pos].failed;
-            }
+            return memcheck_entries[buf_pos].failed;
         }
     }
     return 0;
 }
+
+/* Periodic guard sweep (hidden flag mem.sweep=<ms>, 0 = off).  Runs from a
+ * low-priority task, holds mem_sem so a block cannot be freed underneath it,
+ * and stops after the first corruption so the boot log keeps the first event
+ * only.  This timestamps the corruption even if nobody opens the ML menu. */
+#ifdef FEATURE_MEMCHECK_SWEEP
+static void memcheck_scan(void)
+{
+    if (!mem_sem || last_error)
+        return;
+
+    memcheck_defer_report = 1;
+    take_semaphore(mem_sem, 0);
+    mem_owner_begin("memcheck_scan", 0, 0, 0);
+    for (int i = 0; i < MEMCHECK_ENTRIES && !last_error; i++)
+    {
+        unsigned int ptr = memcheck_entries[i].ptr;
+        if (!ptr || ptr == (unsigned int)PTR_INVALID)
+            continue;
+        memcheck_check(ptr, i, 0, 0);
+    }
+    give_semaphore(mem_sem);
+    mem_owner_end();
+    memcheck_defer_report = 0;
+
+    /* Report outside mem_sem: the strip takes bmp_lock, and a bmp_lock holder
+     * may be waiting for mem_sem. */
+    if (last_error && !last_error_reported)
+    {
+        last_error_reported = 1;
+        mem_statusbar_warn(last_error_msg_short, 1);
+        boot_log_mem_error(last_error_msg);
+    }
+}
+
+static void memcheck_scan_task(void* unused)
+{
+    /* Let boot, module loading and config save settle first. */
+    msleep(3000);
+
+    while (1)
+    {
+        if (mem_sweep_ms > 0)
+            memcheck_scan();
+
+        msleep(mem_sweep_ms > 0 ? mem_sweep_ms : 1000);
+    }
+}
+
+TASK_CREATE("mem_scan", memcheck_scan_task, 0, 0x1e, 0x2000);
+#endif  /* FEATURE_MEMCHECK_SWEEP */
+
+/* mem_sem hold watchdog.  Not part of the memcheck sweep: a task stuck inside a
+ * Canon allocator with mem_sem held freezes every other ML allocation, loader
+ * included.  The holder cannot report it, so watch it from here and write the
+ * owner + operation to the boot trace (FIO does not take mem_sem).
+ * Hidden flag: mem.watch=<ms> threshold, 0 disables. */
+static CONFIG_INT("mem.watch", mem_watch_ms, 3000);
+
+static void mem_watch_task(void* unused)
+{
+    while (1)
+    {
+        const volatile char* task = mem_owner_task;
+        unsigned int since = mem_owner_since;
+
+        if (task && since && mem_watch_ms > 0 && !mem_owner_reported)
+        {
+            unsigned int held = get_ms_clock_value() - since;
+            if (held > (unsigned int)mem_watch_ms)
+            {
+                mem_owner_reported = 1;
+                boot_log("mem: sem held %d ms by %s: %s",
+                         (int)held, task, mem_owner_what);
+            }
+        }
+
+        /* Deliver buffered memcheck/allocator reports even if the task that
+         * found them never writes another trace line (e.g. a report issued
+         * from the menu or from a free during shutdown).  No mem_sem here, so
+         * the FIO write is safe. */
+        boot_log_flush();
+
+        msleep(1000);
+    }
+}
+
+TASK_CREATE("mem_watch", mem_watch_task, 0, 0x1e, 0x2000);
 
 static void memcheck_add(unsigned int ptr, const char *file, unsigned int line)
 {
@@ -474,7 +1043,28 @@ static void memcheck_add(unsigned int ptr, const char *file, unsigned int line)
         
         if(--tries <= 0)
         {
-            ((struct memcheck_hdr *)ptr)->id = UNTRACKED;
+            /* Table full: reclaim an entry that a previous failed check
+             * invalidated, instead of losing the origin of every new block.
+             * Those entries are only diagnostic leftovers at this point. */
+            int reclaimed = -1;
+            for (int i = 0; i < MEMCHECK_ENTRIES; i++)
+            {
+                if (memcheck_entries[i].ptr == (unsigned int)PTR_INVALID)
+                {
+                    reclaimed = i;
+                    break;
+                }
+            }
+
+            if (reclaimed >= 0)
+            {
+                memcheck_bufpos = reclaimed;
+                memcheck_reclaimed_entries++;
+                break;
+            }
+
+            ((struct memcheck_hdr *)CACHEABLE((void*)ptr))->id = UNTRACKED;
+            memcheck_untracked_blocks++;
             sei(state);
             return;
         }
@@ -484,9 +1074,9 @@ static void memcheck_add(unsigned int ptr, const char *file, unsigned int line)
     memcheck_entries[memcheck_bufpos].failed = 0;
     memcheck_entries[memcheck_bufpos].file = file_name_without_path(file);
     memcheck_entries[memcheck_bufpos].line = line;
-    memcheck_entries[memcheck_bufpos].task_name = current_task->name;
+    memcheck_entries[memcheck_bufpos].task_name = get_current_task_name();
     
-    ((struct memcheck_hdr *)ptr)->id = memcheck_bufpos;
+    ((struct memcheck_hdr *)CACHEABLE((void*)ptr))->id = memcheck_bufpos;
     
     sei(state);
 }
@@ -497,8 +1087,16 @@ static void memcheck_remove(unsigned int ptr, unsigned int failed)
     return;
 #endif
 
-    unsigned int buf_pos = ((struct memcheck_hdr *)ptr)->id;
-    ((struct memcheck_hdr *)ptr)->id = JUST_FREED;
+    /* Read and update the id in the view that belongs to this block.  The
+     * caller's alias may be the stale one for a reused MEM_DMA block, and a
+     * stale id here invalidates the wrong entry (losing the origin of a live
+     * block).  Write through the cacheable alias and flush: a dirty
+     * JUST_FREED line left in the cache would be evicted over the next
+     * allocation's header (a false "double free" on the following boot). */
+    struct memcheck_hdr * hdr = memcheck_live_hdr(ptr);
+    unsigned int buf_pos = hdr->id;
+    ((struct memcheck_hdr *)CACHEABLE((void*)ptr))->id = JUST_FREED;
+    memcheck_flush_region(ptr, MEM_SEC_ZONE);
 
     if (buf_pos == UNTRACKED)
     {
@@ -508,18 +1106,30 @@ static void memcheck_remove(unsigned int ptr, unsigned int failed)
 
     if (buf_pos >= MEMCHECK_ENTRIES)
     {
-        /* should have been caught earlier */
-        ASSERT(failed & 8);
+        /* ID destroyed; memcheck_check has already reported it.  Make sure no
+         * entry keeps pointing at this block, then keep the block allocated
+         * (we cannot identify its pool safely). */
+        for (int i = 0; i < MEMCHECK_ENTRIES; i++)
+        {
+            if (memcheck_entries[i].ptr &&
+                mem_same_block(memcheck_entries[i].ptr, ptr))
+            {
+                memcheck_entries[i].ptr = (intptr_t) PTR_INVALID;
+                memcheck_entries[i].failed |= (0x00000001 | failed);
+            }
+        }
         return;
     }
 
-    if (failed || memcheck_entries[buf_pos].ptr != ptr)
+    if (failed || !memcheck_entries[buf_pos].ptr ||
+        !mem_same_block(memcheck_entries[buf_pos].ptr, ptr))
     {
         /* anything wrong with the metadata from this buffer?
          * invalidate it and keep the entry there for further diagnostics */
         for (int i = 0; i < MEMCHECK_ENTRIES; i++)
         {
-            if (memcheck_entries[i].ptr == ptr)
+            if (memcheck_entries[i].ptr &&
+                mem_same_block(memcheck_entries[i].ptr, ptr))
             {
                 memcheck_entries[i].ptr = (intptr_t) PTR_INVALID;
                 memcheck_entries[i].failed |= (0x00000001 | failed);
@@ -559,27 +1169,39 @@ static void *memcheck_malloc( unsigned int len, const char *file, unsigned int l
     if ((intptr_t)ptr & 1) return 0;
     if (!ptr) return 0;
 
+    /* Write the header and both guard zones through the cacheable alias, then
+     * flush them to DRAM (see memcheck_flush_region()).  The allocator may
+     * return either alias; normalizing the writes keeps the header coherent
+     * no matter which one the caller gets. */
+    unsigned int base_c = (unsigned int)CACHEABLE((void*)ptr);
+
 #ifdef MEMCHECK_CHECK
     /* fill MEM_SEC_ZONE with 0xA5 */
     for(unsigned pos = 0; pos < MEM_SEC_ZONE; pos++)
     {
-        ((unsigned char *)ptr)[pos] = 0xA5;
+        ((unsigned char *)base_c)[pos] = 0xA5;
     }
 
     for(unsigned pos = len + MEM_SEC_ZONE; pos < len + 2 * MEM_SEC_ZONE; pos++)
     {
-        ((unsigned char *)ptr)[pos] = 0xA5;
+        ((unsigned char *)base_c)[pos] = 0xA5;
     }
 #endif
 
     /* did our allocator return a cacheable or uncacheable pointer? */
     unsigned int uncacheable_flag = (ptr == (unsigned int) UNCACHEABLE(ptr)) ? UNCACHEABLE_FLAG : 0;
     
-    ((struct memcheck_hdr *)ptr)->length = len;
-    ((struct memcheck_hdr *)ptr)->allocator = allocator_index;
-    ((struct memcheck_hdr *)ptr)->flags = flags | uncacheable_flag;
+    ((struct memcheck_hdr *)base_c)->length = len;
+    ((struct memcheck_hdr *)base_c)->allocator = allocator_index;
+    ((struct memcheck_hdr *)base_c)->flags = flags | uncacheable_flag;
+    ((struct memcheck_hdr *)base_c)->magic = MEMCHECK_MAGIC;
 
     memcheck_add(ptr, file, line);
+
+    /* Make the header and the guards visible to the DMA view (and to a future
+     * sweep) before the caller uses the block. */
+    memcheck_flush_region(ptr, MEM_SEC_ZONE);
+    memcheck_flush_region(ptr + MEM_SEC_ZONE + len, MEM_SEC_ZONE);
     
     /* keep track of allocated memory and update history */
     allocators[allocator_index].num_blocks++;
@@ -593,17 +1215,23 @@ static void *memcheck_malloc( unsigned int len, const char *file, unsigned int l
     return (void*)(ptr + MEM_SEC_ZONE);
 }
 
-static void memcheck_free( void * buf, int allocator_index, unsigned int flags)
+static void memcheck_free( void * buf, int allocator_index, unsigned int flags,
+                           const char* free_file, unsigned int free_line)
 {
     unsigned int ptr = ((unsigned int)buf - MEM_SEC_ZONE);
 
-    int failed = memcheck_check(ptr, 0xFFFFFFFF);
+    int failed = memcheck_check(ptr, 0xFFFFFFFF, free_file, free_line);
     
     memcheck_remove(ptr, failed);
     
     /* if there are errors, do not free this block */
     if (failed)
     {
+        /* A refused free is a leak until the next power cycle.  Count it: a
+         * stream of false positives here silently eats the small heap. */
+        memcheck_refused_frees++;
+        if (((struct memcheck_hdr *)ptr)->magic == MEMCHECK_MAGIC)
+            memcheck_refused_bytes += ((struct memcheck_hdr *)ptr)->length + 2 * MEM_SEC_ZONE;
         return;
     }
 
@@ -794,14 +1422,25 @@ void* __mem_malloc(size_t size, unsigned int flags, const char* file, unsigned i
 {
     ASSERT(mem_sem);
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("alloc", (int)size, file, line);
 
-    dbg_printf("alloc(%s) from %s:%d task %s\n", format_memory_size_and_flags(size, flags), file, line, current_task->name);
+    dbg_printf("alloc(%s) from %s:%d task %s\n", format_memory_size_and_flags(size, flags), file, line, get_current_task_name());
     
     /* show files without full path in error messages (they are too big) */
     file = file_name_without_path(file);
 
     /* choose an allocator (a preferred memory pool to allocate memory from it) */
     int allocator_index = choose_allocator(size, flags);
+
+    /* Name the pool in the watchdog report: reaching the Canon allocator is
+     * where a mem_sem stall shows up. */
+    if (allocator_index >= 0 && allocator_index < COUNT(allocators))
+    {
+        char what[24];
+        snprintf(what, sizeof(what), "%s%s", allocators[allocator_index].name,
+                 (flags & MEM_DMA) ? "/dma" : "");
+        mem_owner_what_set(what, (int)size, file, line);
+    }
     
     /* did we find one? */
     if (allocator_index >= 0 && allocator_index < COUNT(allocators))
@@ -821,8 +1460,14 @@ void* __mem_malloc(size_t size, unsigned int flags, const char* file, unsigned i
         
         void* ptr = memcheck_malloc(size, file, line, allocator_index, flags);
         
-        if (!ptr && allocators[allocator_index].try_next_allocator)
+        if (!ptr && allocators[allocator_index].try_next_allocator &&
+            !(flags & MEM_TEMPORARY) &&
+            allocator_index + 1 < (int)COUNT(allocators))
         {
+            /* Temporary buffers must not slide into the SRM shooting pool: an
+             * SRM request needs a shooting job, locks the shutter and can take
+             * seconds, all with mem_sem held.  Let the caller see the failure
+             * instead (that is what an exhausted shoot pool means). */
             ptr = memcheck_malloc(size, file, line, allocator_index + 1, flags);
         }
 
@@ -835,6 +1480,8 @@ void* __mem_malloc(size_t size, unsigned int flags, const char* file, unsigned i
             /* didn't work? */
             snprintf(last_error_msg_short, sizeof(last_error_msg_short), "%s(%s,%x)", allocators[allocator_index].name, format_memory_size_and_flags(size, flags));
             snprintf(last_error_msg, sizeof(last_error_msg), "%s(%s) failed at %s:%d, %s.", allocators[allocator_index].name, format_memory_size_and_flags(size, flags), file, line, get_current_task_name());
+            mem_statusbar_warn(last_error_msg_short, 0);
+            boot_log_mem_error(last_error_msg);
             dbg_printf("alloc fail, took %s%d.%03d s\n", FMT_FIXEDPOINT3(t1-t0));
         }
         else
@@ -847,82 +1494,153 @@ void* __mem_malloc(size_t size, unsigned int flags, const char* file, unsigned i
         }
         
         give_semaphore(mem_sem);
+        mem_owner_end();
         return ptr;
     }
     
     /* could not find an allocator (maybe out of memory?) */
     snprintf(last_error_msg_short, sizeof(last_error_msg_short), "alloc(%s)", format_memory_size_and_flags(size, flags));
-    snprintf(last_error_msg, sizeof(last_error_msg), "No allocator for %s at %s:%d, %s.", format_memory_size_and_flags(size, flags), file, line, current_task->name);
+    snprintf(last_error_msg, sizeof(last_error_msg), "No allocator for %s at %s:%d, %s.", format_memory_size_and_flags(size, flags), file, line, get_current_task_name());
+    mem_statusbar_warn(last_error_msg_short, 0);
+    boot_log_mem_error(last_error_msg);
     dbg_printf("alloc not found\n");
     give_semaphore(mem_sem);
+    mem_owner_end();
     return 0;
 }
 
-void __mem_free(void* buf)
+void __mem_free_at(void* buf, const char* file, unsigned int line)
 {
     if (!buf) return;
 
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("free", 0, file, line);
+
+    /* file:line of the caller, for the report; only the base name */
+    file = file ? file_name_without_path(file) : 0;
 
     unsigned int ptr = (unsigned int)buf - MEM_SEC_ZONE;
+    /* The caller of a MEM_DMA block holds one alias while the header lives on
+     * the allocator's alias.  Read the live header, or a reused block would be
+     * freed with the previous block's allocator/flags. */
+    struct memcheck_hdr * hdr = memcheck_live_hdr(ptr);
+    int allocator_index = hdr->allocator;
+    unsigned int flags = hdr->flags;
 
-    int allocator_index = ((struct memcheck_hdr *)ptr)->allocator;
-    unsigned int flags = ((struct memcheck_hdr *)ptr)->flags;
+    /* Validate the header before trusting allocator/flags: a destroyed header
+     * (buffer underflow, Canon reclaiming the block, or a pointer that is not
+     * a memcheck block) used to select the free function from garbage.
+     *
+     * Note: for MEM_DMA blocks this pointer is the caller's (uncacheable)
+     * alias while the allocator's base may be the cacheable one; that is a
+     * cache-coherency question, not a different block, and memcheck_check()
+     * reports the alias state. */
+    if (hdr->magic != MEMCHECK_MAGIC)
+    {
+        /* Do not write to a block that is not demonstrably ours. */
+        memcheck_check(ptr, 0xFFFFFFFF, file, line);
+        memcheck_refused_frees++;
+        give_semaphore(mem_sem);
+        mem_owner_end();
+        return;
+    }
 
     /* make sure the caching flag is the same as returned by the allocator */
     buf = (flags & UNCACHEABLE_FLAG) ? UNCACHEABLE(buf) : CACHEABLE(buf);
 
-    dbg_printf("free(%x %s) from task %s\n", buf, format_memory_size_and_flags(((struct memcheck_hdr *)ptr)->length, flags), current_task->name);
+    dbg_printf("free(%x %s) from task %s\n", buf, format_memory_size_and_flags(hdr->length, flags), get_current_task_name());
     
     if (allocator_index >= 0 && allocator_index < COUNT(allocators))
     {
-        memcheck_free(buf, allocator_index, flags);
+        memcheck_free(buf, allocator_index, flags, file, line);
         dbg_printf("free ok\n");
     }
     else
     {
+        /* Reported as "head" by memcheck_check; never call a free function
+         * through an out-of-range allocator index. */
+        memcheck_check(ptr, 0xFFFFFFFF, file, line);
+        memcheck_refused_frees++;
         dbg_printf("free fail\n");
     }
     
     give_semaphore(mem_sem);
+    mem_owner_end();
 }
 
-/* thread-safe wrappers for exmem routines */
+/* Compatibility wrapper for code (and already-built modules) that calls
+ * __mem_free() directly; the call site is unknown in that case. */
+void __mem_free(void* buf)
+{
+    __mem_free_at(buf, "?", 0);
+}
+
+/* Diagnostics only: which allocator owns an ML pointer, or "?" when the
+ * pointer is not a live memcheck block. */
+const char* mem_block_allocator_name(void* ptr)
+{
+    if (!ptr || !IS_ML_PTR(CACHEABLE(ptr))) return "?";
+
+    unsigned int base = (unsigned int)ptr - MEM_SEC_ZONE;
+    struct memcheck_hdr * hdr = memcheck_live_hdr(base);
+
+    if (hdr->magic != MEMCHECK_MAGIC)
+        return "?";
+
+    if (hdr->allocator < COUNT(allocators))
+        return allocators[hdr->allocator].name;
+
+    return "?";
+}
+
+/* thread-safe wrappers for exmem routines.  These hold mem_sem across a Canon
+ * resource request, i.e. the documented 15.8a stall class; the watchdog names
+ * them if one never returns. */
 struct memSuite *shoot_malloc_suite(size_t size)
 {
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("shoot_malloc_suite", (int)size, 0, 0);
     void* ans = _shoot_malloc_suite(size);
     give_semaphore(mem_sem);
+    mem_owner_end();
     return ans;
 }
 
 void shoot_free_suite(struct memSuite * hSuite)
 {
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("shoot_free_suite", 0, 0, 0);
     _shoot_free_suite(hSuite);
     give_semaphore(mem_sem);
+    mem_owner_end();
 }
 
 struct memSuite * srm_malloc_suite(int num_requested_buffers)
 {
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("srm_malloc_suite", num_requested_buffers, 0, 0);
     void* ans = _srm_malloc_suite(num_requested_buffers);
     give_semaphore(mem_sem);
+    mem_owner_end();
     return ans;
 }
 
 void srm_free_suite(struct memSuite * suite)
 {
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("srm_free_suite", 0, 0, 0);
     _srm_free_suite(suite);
     give_semaphore(mem_sem);
+    mem_owner_end();
 }
 
 struct memSuite * shoot_malloc_suite_contig(size_t size)
 {
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("shoot_malloc_suite_contig", (int)size, 0, 0);
     void* ans = _shoot_malloc_suite_contig(size);
     give_semaphore(mem_sem);
+    mem_owner_end();
     return ans;
 }
 
@@ -951,6 +1669,7 @@ void _mem_init()
 
 #ifdef FEATURE_SHOW_FREE_MEMORY
 
+#ifndef CONFIG_VXWORKS
 static volatile int max_stack_ack = 0;
 
 static void max_stack_try(void* size) { max_stack_ack = (int) size; }
@@ -963,6 +1682,7 @@ static int stack_size_crit(int x)
     if (max_stack_ack == size) return 1;
     return -1;
 }
+#endif
 
 static int srm_num_buffers = 0;
 static int srm_buffer_size = 0;
@@ -974,21 +1694,40 @@ static char memory_map[720];
 #define MEMORY_MAP_ADDRESS_TO_INDEX(p) ((int)CACHEABLE(p)/1024 * 720 / 512/1024)
 #define MEMORY_MAP_INDEX_TO_ADDRESS(i) ALIGN32((i) * 512 * 1024 / 720 * 1024)
 
-/* fixme: find a way to read the free stack memory from DryOS */
-/* current workaround: compute it by trial and error when you press SET on Free Memory menu item */
+/* VxWorks: the current task's free stack is read directly by meminfo_display()
+ * through get_task_info(), so no trial task is needed for the stack figure.
+ * DryOS: there is still no direct max-stack query; keep the trial workaround. */
+/* The max-suite probe allocates through Canon's resource manager and can wedge
+ * the camera when the small heap is already at its reserve.  Skip it once the
+ * malloc headroom is this low; the menu reports "not available" instead. */
+#define GUESS_MEM_MIN_HEADROOM (64 * 1024)
+
 static volatile int guess_mem_running = 0;
 static void guess_free_mem_task(void* priv, int delta)
 {
     /* reset values */
+#ifndef CONFIG_VXWORKS
     max_stack_ack = 0;
+#endif
     max_shoot_malloc_mem = 0;
     max_shoot_malloc_frag_mem = 0;
 
+    if (MALLOC_FREE_MEMORY < GUESS_MEM_MIN_HEADROOM)
+    {
+        boot_log("guess_mem: skipped, malloc headroom %d B",
+                 (int)MALLOC_FREE_MEMORY);
+        guess_mem_running = 0;
+        return;
+    }
+
+#ifndef CONFIG_VXWORKS
     bin_search(1, 1024, stack_size_crit);
+#endif
 
     /* we won't keep these things allocated much, so we can pause malloc activity while running this (just so nothing will fail) */
     /* note: we use the _underlined routines here, but please don't do that in user code */
     take_semaphore(mem_sem, 0);
+    mem_owner_begin("guess_free_mem", 0, 0, 0);
 
     {
         struct memSuite * shoot_suite = _shoot_malloc_suite_contig(0);
@@ -996,6 +1735,7 @@ static void guess_free_mem_task(void* priv, int delta)
         {
             beep();
             guess_mem_running = 0;
+            mem_owner_end();
             give_semaphore(mem_sem);
             return;
         }
@@ -1009,6 +1749,7 @@ static void guess_free_mem_task(void* priv, int delta)
     {
         beep();
         guess_mem_running = 0;
+        mem_owner_end();
         give_semaphore(mem_sem);
         return;
     }
@@ -1053,6 +1794,7 @@ static void guess_free_mem_task(void* priv, int delta)
         beep();
         _shoot_free_suite(shoot_suite);
         guess_mem_running = 0;
+        mem_owner_end();
         give_semaphore(mem_sem);
         return;
     }
@@ -1083,6 +1825,7 @@ static void guess_free_mem_task(void* priv, int delta)
     _srm_free_suite(srm_suite);
 
     /* mallocs can resume now */
+    mem_owner_end();
     give_semaphore(mem_sem);
 
     /* memory analysis: how much appears unused? */
@@ -1174,9 +1917,33 @@ static MENU_UPDATE_FUNC(meminfo_display)
 #endif
 
         case 3: // task stack
+#ifdef CONFIG_VXWORKS
+        {
+            int ti[16] = {0};
+            int r = get_task_info(0, ti);
+            int size = ti[10];
+            int stack_free = ti[13];
+            if (r == 0 && size > 0 && stack_free >= 0 && stack_free <= size)
+            {
+                MENU_SET_VALUE("%s free", format_memory_size(stack_free));
+                MENU_APPEND_VALUE(" of %s", format_memory_size(size));
+                char *name = ti[1] ? (char*)ti[1] + 1 : "?";
+                MENU_SET_HELP("%s: free stack (VxWorks TCB).", name);
+                if (stack_free < 256)
+                    MENU_SET_WARNING(MENU_WARN_ADVICE, "Stack almost full.");
+            }
+            else
+            {
+                MENU_SET_VALUE("n/a");
+                MENU_SET_HELP("Current task stack is not available.");
+            }
+            break;
+        }
+#else
             MENU_SET_VALUE("%s", format_memory_size(max_stack_ack));
             guess_needed = 1;
             break;
+#endif
 
         case 4: // shoot_malloc contig
             MENU_SET_VALUE("%s", format_memory_size(max_shoot_malloc_mem));
@@ -1245,12 +2012,20 @@ static MENU_UPDATE_FUNC(meminfo_display)
 
     if (guess_needed && !guess_mem_running)
     {
-        /* check this once every 20 seconds (not more often) */
-        static int aux = INT_MIN;
-        if (should_run_polling_action(20000, &aux))
+        if (MALLOC_FREE_MEMORY < GUESS_MEM_MIN_HEADROOM)
         {
-            guess_mem_running = 1;
-            guess_free_mem();
+            MENU_SET_WARNING(MENU_WARN_ADVICE,
+                "Not enough malloc headroom to probe; unload modules and reopen.");
+        }
+        else
+        {
+            /* check this once every 20 seconds (not more often) */
+            static int aux = INT_MIN;
+            if (should_run_polling_action(20000, &aux))
+            {
+                guess_mem_running = 1;
+                guess_free_mem();
+            }
         }
     }
 
@@ -1305,6 +2080,8 @@ static MENU_UPDATE_FUNC(mem_pool_display)
 
 static MENU_UPDATE_FUNC(mem_error_display)
 {
+    boot_log_flush();
+
     if (strlen(last_error_msg) == 0)
     {
         /* no error caught yet? do a quick check of all allocated stuff */
@@ -1315,10 +2092,22 @@ static MENU_UPDATE_FUNC(mem_error_display)
     if (strlen(last_error_msg))
     {
         MENU_SET_NAME("Memory Error");
-        MENU_SET_VALUE(last_error_msg_short);
-        MENU_SET_WARNING(MENU_WARN_ADVICE, last_error_msg);
+        MENU_SET_VALUE("%s", last_error_msg_short);
+        /* The menu buffer keeps 100 characters, so the boot log carries the
+         * full report; the first fields are the identifying ones. */
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "%s", last_error_msg);
         MENU_SET_ICON(MNI_RECORD, 0); /* red dot */
         return;
+    }
+
+    if (memcheck_untracked_blocks || memcheck_reclaimed_entries ||
+        memcheck_refused_frees)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO,
+            "Tracking: %d untracked, %d reclaimed. Refused frees: %d (%s).",
+            memcheck_untracked_blocks, memcheck_reclaimed_entries,
+            memcheck_refused_frees,
+            format_memory_size(memcheck_refused_bytes));
     }
 }
 
@@ -1339,8 +2128,12 @@ static MENU_UPDATE_FUNC(mem_total_display)
         int small_blocks_size = 0;
         for(int buf_pos = 0; buf_pos < MEMCHECK_ENTRIES; buf_pos++)
         {
-            void* ptr = (void*) memcheck_entries[buf_pos].ptr;
-            if (!ptr) continue;
+            unsigned int raw = memcheck_entries[buf_pos].ptr;
+            void* ptr = (void*) raw;
+
+            /* PTR_INVALID is a tombstone for a block that failed a check, not
+             * a pointer; never dereference it. */
+            if (!ptr || raw == (unsigned int)PTR_INVALID) continue;
             
             int size = ((struct memcheck_hdr *)ptr)->length;
             int flags = ((struct memcheck_hdr *)ptr)->flags;
@@ -1355,8 +2148,10 @@ static MENU_UPDATE_FUNC(mem_total_display)
 
             char* file = (char*)memcheck_entries[buf_pos].file;
             int line = memcheck_entries[buf_pos].line;
-            char* task_name = memcheck_entries[buf_pos].task_name;
-            char* allocator_name = allocators[allocator].name;
+            char* task_name = (char*)memcheck_entries[buf_pos].task_name;
+            char* allocator_name = (char*) mem_allocator_name(allocator);
+            if (!file) file = (char*)"untracked";
+            if (!task_name) task_name = (char*)"?";
             bmp_printf(FONT_MED, x, y, "%s%s", memcheck_entries[buf_pos].failed ? "[FAIL] " : "", format_memory_size_and_flags(size, flags));
             bmp_printf(FONT_MED, 180, y, "%s:%d task %s", file, line, task_name);
             bmp_printf(FONT_MED | FONT_ALIGN_RIGHT, 710, y, allocator_name);
@@ -1389,7 +2184,6 @@ static MENU_UPDATE_FUNC(mem_total_display)
         
         int peak_y = y+10;
         int peak = alloc_total_peak_with_memcheck / 1024;
-        int total = alloc_total_with_memcheck / 1024;
         int maxh = 480 - peak_y;
         bmp_fill(COLOR_GRAY(20), 0, 480-maxh, 720, maxh);
         for (int i = first_index; i != history_index; i = MOD(i+1, HISTORY_ENTRIES))
@@ -1461,11 +2255,16 @@ static struct menu_entry mem_menus[] = {
                 .update = mem_pool_display,
             },
             {
+#ifdef CONFIG_VXWORKS
+                .name = "stack free",
+                .help = "Free stack in the current task (VxWorks TCB).",
+#else
                 .name = "stack space",
+                .help = "Free memory available as stack space for user tasks.",
+#endif
                 .icon_type = IT_ALWAYS_ON,
                 .priv = (int*)3,
                 .update = meminfo_display,
-                .help = "Free memory available as stack space for user tasks.",
             },
             {
                 .name = "shoot contig",

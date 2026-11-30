@@ -88,7 +88,7 @@ DIETLIB_VERSION=0.33
 NEWLIB_OPT_LEVEL=O3
 DIETLIBC_OPT_LEVEL=Os
 
-ARM_PATH=~/gcc-arm-none-eabi-4_8-2013q4
+ARM_PATH=$(HOME)/gcc-arm-none-eabi-4_8-2013q4
 ARM_BINPATH=$(ARM_PATH)/bin
 ARM_LIBGCC_PATH=$(ARM_PATH)/lib/gcc/arm-$(ARM_ABI)/$(subst -,,$(GCC_VERSION))
 NEWLIB_PATH=$(SRC_DIR)/libs/arm-$(ARM_ABI)-$(NEWLIB_OPT_LEVEL)
@@ -153,7 +153,7 @@ MINGW_LFS_FLAGS=-DLARGEFILES -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64
 CCACHE=ccache
 GREP=grep
 AWK=awk
-PYTHON=python2
+PYTHON=python3
 RST2LATEX=rst2latex.py
 
 # Naming convention for Magic Lantern builds:

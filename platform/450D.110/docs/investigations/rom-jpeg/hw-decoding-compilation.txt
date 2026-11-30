@@ -1,0 +1,8 @@
+
+export PATH=$HOME/work/bin/:/home/opencode/work/tc/gcc-arm-none-eabi-10.3-2021.10/bin/:$PATH
+
+ML_JPEG_DECODER=rom make
+
+or modules:
+make -C modules/bolt_det clean 
+make -C modules/bolt_det ML_JPEG_DECODER=rom

@@ -7,6 +7,8 @@
 #ifndef _mem_h_
 #define _mem_h_
 
+#include "arm-mcr.h"
+
 /* this file needs to get included in dryos.h to replace old malloc / AllocateMemory calls */
 
 /* not used; will be replaced by macros in order to get calling context (file and line) */
@@ -16,6 +18,10 @@ extern void free( void * buf );
 /* not to be called directly (only via macros) */
 extern void * __mem_malloc( size_t len, unsigned int flags, const char *file, unsigned int line);
 extern void __mem_free( void * buf);
+extern void __mem_free_at( void * buf, const char *file, unsigned int line);
+
+/* diagnostics only: name of the allocator that owns an ML pointer, or "?" */
+extern const char* mem_block_allocator_name(void* ptr);
 
 /* flags */
 #define MEM_DMA       1 /* require uncacheable (DMA) memory (e.g. for file I/O) */
@@ -29,7 +35,14 @@ const char * format_memory_size(uint64_t size); /* e.g. 2.0GB, 32MB, 2.4kB... */
 #ifndef NO_MALLOC_REDIRECT
 
 #define malloc(len)         __mem_malloc(len, 0, __FILE__, __LINE__)
+#ifdef MODULE
+/* Modules keep the short form: passing __FILE__/__LINE__ to free() costs about
+ * 1.7 KB per module in the relocate block, which is exactly the budget this
+ * port does not have (PITFALLS 15.8).  Their allocation site is still recorded. */
 #define free(buf)           __mem_free(buf)
+#else
+#define free(buf)           __mem_free_at(buf, __FILE__, __LINE__)
+#endif
 
 #define AllocateMemory      please use malloc
 #define FreeMemory          please use free
@@ -100,6 +113,34 @@ extern uint32_t shamem_read(uint32_t addr);
 #define CACHEABLE(x)   ((void*)(((uint32_t)(x)) & ~0x40000000))
 #endif
 
+/*
+ * DMA buffer coherency helpers.
+ *
+ * A buffer written by DMA/FIO is normally uncacheable.  Reading it directly
+ * with the CPU/picojpeg is slow, and a cacheable alias may hold stale lines.
+ *
+ * ml_dma_snapshot(): call AFTER the DMA/FIO read has completed.  It
+ * clean+invalidates the data cache and returns the cacheable alias to use for
+ * CPU/picojpeg access.  Keep the original pointer for free().
+ *
+ * ml_dma_commit(): call BEFORE a DMA/FIO read or write consumes CPU writes.
+ * It writes back and invalidates the data cache.
+ *
+ * Both operations are global cache maintenance; use them at DMA boundaries,
+ * not per chunk.  See PITFALLS 3.20 for the measured lvstack case.
+ */
+static inline const void* ml_dma_snapshot(const void* buf)
+{
+    clean_d_cache();
+    return CACHEABLE(buf);
+}
+
+static inline void ml_dma_commit(void* buf)
+{
+    (void)buf;
+    clean_d_cache();
+}
+
 /* align a pointer at 16, 32 or 64 bits, with floor-like rounding */
 #define ALIGN16(x) ((__typeof__(x))(((uint32_t)(x)) & ~1))
 #define ALIGN32(x) ((__typeof__(x))(((uint32_t)(x)) & ~3))
@@ -123,5 +164,10 @@ extern void* edmac_memcpy(void* dest, void* srce, size_t n);
 /* free memory info */
 int GetFreeMemForAllocateMemory();
 int GetFreeMemForMalloc();
+
+/* Suppress the persistent status-strip warning for a short prediction/probe
+ * window; allocation failures are still logged and shown in Debug -> Free
+ * Memory.  Always call with 0 to resume. */
+void mem_statusbar_warn_suspend(int suspend);
 
 #endif

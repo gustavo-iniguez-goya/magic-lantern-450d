@@ -26,7 +26,8 @@ lua.sym: lua.mo
 	$(call rm_files, localsyms)
 	$(call build,EXPORTS,$(READELF) -sW $< | grep GLOBAL | grep -v UND | grep -v COM | grep -v "__module_.*$(MODULE_NAME)" | $(AWK) "{print \$$2 \" \" \$$8;}" | sort > $@ && cat $@)
 
-# Extract the stdio files that we need
+# Lua uses snprintf/vsnprintf and ctype; keep these objects in the module so
+# it does not depend on another module (e.g. doom) for them.
 DIET_OBJ = \
 	fopen.o \
 	freopen.o \
@@ -48,6 +49,8 @@ DIET_OBJ = \
 	setvbuf.o \
 	vfprintf.o \
 	__v_printf.o \
+	snprintf.o \
+	vsnprintf.o \
 	__ltostr.o \
 	printf.o \
 	vprintf.o \
@@ -68,6 +71,18 @@ DIET_OBJ = \
 	strpbrk.o \
 	memchr.o \
 	localeconv.o \
+	isalnum.o \
+	isalpha.o \
+	iscntrl.o \
+	isgraph.o \
+	islower.o \
+	ispunct.o \
+	isprint.o \
+	isspace.o \
+	isupper.o \
+	isxdigit.o \
+	tolower.o \
+	toupper.o \
 
 $(DIET_OBJ): $(DIETLIBC_A)
 	$(call build,AR,$(AR) x $? $(DIET_OBJ))

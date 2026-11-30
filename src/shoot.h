@@ -1,16 +1,27 @@
 #ifndef __SHOOT_H_
 #define __SHOOT_H_
+
+#include "interval.h"
+
 void hdr_shot(int skip0, int wait);
 int expo_value_rounding_ok(int raw, int is_aperture);
 int round_shutter(int tv, int slowest_shutter);
 int round_aperture(int av);
 int is_hdr_bracketing_enabled();
 
-int get_interval_count();
-int get_interval_time();
-void set_interval_time(int seconds);
-void intervalometer_stop();
-int is_intervalometer_running();
+const char *format_time_hours_minutes_seconds(int seconds);
+int mlu_is_enabled(void);
+
+/* apply ISO/shutter values queued while Canon's menu dialog was open */
+void apply_pending_expo();
+
+/* apply the picture style/settings after Canon's menu closes */
+void apply_pending_picstyle();
+
+/* The photo-mode status strip (messages, red error line, suppression) and the
+ * intervalometer countdown step now live in src/statusbar.c / statusbar.h.
+ * shoot.h includes it so existing callers keep working. */
+#include "statusbar.h"
 
 /* take a long exposure image in BULB mode */
 /* returns nonzero if canceled by user, zero otherwise */
@@ -86,6 +97,7 @@ void set_shooting_mode(int mode);
 /* focus box, to be moved to separate file */
 void get_afframe_pos(int W, int H, int* x, int* y);
 void get_afframe_sensor_res(int* W, int* H);
+void get_afframe_rect(int* x, int* y, int* w, int* h);
 void afframe_set_dirty();
 void afframe_clr_dirty();
 void clear_lv_afframe();    /* in tweaks.c */

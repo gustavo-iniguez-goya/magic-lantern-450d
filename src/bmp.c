@@ -105,14 +105,17 @@ uint8_t* bmp_vram_idle()
 #endif
 
 static int bmp_idle_flag = 0;
+int bmp_palette_hold = 0;
 
 void bmp_draw_to_idle(int value) { bmp_idle_flag = value; }
+int bmp_is_drawing_to_idle(void) { return bmp_idle_flag; }
 
 /** Returns a pointer to currently selected BMP vram (real or mirror) */
 uint8_t * bmp_vram(void)
 {
     #ifdef CONFIG_VXWORKS
-    set_ml_palette_if_dirty();
+    if (!bmp_palette_hold)
+        set_ml_palette_if_dirty();
     #endif
     uint8_t * bmp_buf = bmp_idle_flag ? bmp_vram_idle() : bmp_vram_real();
 
@@ -438,6 +441,16 @@ bmp_fill(
 struct bmp_file_t *bmp_load_ram(uint8_t *buf, uint32_t size, uint32_t compression)
 {
     struct bmp_file_t * bmp = (struct bmp_file_t *) buf;
+
+    /* A truncated file must not be parsed as a full BMP header: the old code
+     * read bmp->signature/image/width from a 24-byte allocation and tripped
+     * the memcheck guard.  Also require the image data to start after the
+     * header. */
+    if (!buf || size < sizeof(struct bmp_file_t))
+    {
+        goto signature_fail;
+    }
+
     if( bmp->signature != 0x4D42 )
     {
         goto signature_fail;
@@ -446,7 +459,7 @@ struct bmp_file_t *bmp_load_ram(uint8_t *buf, uint32_t size, uint32_t compressio
     // Update the offset pointer to point to the image data
     // if it is within bounds
     const unsigned image_offset = (unsigned) bmp->image;
-    if( image_offset > size )
+    if( image_offset < sizeof(struct bmp_file_t) || image_offset >= size )
     {
         goto offsetsize_fail;
     }
@@ -531,7 +544,18 @@ bmp_load(
         size
     );
 
-    uint8_t * buf = fio_malloc( size );
+    /* Use a 64 KB minimum: small BMPs need a sector-safe DMA buffer, and
+     * 57 KB help-page BMPs otherwise miss shoot_malloc's 64 KB minimum and
+     * fail in the tight AllocateMemory pool.  The BMP parser still sees the
+     * real file size below.  The extra sector is the FIO/DMA overrun slack
+     * (PITFALLS 15.2b): a BMP of 64 KB or more used to get an exact-size
+     * buffer and a damaged guard. */
+    uint32_t alloc = size;
+    if (alloc < 64 * 1024)
+        alloc = 64 * 1024;
+    alloc += 512;
+
+    uint8_t * buf = fio_malloc( alloc );
     if( !buf )
     {
         DebugMsg( DM_MAGIC, 3, "%s: fio_malloc failed", filename );
@@ -679,6 +703,16 @@ void set_ml_palette()
             EngDrvOut(0xC0F14080 + i*4, palette_pb[i]);
         }
         EngDrvOut(0xC0F14078, 1);
+
+#ifdef CONFIG_450D
+        /* Keep the software palette mirror in sync with the hardware.
+         * The palette registers are write-only on the 450D, and readers
+         * (screenshots, palette sampling) use PB_Palette[] instead. */
+        for (int i = 0; i < 16; i++)
+        {
+            PB_Palette[i*3 + 2] = palette_pb[i];
+        }
+#endif
     }
 }
 

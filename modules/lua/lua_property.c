@@ -382,6 +382,18 @@ static int handle_prop_string(lua_State * L, const char * name)
     else if(!strcmp(name, "REMOTE_SET_BUTTON")) prop_id = PROP_REMOTE_SET_BUTTON;
     /// @tfield property FA_ADJUST_FLAG
     else if(!strcmp(name, "FA_ADJUST_FLAG")) prop_id = PROP_FA_ADJUST_FLAG;
+#ifdef CONFIG_VXWORKS
+    /// @tfield property FOLDER_NUMBER
+    else if(!strcmp(name, "FOLDER_NUMBER")) prop_id = PROP_FOLDER_NUMBER;
+    /// @tfield property FILE_NUMBER
+    else if(!strcmp(name, "FILE_NUMBER")) prop_id = PROP_FILE_NUMBER;
+    /// @tfield property CLUSTER_SIZE
+    else if(!strcmp(name, "CLUSTER_SIZE")) prop_id = PROP_CLUSTER_SIZE;
+    /// @tfield property FREE_SPACE
+    else if(!strcmp(name, "FREE_SPACE")) prop_id = PROP_FREE_SPACE;
+    /// @tfield property CARD_RECORD
+    else if(!strcmp(name, "CARD_RECORD")) prop_id = PROP_CARD_RECORD;
+#else
     /// @tfield property CARD_SELECT
     else if(!strcmp(name, "CARD_SELECT")) prop_id = PROP_CARD_SELECT;
     /// @tfield property FOLDER_NUMBER_A
@@ -414,6 +426,7 @@ static int handle_prop_string(lua_State * L, const char * name)
     else if(!strcmp(name, "FREE_SPACE_C")) prop_id = PROP_FREE_SPACE_C;
     /// @tfield property CARD_RECORD_C
     else if(!strcmp(name, "CARD_RECORD_C")) prop_id = PROP_CARD_RECORD_C;
+#endif
     /// @tfield property USER_FILE_PREFIX
     else if(!strcmp(name, "USER_FILE_PREFIX")) prop_id = PROP_USER_FILE_PREFIX;
     /// @tfield property SELECTED_FILE_PREFIX

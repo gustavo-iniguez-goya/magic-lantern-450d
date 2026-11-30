@@ -1,0 +1,15 @@
+PST1
+name=Kodak Gold 200
+code=GOLD
+curve=0,60,126,188,255
+gains=270,256,238
+saturation=280
+vibrance=64
+split_balance=128
+split_shadow=2,0,-2
+split_highlight=10,4,-6
+sharpness=3
+sharp_threshold=5
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0

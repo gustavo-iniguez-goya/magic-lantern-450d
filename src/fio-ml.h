@@ -123,6 +123,12 @@ extern int64_t FIO_SeekSkipFile( FILE* stream, int64_t position, int whence );
 /* ML wrappers */
 extern FILE* FIO_CreateFile( const char* name );
 extern FILE* FIO_CreateFileOrAppend( const char* name );
+#ifdef CONFIG_FIO_PATH_LIMITS_450D
+/* platform/450D.110/fio-names.c: CFS path limits (20/254) on this port */
+extern int fio_path_is_valid(const char *path);
+#endif
+/* overwrite an existing file in place, avoiding delete+create FAT churn */
+extern int FIO_RewriteFile( const char* name, const void* data, uint32_t size );
 extern int FIO_CopyFile(char *src,char *dst);
 extern int FIO_MoveFile(char *src,char *dst);   /* copy and erase */
 
@@ -134,6 +140,10 @@ void _card_tweaks();
 
 /* dump anything from RAM to a file */
 void dump_seg(void* start, uint32_t size, char* filename);
+
+/* dump a buffer through a DMA-safe bounce buffer (safe for cacheable RAM) */
+int dump_buf_dma(const void* data, uint32_t size, const char* filename);
+int dump_buf_dma_quiet(const void* data, uint32_t size, const char* filename);
 
 /* dump 0x10000000 bytes (256MB) from 0x10000000 * k */
 void dump_big_seg(int k, char* filename);

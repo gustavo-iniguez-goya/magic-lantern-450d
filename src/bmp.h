@@ -36,6 +36,7 @@ extern int bmp_enabled;
 
 /** Returns a pointer to the real BMP vram (or to idle BMP vram) */
 uint8_t * bmp_vram(void);
+extern int bmp_palette_hold;
 
 /** Returns a pointer to the real BMP vram, as reported by Canon firmware.
  *  Not to be used directly - it may be somewhere in the middle of VRAM! */
@@ -140,8 +141,15 @@ uint8_t* bmp_vram_idle();
 #define BMP_TOTAL_WIDTH (BMP_W_PLUS - BMP_W_MINUS)
 #define BMP_TOTAL_HEIGHT (BMP_H_PLUS - BMP_H_MINUS)
 
+/* Visible BMP drawing canvas.  The raw VRAM is larger (960x540 on DryOS,
+ * 721x480 on VxWorks), but ML always crops it to 720x480; see bmp_vram().
+ * Use these for screen-relative layout, never BMP_TOTAL_*. */
+#define BMP_SCREEN_WIDTH  720
+#define BMP_SCREEN_HEIGHT 480
+
 /* draw to front-end buffer (default) or to Canon's back buffer (idle) ? */
 void bmp_draw_to_idle(int value);
+int bmp_is_drawing_to_idle(void);
 
 /* copy bitmap overlay between Canon's front buffer and back buffer (idle) */
 /* 0 = copy BMP to idle */

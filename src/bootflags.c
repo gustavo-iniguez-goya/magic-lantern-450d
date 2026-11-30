@@ -207,9 +207,12 @@ bootflag_write_bootblock( void )
 #elif defined(CONFIG_50D) || defined(CONFIG_5D2) || defined(CONFIG_40D) || defined(CONFIG_450D)// not good for 40D, need checking
     struct cf_device * const dev = cf_device[5];
 #endif
-    
+
+    if (!dev) return 0;
+
     uint8_t *block = fio_malloc( 512 );
-    
+    if (!block) return 0;
+
     int i;
     for(i=0; i<512; i++) block[i] = 0xAA;
 
@@ -222,19 +225,24 @@ bootflag_write_bootblock( void )
     {
         dev->read_block( dev, 0, 1, block );
         memcpy( block + 0x47, (uint8_t*) "EOS_DEVELOP", 0xB );
-        memcpy( block + 0x5C, (uint8_t*) "BOOTDISK", 0xB );
+        memcpy( block + 0x5C, (uint8_t*) "BOOTDISK", 0x8 );
         dev->write_block( dev, 0, 1, block );
     }
     else if( strncmp((const char*) block + 0x36, "FAT16", 5) == 0 ) //check if this card is FAT16
     {
         dev->read_block( dev, 0, 1, block );
         memcpy( block + 0x2B, (uint8_t*) "EOS_DEVELOP", 0xB );
-        memcpy( block + 0x40, (uint8_t*) "BOOTDISK", 0xB );
+        memcpy( block + 0x40, (uint8_t*) "BOOTDISK", 0x8 );
         dev->write_block( dev, 0, 1, block );
     }
     else if( strncmp((const char*) block + 0x3, "EXFAT", 5) == 0 ) //check if this card is EXFAT
     {
         uint8_t* buffer = fio_malloc(512*24);
+        if (!buffer)
+        {
+            fio_free( block );
+            return 0;
+        }
         dev->read_block( dev, 0, 24, buffer );
         int off1 = 130;
         int off2 = 122;
@@ -250,6 +258,7 @@ bootflag_write_bootblock( void )
     else // if it's not FAT16 neither FAT32, don't do anything.
     {
         NotifyBox(2000, "Unknown partition :("); msleep(2000);
+        fio_free( block );
         return 0;
     }
     

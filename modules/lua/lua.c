@@ -31,6 +31,8 @@
 #include <shoot.h>
 #include <zebra.h>
 #include <focus.h>
+#include <menu.h>
+#include <config.h>
 #include "lua_common.h"
 
 struct script_event_entry
@@ -53,6 +55,20 @@ int last_keypress = 0;
 static char * strict_lua = 0;
 
 static struct script_semaphore * script_semaphores = NULL;
+
+#define LUA_MAX_SCRIPTS 16
+#define LUA_SCRIPT_NAME_LEN 64
+
+static int lua_script_count = 0;
+static char lua_script_files[LUA_MAX_SCRIPTS][LUA_SCRIPT_NAME_LEN];
+static char lua_script_names[LUA_MAX_SCRIPTS][LUA_SCRIPT_NAME_LEN];
+static int lua_script_enabled[LUA_MAX_SCRIPTS];
+static struct menu_entry lua_script_menu_entries[LUA_MAX_SCRIPTS];
+
+/* Stop loading scripts when either pool falls below this reserve.  The menu,
+ * screenshot and config paths need a screen-sized block; keep enough room for
+ * them and for Canon. */
+CONFIG_INT("lua.min_free_kb", lua_min_free_kb, 192);
 
 int lua_take_semaphore(lua_State * L, int timeout, struct semaphore ** assoc_semaphore)
 {
@@ -101,12 +117,115 @@ static struct semaphore * new_script_semaphore(lua_State * L, const char * filen
 /*
  Determines if a string ends in some string
  */
-static int string_ends_with(const char *source, const char *ending)
+static int lua_is_script_name(const char * name)
 {
-    if(source == NULL || ending == NULL) return 0;
-    if(strlen(source) <= 0) return 0;
-    if(strlen(source) < strlen(ending)) return 0;
-    return !strcmp(source + strlen(source) - strlen(ending), ending);
+    size_t n = strlen(name);
+    if (n < 5) return 0;
+    const char * e = name + n - 4;
+    return e[0] == '.' &&
+           (e[1] == 'l' || e[1] == 'L') &&
+           (e[2] == 'u' || e[2] == 'U') &&
+           (e[3] == 'a' || e[3] == 'A');
+}
+
+static void lua_script_enable_path(int i, char * out, size_t size)
+{
+    snprintf(out, size, SCRIPTS_DIR "/%s.en", lua_script_names[i]);
+}
+
+static void lua_scan_scripts(void)
+{
+    lua_script_count = 0;
+
+    struct fio_file file;
+    struct fio_dirent * dirent = FIO_FindFirstEx(SCRIPTS_DIR, &file);
+    if (IS_ERROR(dirent)) return;
+
+    do
+    {
+        if (file.mode & ATTR_DIRECTORY) continue;
+        if (file.name[0] == '.' || file.name[0] == '_') continue;
+        if (!lua_is_script_name(file.name)) continue;
+        if (lua_script_count >= LUA_MAX_SCRIPTS) break;
+
+        int i = lua_script_count++;
+        snprintf(lua_script_files[i], sizeof(lua_script_files[i]), "%s", file.name);
+        snprintf(lua_script_names[i], sizeof(lua_script_names[i]), "%s", file.name);
+
+        /* display name and .en name without the .lua extension */
+        size_t len = strlen(lua_script_names[i]);
+        if (len > 4) lua_script_names[i][len - 4] = 0;
+
+        char path[128];
+        lua_script_enable_path(i, path, sizeof(path));
+        lua_script_enabled[i] = config_flag_file_setting_load(path) ? 1 : 0;
+    }
+    while (FIO_FindNextEx(dirent, &file) == 0);
+
+    FIO_FindClose(dirent);
+}
+
+static MENU_SELECT_FUNC(lua_script_toggle)
+{
+    int i = (int) priv;
+    if (i < 0 || i >= lua_script_count) return;
+
+    lua_script_enabled[i] = !lua_script_enabled[i];
+
+    char path[128];
+    lua_script_enable_path(i, path, sizeof(path));
+    config_flag_file_setting_save(path, lua_script_enabled[i]);
+    beep();
+}
+
+static MENU_UPDATE_FUNC(lua_script_update)
+{
+    int i = (int) entry->priv;
+    if (i < 0 || i >= lua_script_count) return;
+
+    MENU_SET_VALUE(lua_script_enabled[i] ? "ON" : "off");
+    MENU_SET_ICON(MNI_BOOL(lua_script_enabled[i]), 0);
+    MENU_SET_HELP("Enable/disable this Lua script; reboot to load it.");
+}
+
+static struct menu_entry lua_options_menu[] = {
+    {
+        .name = "Lua min free (KB)",
+        .priv = &lua_min_free_kb,
+        .min = 64,
+        .max = 1024,
+        .unit = UNIT_DEC,
+        .icon_type = IT_ALWAYS_ON,
+        .help = "Stop loading Lua scripts below this free-memory reserve; reboot to apply.",
+    },
+};
+
+static void lua_build_script_menu(void)
+{
+    menu_add("Scripts", lua_options_menu, COUNT(lua_options_menu));
+
+    if (lua_script_count <= 0) return;
+
+    for (int i = 0; i < lua_script_count; i++)
+    {
+        struct menu_entry * e = &lua_script_menu_entries[i];
+        memset(e, 0, sizeof(*e));
+        e->name = lua_script_names[i];
+        e->priv = (void*)(intptr_t) i;
+        e->select = lua_script_toggle;
+        e->update = lua_script_update;
+        e->help = "Enable/disable this Lua script; reboot to load it.";
+        e->icon_type = IT_ALWAYS_ON;
+    }
+
+    menu_add("Scripts", lua_script_menu_entries, lua_script_count);
+}
+
+static int lua_memory_ok(void)
+{
+    int min = lua_min_free_kb * 1024;
+    if (min < 64 * 1024) min = 64 * 1024;
+    return GetFreeMemForMalloc() >= min && GetFreeMemForAllocateMemory() >= min;
 }
 
 char * copy_string(const char * str)
@@ -497,26 +616,59 @@ static lua_State * load_lua_state()
     return L;
 }
 
-static void add_script(const char * filename)
+static void remove_script_semaphore(lua_State * L)
+{
+    struct script_semaphore ** p = &script_semaphores;
+    while (*p)
+    {
+        if ((*p)->L == L)
+        {
+            struct script_semaphore * n = *p;
+            *p = n->next;
+            free(n);
+            return;
+        }
+        p = &(*p)->next;
+    }
+}
+
+static int add_script(const char * filename)
 {
     lua_State* L = load_lua_state();
+    if (!L)
+        return 0;
+
     struct semaphore * sem = new_script_semaphore(L, filename);
-    if(sem)
-    {
-        char full_path[MAX_PATH_LEN];
-        snprintf(full_path, MAX_PATH_LEN, SCRIPTS_DIR "/%s", filename);
-        printf("Loading script: %s\n", filename);
-        if(luaL_loadfile(L, full_path) || docall(L, 0, LUA_MULTRET))
-        {
-            /* error loading script */
-            fprintf(stderr, "%s\n", lua_tostring(L, -1));
-        }
-        give_semaphore(sem);
-    }
-    else
+    if(!sem)
     {
         fprintf(stderr, "load script failed: could not create semaphore\n");
+        lua_close(L);
+        return 0;
     }
+
+    char full_path[MAX_PATH_LEN];
+    snprintf(full_path, MAX_PATH_LEN, SCRIPTS_DIR "/%s", filename);
+    printf("Loading script: %s\n", filename);
+
+    if(luaL_loadfile(L, full_path))
+    {
+        /* Compile/load failed: no user code ran, so the state can be closed. */
+        fprintf(stderr, "%s\n", lua_tostring(L, -1));
+        remove_script_semaphore(L);
+        lua_close(L);
+        return 0;
+    }
+
+    if(docall(L, 0, LUA_MULTRET))
+    {
+        /* The script body ran (and may have created menus); keep the state. */
+        fprintf(stderr, "%s\n", lua_tostring(L, -1));
+        give_semaphore(sem);
+        return 0;
+    }
+
+    give_semaphore(sem);
+    return 1;
 }
 
 static void lua_load_task(int unused)
@@ -524,40 +676,69 @@ static void lua_load_task(int unused)
     console_show();
     msleep(500);
     console_clear();
-    
-    struct fio_file file;
-    struct fio_dirent * dirent = 0;
-    
-    /* preload strict.lua once, since it will be used in all scripts */
+
     int bufsize;
     strict_lua = (char*) read_entire_file(SCRIPTS_DIR "/lib/strict.lua", &bufsize);
-    
     if (!strict_lua)
     {
         printf("Warning: strict.lua not found.\n");
     }
-    
-    dirent = FIO_FindFirstEx(SCRIPTS_DIR, &file);
-    if(!IS_ERROR(dirent))
+
+    int loaded = 0;
+    int skipped = 0;
+    int disabled = 0;
+
+    for (int i = 0; i < lua_script_count; i++)
     {
-        do
+        char path[128];
+        lua_script_enable_path(i, path, sizeof(path));
+
+        /* Only scripts with <name>.en are loaded (Scripts menu toggles it). */
+        if (!config_flag_file_setting_load(path))
         {
-            if (!(file.mode & ATTR_DIRECTORY) && (string_ends_with(file.name, ".LUA") || string_ends_with(file.name, ".lua")) && file.name[0] != '.' && file.name[0] != '_')
-            {
-                add_script(file.name);
-                msleep(100);
-            }
+            disabled++;
+            continue;
         }
-        while(FIO_FindNextEx(dirent, &file) == 0);
+
+        if (!lua_memory_ok())
+        {
+            printf("Low memory: skipping %s and the rest.\n", lua_script_files[i]);
+            skipped++;
+            for (int j = i + 1; j < lua_script_count; j++)
+            {
+                lua_script_enable_path(j, path, sizeof(path));
+                if (config_flag_file_setting_load(path)) skipped++;
+            }
+            break;
+        }
+
+        if (add_script(lua_script_files[i]))
+            loaded++;
+        else
+            skipped++;
+
+        if (!lua_memory_ok())
+        {
+            printf("Low memory after %s: stopping.\n", lua_script_files[i]);
+            for (int j = i + 1; j < lua_script_count; j++)
+            {
+                lua_script_enable_path(j, path, sizeof(path));
+                if (config_flag_file_setting_load(path)) skipped++;
+            }
+            break;
+        }
+
+        msleep(100);
     }
-    
+
     if (strict_lua)
     {
         fio_free(strict_lua);
         strict_lua = 0;
     }
-    
-    printf("All scripts loaded.\n");
+
+    printf("Lua scripts: %d loaded, %d skipped, %d disabled.\n",
+           loaded, skipped, disabled);
 
     /* wait for key pressed or for 5-second timeout, whichever comes first */
     last_keypress = 0;
@@ -567,12 +748,14 @@ static void lua_load_task(int unused)
     }
 
     console_hide();
-    
+
     lua_loaded = 1;
 }
 
 static unsigned int lua_init()
 {
+    lua_scan_scripts();
+    lua_build_script_menu();
     task_create("lua_load_task", 0x1c, 0x10000, lua_load_task, (void*) 0);
     return 0;
 }

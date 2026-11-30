@@ -32,7 +32,8 @@
 /** Startup **/
 NSTUB(ROMBASEADDR, firmware_entry)                           /* ok   */
 // NSTUB(???, cstart)                                     /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
-NSTUB(0xdeadbeef, init_task)   
+// 450D: real entry not identified; placeholder, never call. The card-boot build uses ml_init_task.
+NSTUB(0xdeadbeef, init_task)
 NSTUB(0x4154, additional_version)                            /* present on 7D.203, 500D.111, 60D.111, 5D3.113, 50D.109, 5D2.212, 600D.102, 550D.109, 1100D.105, 700D.113 */
 // NSTUB(???, bzero32)                                    /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 // NSTUB(???, create_init_task)                           /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
@@ -43,6 +44,7 @@ NSTUB(0xFFCCD90C, FIO_FindClose)                              /* present on 7D.2
 NSTUB(0xFFCCCE34, FIO_FindNextEx)                             /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 // NSTUB(???0xFFD16A80, _FIO_ReadFile)                               /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFCCD28C, FIO_ReadFile)   
+// FIO_SeekSkipFile is implemented in dummy.c as a 32-bit wrapper around FIO_SeekFile.
 // NSTUB(???0xFFD16B38, FIO_SeekSkipFile)                           /* present on 5D3.113, EOSM.202 */
 // NSTUB(???0xFFD16BF0, __FIO_WriteFile)                             /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFCCD3FC, FIO_WriteFile)   
@@ -52,8 +54,22 @@ NSTUB(0xFFCCCCD0, _FIO_FindFirstEx)                            /* present on 7D.
 NSTUB(0xFFCCD568, _FIO_GetFileSize)                            /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFCCD038, _FIO_OpenFile)                               /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFCCD1C8, _FIO_RemoveFile)                             /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
+// Not stubbed on 450D: FIO_RenameFile is emulated as copy + delete in src/fio-ml.c.
 // NSTUB(???, _FIO_RenameFile)                             /* present on 60D.111, 6D.113, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
-NSTUB(0xFFCCD344, FIO_SeekFile)   
+NSTUB(0xFFCCD344, FIO_SeekFile)                               /* 32-bit seek primitive; FIO_SeekSkipFile wraps it */
+
+/* FC catalog: rescan one file after an external change (450D only).
+ * Wrapper at 0xFFBB5738 takes the packed file handle in r0, locks the
+ * catalog, calls _FC_ReScanFile (0xFFBBDC9C), unlocks. */
+NSTUB(0xFFBB5738, FC_ReScanFile)
+
+/* FC catalog: direct file removal by packed handle (450D only).
+ * FC_RemoveFile wraps _FC_RemoveFile (0xFFBBC80C); it does not free the
+ * file's clusters.  FC_RemoveFileWithFreeCluster wraps
+ * _FC_RemoveFileWithFreeCluster (0xFFBBCF0C) and is the variant used by
+ * Canon's own erase path. */
+NSTUB(0xFFBB50A0, FC_RemoveFile)
+NSTUB(0xFFBB5898, FC_RemoveFileWithFreeCluster)
    
 /** GUI **/   
 NSTUB(0xFF862020, GUI_ChangeMode)                             /* present on 7D.203, 500D.111, 6D.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 700D.113 */
@@ -65,10 +81,11 @@ NSTUB(0xFF861F8C, GUI_Control)                                /* present on 7D.2
 NSTUB(0xFF883E88, SetGUIRequestMode)                          /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFF861538, gui_init_end)                               /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
    
-// 40D: The correct value for gui_main_struct is 0x11E00(???but, )   
-// inorder to reuse src/gui.c without using ifdefs we force    
-// it back by 0x30 hex.   
-NSTUB(0x17530-0x30, gui_main_struct)                            /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
+// Canon's object starts at 0x17530. ML's struct gui_main_struct expects
+// msg_queue at offset 0x30, so the exported symbol is deliberately 0x30 lower.
+// platform/450D.110/gui.c bypasses this and uses 0x17530/0x17534 directly.
+// Do not use this symbol as a raw Canon pointer.
+NSTUB(0x17530-0x30, gui_main_struct)                            /* ML ABI shim; Canon base 0x17530 */
 NSTUB(0xFF861A28, gui_main_task)                              /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFF862734, gui_massive_event_loop)                     /* present on 7D.203, 500D.111, 5D3.113, 50D.109, 5D2.212, 600D.102, 550D.109, 700D.113 */
 NSTUB(0x4AF8, gui_task_list)                              /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
@@ -100,7 +117,7 @@ NSTUB(0x4AF8, gui_task_list)                              /* present on 7D.203, 
    
 /** Bitmap **/   
 NSTUB(0x30A98, LCD_Palette)                                /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
-NSTUB(0x30A90, bmp_vram_info)                              /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
+NSTUB(0x30A90, bmp_vram_info)                              /* 450D: single VRAM pointer, NOT ML's bmp_vram_info[]; core uses MEM(0x30970) */
    
 /** CFN **/   
 NSTUB(0xFF91E3BC, GetCFnData)                                 /* present on 7D.203, 500D.111, 60D.111, 6D.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
@@ -125,7 +142,7 @@ NSTUB(0xFF8F0758, dialog_set_property_str)                    /* present on 7D.2
 // NSTUB(0xdeadbeef, ErrCardForLVApp_handler)                    /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFF8D64DC, ErrForCamera_handler)                       /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 // NSTUB(???, HideUnaviFeedBack_maybe)                    /* present on 60D.111, 6D.113, 5D3.113, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
-NSTUB(0xFF8C1EA0, LiveViewApp_handler)                        /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
+NSTUB(0xFF8C2350, LiveViewApp_handler)                        /* 450D: handler passed to CreateDialogBox at 0xFF8C1E08 (literal at 0xFF8C1EA0) */
 // NSTUB(???, LiveViewApp_handler_BL_JudgeBottomInfoDispTimerState)   /* present on 60D.111, 6D.113, 600D.102, 650D.104, 550D.109, 1100D.105, 700D.113 */
 // NSTUB(???0xFF8E2AC4, LiveViewApp_handler_end)                    /* present on 60D.111, 600D.102, 650D.104, 550D.109, 1100D.105, 700D.113 */
 // NSTUB(???, LiveViewLevelApp_handler)                   /* present on 5D3.113 */
@@ -154,7 +171,7 @@ NSTUB(0xFFCAD2F4, StartEDmac)
 NSTUB(0xFFCADD00, AbortEDmac)                                 /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFCADDC0, PopEDmac)   
 NSTUB(0xFFCADE20, UnregisterEDmacAbortCBR)                    /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
-NSTUB(0xFFCADDC0, UnregisterEDmacCompleteCBR)                 /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
+NSTUB(0xFFCADDC0, UnregisterEDmacCompleteCBR)                 /* same as PopEDmac; matches the 40D alias */
 NSTUB(0xFFCADE78, UnregisterEDmacPopCBR)                      /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
    
 /** Electronic Level **/   
@@ -175,9 +192,9 @@ NSTUB(0xFFCF9788, call)                                       /* present on 7D.2
    
 /** Events **/   
 NSTUB(0xFFD0A7A0, TryPostEvent)                               /* present on 6D.113, 650D.104, EOSM.202, 700D.113 */
-NSTUB(0xFFD0A800, TryPostEvent_end)                           /* present on 6D.113, 650D.104, EOSM.202, 700D.113 */
+NSTUB(0xFFD0A800, TryPostEvent_end)                           /* end-address marker for hooking; not a callable entry */
 NSTUB(0xFFD1180C, TryPostStageEvent)                          /* present on 6D.113, 650D.104, EOSM.202, 700D.113 */
-NSTUB(0xFFD1197C, TryPostStageEvent_end)                      /* present on 6D.113, 650D.104, EOSM.202, 700D.113 */
+NSTUB(0xFFD1197C, TryPostStageEvent_end)                      /* end-address marker for hooking; not a callable entry */
    
 /** ExMem **/   
 NSTUB(0xFFD037FC, AddMemoryChunk)                             /* NEW! present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
@@ -205,7 +222,7 @@ NSTUB(0xFFCFD6F4, gui_timer_something)                        /* present on 7D.2
 // NSTUB(???, gui_timer_struct)   
    
 /** GUI timers **/   
-NSTUB(0xFF89D7DC, CancelDateTimer)                            /* NEW! present on 7D.203, 6D.113, 5D3.113 */
+NSTUB(0xFF89D698, CancelDateTimer)                            /* 450D: [GUI] StopDateTimer, cancels 0x4294 (DateUpdate); 0xFF89D938 stops QuickReview */
 NSTUB(0xFFD06BC8, CancelTimer)                                /* NEW! present on 650D.104 */
 NSTUB(0xFFD0705C, SetHPTimerAfterNow)                         /* NEW! not 100% sure must test, present on 7D.203, 5D3.113, 600D.102, 650D.104, EOSM.202 */
 NSTUB(0xFFD07238, SetHPTimerNextTick)                         /* NEW! not 100% sure must test, present on 7D.203, 5D3.113, 600D.102, EOSM.202 */
@@ -245,6 +262,8 @@ NSTUB(0xFFD120B4, _free_dma_memory)
 NSTUB(0xFFD120B4, free_dma_memory)   
 NSTUB(0xFFD16E84, GetMemoryInformation)                       /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFD16E68, GetSizeOfMaxRegion)                         /* NEW! present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
+// 450D: free/malloc are aliases for Canon's VxWorks allocator, not the C
+// library heap. Same workaround as the 40D port; do not assume libc semantics.
 NSTUB(0xFFD16D74, _AllocateMemory)                             /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
 NSTUB(0xFFD16D74, AllocateMemory)   
 NSTUB(0xFFD16DB4, _FreeMemory)                                 /* present on 7D.203, 500D.111, 60D.111, 6D.113, 5D3.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 1100D.105, EOSM.202, 700D.113 */
@@ -440,7 +459,7 @@ NSTUB(0xFFC6DDC4, MuteOn_0)
 NSTUB(0xFFC6B660, BmpDDev_take_semaphore)   
 NSTUB(0xFFC6B6B0, BmpDDev_give_semaphore)   
 NSTUB(0xFFCF98C4, register_func)   
-NSTUB(0xFFD07654, DM_TryPostEvent)   
+NSTUB(0xFFD07654, DM_TryPostEvent)                             /* same as DryosDebugMsg; matches the 40D alias */
 NSTUB(0xFFD0A0D4, create_task_cmd_shell)   
 
  

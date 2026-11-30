@@ -3,13 +3,19 @@
 #include "menu.h"
 #include "console.h"
 #include "libtcc.h"
+#include "tcc-glue.h"
 #include "module.h"
+#include "boot-log.h"
 #include "config.h"
 #include "string.h"
 #include "property.h"
 #include "beep.h"
 #include "bmp.h"
 #include "patch.h"
+
+#ifdef CONFIG_MODULE_LOAD_STATUS
+#include "shoot.h"
+#endif
 
 #ifndef CONFIG_MODULES_MODEL_SYM
 #error Not defined file name with symbols
@@ -21,6 +27,24 @@
 #define CONFIG_TCC_UNLOAD
 
 extern int sscanf(const char *str, const char *format, ...);
+
+/* TCC's error text (tcc_error/tcc_error_noabort) normally goes to printf, i.e.
+ * the hidden console, so a failed load shows only "ret=-1" in the boot trace.
+ * Capture it for the trace, the Modules menu and the status message. */
+static char module_tcc_error[160] = "";
+
+static void module_tcc_error_cb(void* opaque, const char* msg)
+{
+    if (!msg)
+        return;
+
+    snprintf(module_tcc_error, sizeof(module_tcc_error), "%s", msg);
+    boot_log("tcc: %s", msg);
+}
+
+/* src/tcc-glue.c: FIO failures seen while streaming a .mo into TCC. */
+extern int tcc_io_errors;
+extern int tcc_io_last_off;
 
 
 static module_entry_t module_list[MODULE_COUNT_MAX];
@@ -37,7 +61,163 @@ static struct menu_entry module_menu[];
 CONFIG_INT("module.autoload", module_autoload_disabled, 0);
 CONFIG_INT("module.console", module_console_enabled, 0);
 CONFIG_INT("module.ignore_crashes", module_ignore_crashes, 0);
+
+/* Largest TCC relocate block this camera is known to carry while still leaving
+ * room for boot-time temp buffers.  Platform value; 0 disables the check.
+ * See PITFALLS 15.8a for the measurement method. */
+#ifndef MODULE_RELOCATE_MAX_KB
+#define MODULE_RELOCATE_MAX_KB 0
+#endif
+static CONFIG_INT("module.max_kb", module_max_relocate_kb, MODULE_RELOCATE_MAX_KB);
+
+/* Measured size of the current relocate block (bytes), 0 before relocation. */
+static uint32_t module_relocate_size = 0;
+
+/* Estimated cost of every enabled module (bytes), from the ELF section headers. */
+static uint32_t module_estimate_enabled(void);
+
+static uint32_t module_rd32(const uint8_t* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t module_rd16(const uint8_t* p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* Estimate the bytes this module adds to the TCC relocate block, without
+ * loading it: sum the .mo sections TCC copies there (SHF_ALLOC + REL/RELA +
+ * SYMTAB/STRTAB), with section alignment.  Measured against hardware boot
+ * logs this is -14%..+3% (PITFALLS 15.8a), so callers add a margin.
+ * Returns 0 when the file is not a usable ELF32 (then no estimate is shown). */
+#define MODULE_ELF_MAX_SECTIONS 32      /* .mo files here have <= 20 */
+
+/* FIO/DMA can write up to a sector past the requested size (PITFALLS 15.2b),
+ * so every buffer that FIO reads into is allocated/declared with slack. */
+#define FIO_DMA_SLACK 512
+
+static uint32_t module_estimate_relocate(const char* filename, uint32_t fsize)
+{
+    static uint8_t shdr[MODULE_ELF_MAX_SECTIONS * 40 + FIO_DMA_SLACK];
+    static uint8_t hdr[52 + FIO_DMA_SLACK];
+    uint32_t total = 0;
+
+    if (!filename || fsize < 52)
+        return 0;
+
+    FILE* f = FIO_OpenFile(filename, O_RDONLY | O_SYNC);
+    if (!f)
+        return 0;
+
+    if (FIO_ReadFile(f, (char*)hdr, 52) != 52)
+        goto out;
+    if (hdr[0] != 0x7F || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F')
+        goto out;
+    if (hdr[4] != 1 || hdr[5] != 1)          /* ELF32, little endian */
+        goto out;
+
+    uint32_t shoff    = module_rd32(hdr + 0x20);
+    uint16_t shentsz  = module_rd16(hdr + 0x2E);
+    uint16_t shnum    = module_rd16(hdr + 0x30);
+
+    if (shentsz != 40 || shnum < 1 || shnum > MODULE_ELF_MAX_SECTIONS)
+        goto out;
+    if (shoff < 52 || shoff >= fsize)
+        goto out;
+    if ((uint32_t)shnum * shentsz > fsize - shoff)
+        goto out;
+
+    if (FIO_SeekSkipFile(f, (int64_t)shoff, SEEK_SET) < 0)
+        goto out;
+    if (FIO_ReadFile(f, (char*)shdr, shnum * shentsz) != (int)(shnum * shentsz))
+        goto out;
+
+    total = 0;
+    for (int i = 0; i < shnum; i++)
+    {
+        uint8_t* s = shdr + i * shentsz;
+        uint32_t type  = module_rd32(s + 4);
+        uint32_t flags = module_rd32(s + 8);
+        uint32_t size  = module_rd32(s + 20);
+        uint32_t align = module_rd32(s + 32);
+
+        if (align == 0) align = 1;
+        if (align > 64) align = 64;
+
+        /* SHF_ALLOC plus the relocation/symbol tables TCC keeps in the image */
+        if ((flags & 2) || type == 2 || type == 3 || type == 4 || type == 9)
+            total += (size + align - 1) / align * align;
+    }
+
+out:
+    FIO_CloseFile(f);
+    return total;
+}
+
+static uint32_t module_estimate_enabled(void)
+{
+    uint32_t total = 0;
+    for (int i = 0; i < MODULE_COUNT_MAX; i++)
+        if (module_list[i].enabled)
+            total += module_list[i].relocate_est;
+    return total;
+}
+
 char *module_lockfile = MODULE_PATH"LOADING.LCK";
+
+/* Last module-loading stage, written into the lock file so the next boot can
+ * report it after a freeze.  File I/O only; never call from memcheck.
+ *
+ * The lock file is written BEFORE the boot-log line: if a card write stalls,
+ * BOOT.LOG keeps the previous line while LOADING.LCK already names the stage
+ * that was being written, which tells an init hang from a trace-write hang. */
+static void module_lock_set(const char* stage)
+{
+    if (!stage)
+        return;
+
+    FILE* f = FIO_CreateFile(module_lockfile);
+    if (f)
+    {
+        FIO_WriteFile(f, stage, strlen(stage));
+        FIO_CloseFile(f);
+    }
+
+    boot_log("lock: %s", stage);
+}
+
+static void module_lock_read(char* out, int size)
+{
+    if (!out || size <= 0)
+        return;
+
+    out[0] = 0;
+
+    /* Read through a padded buffer: FIO may write past the requested size. */
+    static char tmp[64 + FIO_DMA_SLACK];
+
+    uint32_t fsize = 0;
+    if (FIO_GetFileSize(module_lockfile, &fsize) != 0 || fsize == 0)
+        return;
+
+    if (fsize > sizeof(tmp) - 1)
+        fsize = sizeof(tmp) - 1;
+
+    FILE* f = FIO_OpenFile(module_lockfile, O_RDONLY | O_SYNC);
+    if (!f)
+        return;
+
+    int r = FIO_ReadFile(f, tmp, (int)fsize);
+    FIO_CloseFile(f);
+
+    if (r > 0 && r <= (int)sizeof(tmp) - 1)
+    {
+        tmp[r] = 0;
+        snprintf(out, size, "%s", tmp);
+    }
+}
 
 static struct msg_queue * module_mq = 0;
 // #define MSG_MODULE_LOAD_ALL 1
@@ -58,7 +238,7 @@ static int module_load_symbols(TCCState *s, char *filename)
         printf("Error loading '%s': File does not exist\n", filename);
         return -1;
     }
-    buf = fio_malloc(size);
+    buf = fio_malloc(size + FIO_DMA_SLACK);
     if(!buf)
     {
         printf("Error loading '%s': File too large\n", filename);
@@ -72,8 +252,15 @@ static int module_load_symbols(TCCState *s, char *filename)
         fio_free(buf);
         return -1;
     }
-    FIO_ReadFile(file, buf, size);
+    if (FIO_ReadFile(file, buf, size) != (int)size)
+    {
+        printf("Error loading '%s': short read\n", filename);
+        FIO_CloseFile(file);
+        fio_free(buf);
+        return -1;
+    }
     FIO_CloseFile(file);
+    buf[size] = 0;      /* the parser below stops on NUL, not on the size */
 
     while(buf[pos])
     {
@@ -109,7 +296,13 @@ static int module_load_symbols(TCCState *s, char *filename)
         //~ sscanf(address_buf, "%x", &address);
         address = strtoul(address_buf, NULL, 16);
 
-        tcc_add_symbol(s, symbol_buf, (void*)address);
+        if (tcc_guard_add_symbol(s, symbol_buf, (void*)address) < 0)
+        {
+            boot_log("tcc: add_symbol aborted at %s code=%d",
+                     symbol_buf, tcc_exit_code_get());
+            fio_free(buf);
+            return -1;
+        }
         count++;
     }
     
@@ -170,12 +363,45 @@ static void module_update_core_symbols(TCCState* state)
     }
 }
 
+/* Fresh linker state with the core symbol table loaded.  Also used after a
+ * failed tcc_add_file(): tcc_load_object_file() merges sections before it
+ * validates relocations, so a rejected file leaves the sections and the
+ * relocations it did not reach in the state; tcc_relocate() would then apply
+ * those entries at the wrong offsets, inside the *other* modules' code and
+ * data.  Such a state must never be relocated (PITFALLS 15.10). */
+static TCCState* module_state_new(void)
+{
+    TCCState *state = tcc_guard_new();
+    if (!state)
+        return NULL;
+
+    tcc_set_error_func(state, 0, module_tcc_error_cb);
+    if (tcc_guard_set_options(state, "-nostdlib") < 0)
+    {
+        boot_log("tcc: set_options aborted code=%d err=%s",
+                 tcc_exit_code_get(), module_tcc_error);
+        tcc_delete(state);
+        return NULL;
+    }
+
+    if (module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    {
+        boot_log("tcc: symbol load aborted code=%d err=%s",
+                 tcc_exit_code_get(), module_tcc_error);
+        tcc_delete(state);
+        return NULL;
+    }
+
+    return state;
+}
+
 static void _module_load_all(uint32_t list_only)
 {
     TCCState *state = NULL;
     uint32_t module_cnt = 0;
     struct fio_file file;
     uint32_t update_properties = 0;
+    const char *load_abort_reason = "no linker state";
 
     if(module_console_enabled)
     {
@@ -198,12 +424,11 @@ static void _module_load_all(uint32_t list_only)
     }
 
     /* initialize linker */
-    state = tcc_new();
-    tcc_set_options(state, "-nostdlib");
-    if(module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    state = module_state_new();
+    if (!state)
     {
         NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
-        tcc_delete(state); console_show();
+        console_show();
         return;
     }
 
@@ -231,6 +456,17 @@ static void _module_load_all(uint32_t list_only)
             strncpy(module_name, file.name, MODULE_NAME_LENGTH);
             strncpy(module_list[module_cnt].filename, file.name, MODULE_FILENAME_LENGTH);
             snprintf(module_list[module_cnt].long_filename, sizeof(module_list[module_cnt].long_filename), "%s%s", MODULE_PATH, module_list[module_cnt].filename);
+
+            /* Estimated relocate cost, from the ELF section headers only.  Done
+             * here (boot, module task) so the Modules menu never needs card
+             * I/O to answer "does this still fit?". */
+            uint32_t msize = 0;
+            if (FIO_GetFileSize(module_list[module_cnt].long_filename, &msize) == 0)
+            {
+                module_list[module_cnt].relocate_est =
+                    module_estimate_relocate(module_list[module_cnt].long_filename, msize);
+            }
+
 
             uint32_t pos = 0;
             while(module_name[pos])
@@ -310,46 +546,198 @@ static void _module_load_all(uint32_t list_only)
     /* dont load anything, just return */
     if(list_only)
     {
+        boot_log("load all: list only");
         tcc_delete(state);
         return;
     }
-    
-    /* load modules */
+
+    boot_log("load all: count=%d", (int)module_cnt);
+    for (uint32_t i = 0; i < module_cnt; i++)
+    {
+        uint32_t sz = 0;
+        FIO_GetFileSize(module_list[i].long_filename, &sz);
+        boot_log("  %s %s %d",
+                 module_list[i].enabled ? "ON" : "off",
+                 module_list[i].filename, (int)sz);
+    }
+
+    /* load modules.
+     *
+     * A failed tcc_add_file() cannot be recovered in place: the file's
+     * sections are already merged and every relocation entry the parse did not
+     * reach keeps its original r_offset/r_info, so tcc_relocate() would patch
+     * the merged sections (i.e. the other modules) at the wrong places.  The
+     * state is therefore thrown away and the pass is repeated without the
+     * module that failed.  Each failure marks one module, so this terminates. */
+    uint32_t load_restarts = 0;
+load_modules:
+    tcc_io_errors = 0;
+    tcc_io_last_off = 0;
     printf("Load modules...\n");
     for (uint32_t mod = 0; mod < module_cnt; mod++)
     {
-        if(module_list[mod].enabled)
+        if(module_list[mod].enabled && !module_list[mod].error)
         {
             printf("  [i] load: %s\n", module_list[mod].filename);
-            int32_t ret = tcc_add_file(state, module_list[mod].long_filename);
+            boot_log("add start %s mfree=%d afree=%d", module_list[mod].filename,
+                     (int)MALLOC_FREE_MEMORY, (int)GetFreeMemForAllocateMemory());
+            char stage[64];
+            snprintf(stage, sizeof(stage), "add %s", module_list[mod].filename);
+            module_lock_set(stage);
+            module_tcc_error[0] = 0;
+            int ret = 0;
+            if (tcc_guard_add_file(state, module_list[mod].long_filename, &ret) < 0)
+            {
+                /* TCC aborted internally (memory full, bad relocation, ...).
+                 * The state is not safe to relocate; discard it and let the
+                 * abort path below mark the enabled modules. */
+                boot_log("tcc: add aborted %s code=%d err=%s",
+                         module_list[mod].filename, tcc_exit_code_get(),
+                         module_tcc_error);
+                load_abort_reason = "TCC aborted";
+                tcc_delete(state);
+                state = NULL;
+                break;
+            }
             module_list[mod].valid = 1;
+            boot_log("add end %s ret=%d ioerr=%d iopos=%d mfree=%d",
+                     module_list[mod].filename, ret, tcc_io_errors,
+                     tcc_io_last_off, (int)MALLOC_FREE_MEMORY);
 
             /* seems bad, disable it */
             if(ret < 0)
             {
                 module_list[mod].error = 1;
                 snprintf(module_list[mod].status, sizeof(module_list[mod].status), "FileErr");
-                snprintf(module_list[mod].long_status, sizeof(module_list[mod].long_status), "Load failed: %s, ret 0x%02X");
+                /* module_tcc_error holds TCC's own reason ("invalid object
+                 * file", "memory full", ...); without a callback the console
+                 * is the only place it appears. */
+                snprintf(module_list[mod].long_status, sizeof(module_list[mod].long_status),
+                         "Load failed: %s (ret %d)",
+                         module_tcc_error[0] ? module_tcc_error : "unknown error",
+                         (int)ret);
                 printf("  [E] %s\n", module_list[mod].long_status);
+
+                /* discard the half-merged state and start the pass over.
+                 * Each failure marks one module, so the counter is only a
+                 * backstop; if it ever trips, refuse to relocate the state. */
+                if (load_restarts++ >= module_cnt)
+                {
+                    tcc_delete(state);
+                    state = NULL;
+                    break;
+                }
+
+                char restart[64];
+                snprintf(restart, sizeof(restart), "restart without %s",
+                         module_list[mod].name);
+                module_lock_set(restart);
+                boot_log("load restart without %s", module_list[mod].filename);
+
+                for (uint32_t i = 0; i < module_cnt; i++)
+                {
+                    module_list[i].info = 0;
+                    module_list[i].strings = 0;
+                    module_list[i].prop_handlers = 0;
+                    module_list[i].cbr = 0;
+                    module_list[i].config = 0;
+                }
+
+                tcc_delete(state);
+                state = module_state_new();
+                if (!state)
+                    break;      /* handled by the abort path below */
+                goto load_modules;
             }
         }
     }
 
+    if (!state)
+    {
+        /* no safe linker state (symbol load, module parse or relocation
+         * aborted); refuse to relocate a partial state */
+        boot_log("load aborted: %s err=%s", load_abort_reason, module_tcc_error);
+        for (uint32_t i = 0; i < module_cnt; i++)
+        {
+            if (module_list[i].enabled)
+            {
+                module_list[i].error = 1;
+                snprintf(module_list[i].status, sizeof(module_list[i].status), "Err");
+                snprintf(module_list[i].long_status, sizeof(module_list[i].long_status),
+                         "Load aborted: %s", load_abort_reason);
+            }
+        }
+        module_lock_set("load aborted");
+#ifdef CONFIG_MODULE_LOAD_STATUS
+        statusbar_error_msg("Modules: aborted, see BOOT.LOG.");
+#endif
+        console_show();
+        return;
+    }
+
     printf("Linking..\n");
+    boot_log("relocate start");
+    module_lock_set("relocate");
 #ifdef CONFIG_TCC_UNLOAD
-    int32_t size = tcc_relocate(state, NULL);
-    int32_t reloc_status = -1;
+    int size = 0;
+    int reloc_status = -1;
+
+    if (tcc_guard_relocate(state, NULL, &size) < 0)
+    {
+        boot_log("tcc: relocate(size) aborted code=%d", tcc_exit_code_get());
+        size = -1;
+    }
     
     if (size > 0)
     {
-        void* buf = (void*) malloc(size);
-        
-        reloc_status = tcc_relocate(state, buf);
-        module_code = buf;
+        /* Keep the module image 32-byte aligned.  The memcheck header sits
+         * MEM_SEC_ZONE bytes before the malloc pointer; a non-aligned module
+         * image shares a cache line with that header (the first module data
+         * is pano_status), and a payload write can clobber the header.  The
+         * 31 extra bytes are never freed: the relocate block lives until
+         * reboot. */
+        uint32_t alloc = (uint32_t)size + 32u;
+        void* raw = (void*) malloc(alloc);
+        void* buf = raw
+                  ? (void*)(((uintptr_t)raw + 31u) & ~(uintptr_t)31u)
+                  : NULL;
+
+        if (buf)
+        {
+            /* The relocate block is a plain malloc: depending on Canon's
+             * free space it can move between the small heap and shoot_malloc,
+             * and a module set that works one boot can fail the next.  Record
+             * where it landed (PITFALLS 15.5/15.8). */
+            boot_log("relocate buf=%x raw=%x alloc=%s mfree=%d",
+                     (unsigned int)buf, (unsigned int)raw,
+                     mem_block_allocator_name(raw),
+                     (int)MALLOC_FREE_MEMORY);
+
+            if (tcc_guard_relocate(state, buf, &reloc_status) < 0)
+            {
+                boot_log("tcc: relocate aborted code=%d", tcc_exit_code_get());
+                reloc_status = -1;
+                free(raw);      /* buf is an aligned offset inside raw */
+                buf = NULL;
+            }
+            else
+            {
+                module_code = buf;
+                module_relocate_size = (uint32_t)size;
+            }
+        }
     }
+    boot_log("relocate end size=%d status=%d est=%d",
+             (int)size, (int)reloc_status, (int)module_estimate_enabled());
     if(size < 0 || reloc_status < 0)
 #else
-    int32_t ret = tcc_relocate(state, TCC_RELOCATE_AUTO);
+    int ret = -1;
+    if (tcc_guard_relocate(state, TCC_RELOCATE_AUTO, &ret) < 0)
+    {
+        boot_log("tcc: relocate aborted code=%d", tcc_exit_code_get());
+        ret = -1;
+    }
+    boot_log("relocate end ret=%d", ret);
     if(ret < 0)
 #endif
     {
@@ -366,6 +754,43 @@ static void _module_load_all(uint32_t list_only)
         tcc_delete(state); console_show();
         return;
     }
+
+    /* The relocate block lives in shoot_malloc for large module sets.  Probe
+     * the allocator paths runtime code uses, but treat the result as a
+     * prediction: it is logged only, and never raises the persistent status
+     * warning.  The failed allocation itself is still recorded in BOOT.LOG
+     * and Debug -> Free Memory by the allocator.
+     *
+     * 64 KB is the 4-64 KB read_entire_file() tier (rounded to 64 KB) and
+     * shoot_malloc's minimum allocation.  Module configs are < 4 KB and use
+     * the 4 KB AllocateMemory tier, so they are not covered by this probe. */
+    mem_statusbar_warn_suspend(1);
+
+    void* temp_probe = fio_malloc(64 * 1024);
+    if (temp_probe)
+    {
+        fio_free(temp_probe);
+    }
+    else
+    {
+        boot_log("relocate leaves no 64 KB temp for 4-64 KB reads");
+    }
+
+    /* The menu backup, screenshot and (before the console cache lifetime fix)
+     * full-console cache all need one BMP_VRAM_SIZE block.  Probe the same
+     * malloc path the menu uses; the real lazy allocation failure is logged
+     * from menu.c. */
+    void* menu_probe = malloc(BMP_VRAM_SIZE);
+    if (menu_probe)
+    {
+        free(menu_probe);
+    }
+    else
+    {
+        boot_log("relocate leaves no %d KB menu buffer", (int)(BMP_VRAM_SIZE / 1024));
+    }
+
+    mem_statusbar_warn_suspend(0);
     
     /* load modules symbols */
     printf("Register modules...\n");
@@ -374,6 +799,8 @@ static void _module_load_all(uint32_t list_only)
         if(module_list[mod].valid && module_list[mod].enabled && !module_list[mod].error)
         {
             char module_info_name[32];
+
+            boot_log("register %s", module_list[mod].name);
 
             /* now check for info structure */
             snprintf(module_info_name, sizeof(module_info_name), "%s%s", STR(MODULE_INFO_PREFIX), module_list[mod].name);
@@ -433,7 +860,16 @@ static void _module_load_all(uint32_t list_only)
         {
             char filename[64];
             snprintf(filename, sizeof(filename), "%s%s.cfg", get_config_dir(), module_list[mod].name);
+            boot_log("config %s", filename);
             module_config_load(filename, &module_list[mod]);
+
+            /* Written before the matching trace line (like "initdone"): after a
+             * freeze, LOADING.LCK = "configdone <name>" while BOOT.LOG ends at
+             * "config <name>.cfg" means the load returned and the next trace
+             * write stalled; without the marker the load itself stalled. */
+            char cfgdone[64];
+            snprintf(cfgdone, sizeof(cfgdone), "configdone %s", module_list[mod].name);
+            module_lock_set(cfgdone);
         }
     }
     
@@ -450,6 +886,10 @@ static void _module_load_all(uint32_t list_only)
         if(module_list[mod].valid && module_list[mod].enabled && !module_list[mod].error)
         {
             printf("  [i] Init: '%s'\n", module_list[mod].name);
+            boot_log("init %s", module_list[mod].name);
+            char stage[64];
+            snprintf(stage, sizeof(stage), "init %s", module_list[mod].name);
+            module_lock_set(stage);
             if(0)
             {
                 printf("  [i] info    at: 0x%08X\n", (uint32_t)module_list[mod].info);
@@ -464,7 +904,15 @@ static void _module_load_all(uint32_t list_only)
             if(module_list[mod].info->init)
             {
                 int err = module_list[mod].info->init();
-                
+                /* Marker written before the trace line: if the boot trace ever
+                 * stalls on the card, LOADING.LCK says the init had already
+                 * returned. */
+                char done[64];
+                snprintf(done, sizeof(done), "initdone %s", module_list[mod].name);
+                module_lock_set(done);
+                boot_log("init done %s err=%d", module_list[mod].name, err);
+                boot_log_flush();
+
                 if (err)
                 {
                     module_list[mod].error = err;
@@ -509,6 +957,7 @@ static void _module_load_all(uint32_t list_only)
         prop_update_registration();
     }
 
+    boot_log("update core symbols");
     module_update_core_symbols(state);
     
     #ifdef CONFIG_TCC_UNLOAD
@@ -517,6 +966,7 @@ static void _module_load_all(uint32_t list_only)
     module_state = state;
     #endif
     
+    boot_log("modules loaded");
     printf("Modules loaded\n");
 }
 
@@ -543,24 +993,31 @@ void* module_load(char *filename)
     int ret = -1;
     TCCState *state = NULL;
 
-    state = tcc_new();
-    tcc_set_options(state, "-nostdlib");
-
-    if(module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    state = module_state_new();
+    if (!state)
     {
         NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
-        tcc_delete(state);
         return NULL;
     }
 
-    ret = tcc_add_file(state, filename);
+    if (tcc_guard_add_file(state, filename, &ret) < 0)
+    {
+        boot_log("tcc: add aborted %s code=%d", filename, tcc_exit_code_get());
+        tcc_delete(state);
+        return NULL;
+    }
     if(ret < 0)
     {
         tcc_delete(state);
         return NULL;
     }
 
-    ret = tcc_relocate(state, TCC_RELOCATE_AUTO);
+    if (tcc_guard_relocate(state, TCC_RELOCATE_AUTO, &ret) < 0)
+    {
+        boot_log("tcc: relocate aborted %s code=%d", filename, tcc_exit_code_get());
+        tcc_delete(state);
+        return NULL;
+    }
     if(ret < 0)
     {
         tcc_delete(state);
@@ -970,7 +1427,29 @@ static MENU_SELECT_FUNC(module_menu_update_select)
 {
     char enable_file[MODULE_FILENAME_LENGTH];
     int mod_number = (int) priv;
-    
+
+    if (!module_list[mod_number].enabled)
+    {
+        /* About to enable: predict the relocate growth.  The size of the set
+         * loaded in this boot is measured; only this module's share has to be
+         * estimated (the ELF estimate is -14%..+3%, so add 15%). */
+        int used = (int)(module_relocate_size ? module_relocate_size
+                                              : module_estimate_enabled());
+        int add  = (int)module_list[mod_number].relocate_est;
+        int predicted = used + add + add / 6;
+        int max = module_max_relocate_kb * 1024;
+
+        if (max > 0 && add > 0 && predicted > max)
+        {
+            beep();
+            snprintf(module_list[mod_number].long_status,
+                     sizeof(module_list[mod_number].long_status),
+                     "Would need ~%d KB, budget %d KB (PITFALLS 15.8a)",
+                     predicted / 1024, module_max_relocate_kb);
+            return;
+        }
+    }
+
     module_list[mod_number].enabled = !module_list[mod_number].enabled;
     snprintf(enable_file, sizeof(enable_file), "%s%s.en", get_config_dir(), module_list[mod_number].name);
     config_flag_file_setting_save(enable_file, module_list[mod_number].enabled);
@@ -1162,6 +1641,44 @@ static void module_submenu_update(int mod_number)
     /* set autoload menu's priv to module id */
     module_submenu[0].priv = (void*)mod_number;
 };
+
+/* Relocate-budget summary, shown at the top of the Modules menu. */
+static MENU_UPDATE_FUNC(module_budget_update)
+{
+    uint32_t used = module_relocate_size ? module_relocate_size
+                                         : module_estimate_enabled();
+    int max = module_max_relocate_kb;
+
+    MENU_SET_NAME("Modules memory");
+    MENU_SET_VALUE("%s%dKB", module_relocate_size ? "" : "~",
+                   (int)((used + 512) / 1024));
+
+    if (max > 0)
+    {
+        int pct = (int)((uint64_t)used * 100 / ((uint32_t)max * 1024));
+        if (used > (uint32_t)max * 1024)
+        {
+            MENU_SET_WARNING(MENU_WARN_NOT_WORKING,
+                "Over budget: %d KB used, %d KB allowed. Temp buffers may fail.",
+                (int)((used + 512) / 1024), max);
+        }
+        else
+        {
+            MENU_SET_WARNING(MENU_WARN_INFO,
+                "Budget %d KB, %d%% used. Enabling a module above it is refused.",
+                max, pct);
+        }
+    }
+    else
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO,
+            "No budget (module.max_kb=0): no enable-time check.");
+    }
+
+    MENU_SET_HELP("Size of the TCC relocate block: measured at boot, estimated "
+                  "(~) before relocation. This is the memory that competes with "
+                  "shoot_malloc temp buffers. PITFALLS 15.8a.");
+}
 
 static int module_info_type = 0;
 
@@ -1402,6 +1919,13 @@ static MENU_SELECT_FUNC(console_toggle)
         console_hide();
 }
 
+static MENU_SELECT_FUNC(clear_load_lock)
+{
+    FIO_RemoveFile(module_lockfile);
+    boot_log("lock cleared by user");
+    NotifyBox(2000, "Module load lock cleared");
+}
+
 static struct menu_entry module_submenu[] = {
         {
             .name = "Module info",
@@ -1425,6 +1949,12 @@ static struct menu_entry module_submenu[] = {
         },
 
 static struct menu_entry module_menu[] = {
+    {
+        .name = "Modules memory",
+        .update = module_budget_update,
+        .icon_type = IT_ALWAYS_ON,
+        .help = "TCC relocate block size, measured with the current module set.",
+    },
     MODULE_ENTRY(0)
     MODULE_ENTRY(1)
     MODULE_ENTRY(2)
@@ -1477,6 +2007,11 @@ static struct menu_entry module_debug_menu[] = {
                 .priv = &module_ignore_crashes,
                 .max = 1,
                 .help = "Load modules even after camera crashed and you took battery out.",
+            },
+            {
+                .name = "Clear load lock",
+                .select = clear_load_lock,
+                .help = "Clear ML/MODULES/LOADING.LCK without rebooting.",
             },
             {
                 .name = "Show console",
@@ -1587,14 +2122,23 @@ static void module_load_task(void* unused)
 {
     char *lockstr = "If you can read this, ML crashed last time. To save from faulty modules, autoload gets disabled.";
 
+    boot_log_init();
+    boot_log("module task: autoload_disabled=%d ignore_crashes=%d",
+             module_autoload_disabled, module_ignore_crashes);
+
     if(!module_autoload_disabled)
     {
         uint32_t size;
         if(!module_ignore_crashes && FIO_GetFileSize( module_lockfile, &size ) == 0 )
         {
             /* uh, it seems the camera didnt shut down cleanly, skip module loading this time */
+            char last[64];
+            module_lock_read(last, sizeof(last));
+            boot_log("lock present: '%s'", last);
             msleep(1000);
-            NotifyBox(10000, "Camera was not shut down cleanly.\r\nSkipping module loading." );
+            NotifyBox(10000, "Camera was not shut down cleanly.\r\n"
+                             "Skipping module loading.\r\nLast step: %s",
+                      last[0] ? last : "unknown");
         }
         else
         {
@@ -1604,15 +2148,25 @@ static void module_load_task(void* unused)
                 FIO_WriteFile(handle, lockstr, strlen(lockstr));
                 FIO_CloseFile(handle);
             }
+            module_lock_set("load start");
+            boot_log("lock created");
             
             /* now load modules */
+#ifdef CONFIG_MODULE_LOAD_STATUS
+            statusbar_message("Loading modules, wait...", 0);
+#endif
             _module_load_all(0);
+            module_lock_set("loaded");
             module_menu_update();
+#ifdef CONFIG_MODULE_LOAD_STATUS
+            statusbar_message("Modules loaded", 5000);
+#endif
         }
     }
     else
     {
         /* only list modules */
+        boot_log("autoload disabled: list only");
         _module_load_all(1);
         module_menu_update();
     }
@@ -1620,6 +2174,7 @@ static void module_load_task(void* unused)
     /* main loop, also wait until clean shutdown */
     TASK_LOOP
     {
+        boot_log_flush();
         int msg;
         int err = msg_queue_receive(module_mq, (struct event**)&msg, 200);
         if (err) continue;
@@ -1649,7 +2204,7 @@ static void module_load_task(void* unused)
 void module_save_configs()
 {
     /* save configuration */
-    printf("Save configs...\n");
+    ML_TRACE(2, "[ML] module_save_configs");
     for(int mod = 0; mod < MODULE_COUNT_MAX; mod++)
     {
         if(module_list[mod].valid && module_list[mod].enabled && !module_list[mod].error && module_list[mod].config)
@@ -1661,7 +2216,9 @@ void module_save_configs()
             uint32_t ret = module_config_save(filename, &module_list[mod]);
             if(ret)
             {
-                printf("  [E] Error: %d\n", ret);
+                /* keep this out of console.log: printf() would force another
+                 * FAT update in the middle of the config save. */
+                ML_TRACE(1, "[ML] config_save %s error %d", filename, ret);
             }
         }
     }
@@ -1670,6 +2227,7 @@ void module_save_configs()
 /* clean shutdown, unlink lockfile */
 int module_shutdown()
 {
+    boot_log("module shutdown");
     _module_unload_all();
     
     if(!module_autoload_disabled)

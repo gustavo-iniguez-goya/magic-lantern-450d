@@ -1,0 +1,2148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>450D Picture Style editor (.PST)</title>
+<!--
+  PC editor for 450D Picture Style files (ML/PSTYLES/*.PST).
+
+  Self-contained: no server, no libraries, no build step.  Open this file in a
+  browser and drop a JPEG on it.
+
+  The transform mirrors modules/ps_post/ps_post_jpeg.c and ps_post_style.c:
+    gains (Q8) -> BT.601 luma -> saturation blend -> 5-point tone curve,
+    then a luma unsharp pass.  Mono uses the raw RGB weights and the curve and
+    ignores gains and saturation, exactly like the camera.
+
+  If a built-in style table changes in ps_post_style.c, update BUILTINS below.
+-->
+<style>
+  :root {
+    --bg: #121417;
+    --panel: #1b1e23;
+    --panel2: #22262c;
+    --line: #2e333b;
+    --fg: #e6e8ea;
+    --dim: #98a1ab;
+    --accent: #f0a13a;
+    --accent2: #7fb2e5;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+  body {
+    font: 13px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    padding: 14px;
+  }
+  [hidden] { display: none !important; }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 18px;
+    margin: 0 0 14px 0;
+  }
+  header h1 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0;
+    letter-spacing: 0.2px;
+  }
+  header h1 span { color: var(--dim); font-weight: 400; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+
+  .btn {
+    appearance: none;
+    background: var(--panel2);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font: inherit;
+    cursor: pointer;
+  }
+  .btn:hover { border-color: #4a525d; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #16181b; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.06); }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 390px;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 980px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  .preview { min-width: 0; }
+  .stage {
+    position: relative;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    background:
+      linear-gradient(45deg, #191c20 25%, transparent 25%) 0 0 / 16px 16px,
+      linear-gradient(-45deg, #191c20 25%, transparent 25%) 0 8px / 16px 16px,
+      #141619;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px;
+    min-height: 200px;
+    touch-action: none;
+    user-select: none;
+  }
+  .frame { position: relative; line-height: 0; max-width: 100%; }
+  .frame canvas {
+    display: block;
+    max-width: 100%;
+    max-height: 72vh;
+    width: auto;
+    height: auto;
+  }
+  #orig { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  .divider {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    background: rgba(240, 161, 58, 0.9);
+    cursor: ew-resize;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  }
+  .divider span {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 18px;
+    height: 34px;
+    margin: -17px 0 0 -9px;
+    background: rgba(240, 161, 58, 0.9);
+    border-radius: 4px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  }
+  .divider span::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 11px;
+    width: 6px;
+    height: 12px;
+    border-left: 1px solid rgba(0, 0, 0, 0.55);
+    border-right: 1px solid rgba(0, 0, 0, 0.55);
+  }
+  .hint {
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.62);
+    color: #d8dee5;
+    font-size: 12px;
+    pointer-events: none;
+  }
+  .previewbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 18px;
+    margin-top: 8px;
+    color: var(--dim);
+    font-size: 12px;
+  }
+  .previewbar label { cursor: pointer; }
+  .zoomctl { display: inline-flex; align-items: center; gap: 6px; }
+  .zoomctl .mini { margin-left: 0; padding: 2px 8px; }
+  .zoomval {
+    min-width: 58px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+  }
+  .status { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .status b { color: var(--fg); font-weight: 500; }
+
+  .panel { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .block {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .block + .block { margin-top: 0; }
+
+  .body { margin-top: 10px; }
+
+  .field {
+    display: grid;
+    grid-template-columns: 62px 1fr;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .field > span { color: var(--dim); font-size: 12px; }
+  .field input, .field select {
+    width: 100%;
+    background: var(--panel2);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    color: var(--fg);
+    font: inherit;
+    padding: 5px 8px;
+  }
+  .field input:focus, .field select:focus { outline: 1px solid var(--accent); outline-offset: 0; }
+  .field:last-child { margin-bottom: 0; }
+
+  .target { margin-top: 8px; color: var(--dim); font-size: 12px; }
+  .target b { color: var(--accent2); font-weight: 500; }
+
+  #curve {
+    width: 100%;
+    max-width: 340px;
+    height: auto;
+    display: block;
+    margin: 0 auto 10px auto;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #14161a;
+    cursor: crosshair;
+    touch-action: none;
+  }
+
+  .ctl {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr) 86px;
+    align-items: center;
+    gap: 8px;
+    margin: 5px 0;
+  }
+  .ctl > label { color: var(--dim); font-size: 12px; white-space: nowrap; }
+  .ctl > output {
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    font-size: 12px;
+    color: var(--fg);
+  }
+  .ctl.dim > label, .ctl.dim > output { opacity: 0.4; }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    height: 18px;
+    margin: 0;
+  }
+  input[type="range"]:disabled { opacity: 0.35; }
+
+  .chk { display: flex; align-items: center; gap: 8px; color: var(--fg); margin: 4px 0 8px 0; }
+  .chk input { accent-color: var(--accent); }
+  .dim { color: var(--dim); }
+
+  details.block > summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--dim);
+    list-style: none;
+  }
+  details.block > summary::-webkit-details-marker { display: none; }
+  details.block > summary::before { content: "+"; color: var(--accent); }
+  details.block[open] > summary::before { content: "-"; }
+
+  .mini {
+    margin-left: auto;
+    appearance: none;
+    background: #14161a;
+    border: 1px solid var(--line);
+    color: var(--dim);
+    border-radius: 4px;
+    padding: 3px 8px;
+    font: inherit;
+    font-size: 11px;
+    text-transform: none;
+    letter-spacing: 0;
+    cursor: pointer;
+  }
+  .mini:hover { color: var(--fg); border-color: #4a525d; }
+
+  textarea {
+    width: 100%;
+    min-height: 150px;
+    margin-top: 10px;
+    background: #14161a;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--fg);
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    padding: 8px;
+    resize: vertical;
+  }
+
+  .help p, .help li { color: var(--dim); font-size: 12px; }
+  .help ul { margin: 8px 0 0 0; padding-left: 18px; }
+  .help li { margin: 4px 0; }
+  .help code {
+    background: #14161a;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0 4px;
+    color: var(--fg);
+  }
+  .help h3 { font-size: 12px; margin: 12px 0 4px 0; color: var(--fg); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>450D Picture Style editor <span>- .PST</span></h1>
+  <div class="actions">
+    <label class="btn">Open image<input type="file" id="imgFile" accept="image/*" hidden></label>
+    <label class="btn">Open .PST<input type="file" id="pstFile" accept=".PST,.pst,text/plain" hidden></label>
+    <button class="btn" id="newBtn">New</button>
+    <button class="btn primary" id="saveBtn">Save .PST</button>
+  </div>
+</header>
+
+<main>
+  <section class="preview">
+    <div class="stage" id="stage">
+      <div class="frame" id="frame">
+        <canvas id="styled"></canvas>
+        <canvas id="orig" class="overlay" hidden></canvas>
+        <div class="divider" id="divider" hidden><span></span></div>
+      </div>
+      <div class="hint" id="hint">Sample image - drop a JPEG here, or use Open image.</div>
+    </div>
+    <div class="previewbar">
+      <label><input type="checkbox" id="splitChk" checked> Split view (drag the line)</label>
+      <span class="zoomctl" title="Wheel over the preview to zoom, drag to pan">
+        <button type="button" class="mini" id="zoomFit">Fit</button>
+        <button type="button" class="mini" id="zoomOut" title="Zoom out">-</button>
+        <span class="zoomval" id="zoomPct">fit</span>
+        <button type="button" class="mini" id="zoomIn" title="Zoom in">+</button>
+      </span>
+      <span class="status" id="status"></span>
+    </div>
+  </section>
+
+  <aside class="panel">
+    <div class="block">
+      <label class="field"><span>Preset</span>
+        <select id="preset"><option value="">- load preset -</option></select>
+      </label>
+      <label class="field"><span>Name</span>
+        <input id="name" maxlength="31" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field"><span>Code</span>
+        <input id="code" maxlength="4" spellcheck="false" autocomplete="off">
+      </label>
+      <div class="target">File: <b id="target"></b> <span id="bytes" class="dim"></span></div>
+    </div>
+
+    <details class="block">
+      <summary><span>Tone curve</span><button type="button" class="mini" data-reset="tone" title="Restore the loaded preset or defaults">Reset</button></summary>
+      <div class="body">
+        <canvas id="curve" width="256" height="256"></canvas>
+        <div id="toneDerivedRows"></div>
+        <div class="dim">Contrast, black/white point, shadows, highlights and
+        midpoint are derived curve controls; editing a point resets them.</div>
+        <div id="toneRows"></div>
+      </div>
+    </details>
+
+    <details class="block">
+      <summary><span>Colour</span><button type="button" class="mini" data-reset="colour" title="Restore the loaded preset or defaults">Reset</button></summary>
+      <div class="body">
+        <div id="colorDerivedRows"></div>
+        <div class="dim">Gain, temperature and tint are derived from the
+        channel gains (100% / 0 / 0 = unchanged); editing a channel resets
+        them.</div>
+        <div id="gainRows"></div>
+        <div id="satRows"></div>
+      </div>
+    </details>
+
+    <details class="block">
+      <summary><span>Colour grading</span><button type="button" class="mini" data-reset="grade" title="Restore the loaded preset or defaults">Reset</button></summary>
+      <div class="body">
+        <div id="gradeRows"></div>
+        <div class="dim">Vibrance protects already-saturated colours.  Split
+        toning adds signed RGB offsets to shadows and highlights around the
+        balance point (128 = mid); neutral is vibrance 0 and all tints 0.  Both
+        are skipped in mono.</div>
+      </div>
+    </details>
+
+    <details class="block">
+      <summary><span>Sharpening</span><button type="button" class="mini" data-reset="sharp" title="Restore the loaded preset or defaults">Reset</button></summary>
+      <div class="body">
+        <div id="sharpRows"></div>
+        <label class="field"><span>Preview</span>
+          <select id="mode">
+            <option value="post">Post (2D)</option>
+            <option value="capture">Capture (horizontal)</option>
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" id="previewSharp" checked> Apply sharpening to preview</label>
+        <div class="dim">Post: amount = sharpness * 32, 5-point cross. Capture: amount = sharpness * 28, horizontal 3-tap.  Threshold skips deltas below the given luma value (0 = always apply).</div>
+      </div>
+    </details>
+
+    <details class="block">
+      <summary><span>Monochrome</span><button type="button" class="mini" data-reset="mono" title="Restore the loaded preset or defaults">Reset</button></summary>
+      <div class="body">
+        <label class="chk"><input type="checkbox" id="mono"> Mono (gains and saturation are ignored)</label>
+        <label class="field"><span>Preset</span>
+          <select id="monoPreset">
+            <option value="">Custom</option>
+          </select>
+        </label>
+        <div id="weightRows"></div>
+        <div id="monoToneRows"></div>
+        <div class="dim">Toning adds a tint proportional to luma; all zero is
+        neutral.  Presets set the mono weights and tone; editing a value
+        returns to Custom.  The .PST stores the resulting values.</div>
+      </div>
+    </details>
+
+    <details class="block">
+      <summary><span>Camera WB / ISO</span><button type="button" class="mini" data-reset="cam" title="Restore the loaded preset or defaults">Reset</button></summary>
+      <div class="body">
+        <div id="camRows"></div>
+        <div class="dim">Applied by the camera when this style is selected
+        while the capture hook is enabled
+        (Picture Styles &gt; Style), not by the JPEG preview.  None leaves the
+        camera setting unchanged.  On the 450D, Kelvin selects Custom WB
+        (the camera has no Kelvin mode); GM/BA are the white-balance shift.
+        Custom WB gains are stored but not applied on the 450D.</div>
+      </div>
+    </details>
+
+    <details class="block">
+      <summary>.PST contents</summary>
+      <textarea id="textOut" readonly spellcheck="false"></textarea>
+    </details>
+
+    <details class="block help">
+      <summary>How to use</summary>
+      <p>Drop a JPEG on the preview, or use Open image.  A Neutral Picture Style
+      shot is the cleanest base: the camera has already applied its own look to
+      the file, and the editor styles whatever the JPEG contains.</p>
+      <ul>
+        <li>Tune the controls; the preview is a proxy of the post-path maths
+        (max 960 px, so it stays interactive).</li>
+        <li>Contrast, black/white point, shadows, highlights, midpoint, gain,
+        temperature and tint are derived controls: they rewrite the five curve
+        points or the channel gains.  The saved <code>.PST</code> contains the
+        resulting curve and gains, not the slider positions.</li>
+        <li>Vibrance and split toning are stored style parameters; the
+        .PST also contains their values.  Both are skipped in mono.</li>
+        <li>Monochrome presets (Sepia, Vintage, ...) are editor shortcuts:
+        they set Mono, the channel weights and the mono tone.  The .PST
+        stores those values, not a preset name.</li>
+        <li>Camera WB/ISO is applied by the camera when the style is selected
+        and the capture hook is ON (Picture Styles &gt; Style), not by the JPEG
+        preview.  The 450D uses the style's WB, WB shift and ISO once; it does
+        not keep enforcing them.  On the 450D, Kelvin selects Custom WB;
+        measure Custom WB on the camera.  Turning the hook off or unloading
+        the module restores the values saved before the first change.  Custom
+        WB gains are stored but not applied on the 450D.</li>
+        <li>Wheel over the preview to zoom and drag to pan when zoomed;
+        <code>Fit</code> returns to the whole frame.  Zoom re-crops the original
+        image, so 100% shows source pixels rather than an enlarged proxy.</li>
+        <li>Save produces <code>CODE.PST</code>.  Copy it to
+        <code>ML/PSTYLES/</code> on the card, then on the camera run
+        Picture Styles &gt; Reload user styles.</li>
+        <li>Limits: 32 user styles, name 31 characters, code 4 characters
+        <code>A-Z 0-9</code>.</li>
+        <li>Post and capture paths share the same colour maths.  Capture only
+        differs in the sharpen kernel, so use the Preview selector to check
+        both.</li>
+      </ul>
+      <h3>Exact maths</h3>
+      <p>The tone curve is interpolated in 64ths between the points at 0, 64,
+      128, 192 and 255, exactly like <code>ps_build_curve()</code>; the point
+      at 255 therefore lands at <code>c3 + 63/64 * (c4 - c3)</code>.</p>
+      <p><b>Derived tone controls</b> are editor-only and rewrite the five
+      curve points from a base curve.  With <code>k=1+contrast/100</code>:
+      <code>c0=base0+black</code>,
+      <code>c1=128+(base1+shadows-128)*k</code>,
+      <code>c2=base2+mid</code>,
+      <code>c3=128+(base3+highlights-128)*k</code>,
+      <code>c4=base4+white</code>; all clamped to 0..255.  Ranges are
+      -100..+100 for contrast and -64..+64 for the offsets.  Editing a point
+      makes the current curve the new base and resets the sliders.</p>
+      <p><b>Derived colour controls</b> are also editor-only and rewrite the
+      channel gains from a base.  With <code>k=gain/100</code>,
+      <code>t=temp/100</code>, <code>u=tint/100</code>:
+      <code>R=clamp(baseR*k*(1+0.30t)*(1+0.10u),64,512)</code>,
+      <code>G=clamp(baseG*k*(1-0.20u),64,512)</code>,
+      <code>B=clamp(baseB*k*(1-0.30t)*(1+0.10u),64,512)</code>.  Neutral is
+      gain=100, temp=0, tint=0.  Editing a channel makes the current gains the
+      new base and resets the sliders.  The `.PST` stores only the resulting
+      curve and gains.</p>
+      <p><b>Vibrance</b> uses <code>m=max(R,G,B)-min(R,G,B)</code> and
+      <code>f=256+vibrance*(255-m)/255</code>; the factor is precomputed into a
+      256-entry LUT and applied around luma.  <b>Split toning</b> precomputes
+      <code>ws=clamp((balance-y)/balance)</code> and
+      <code>wh=clamp((y-balance)/(255-balance))</code>, then adds
+      <code>tint*weight/256</code> to each channel.  No division is performed
+      per pixel (PITFALLS 3.21); post and capture use the same LUT builders,
+      with the capture path working in Y/Cb/Cr.</p>
+      <p>Colour: Q8 gains, BT.601 luma, saturation blend around that luma, then
+      the curve per channel.  Mono: raw RGB weights, then the curve; mono tone
+      adds <code>tone*y/256</code> to each channel, so black stays black.
+      Sharpening runs on luma after the colour pass, and RGB follows the luma
+      delta.  Deltas below <code>sharp_threshold</code> are left unchanged;
+      0 always applies.</p>
+    </details>
+  </aside>
+</main>
+
+<script>
+'use strict';
+
+/* ------------------------------------------------------------------ */
+/* built-in styles, copied from modules/ps_post/ps_post_style.c        */
+/* ------------------------------------------------------------------ */
+
+/* BEGIN GENERATED BUILTINS - edit the styles directory and run build_styles.py */
+const BUILTINS = [
+  {"name": "Standard", "code": "STD", "curve": [0, 64, 128, 192, 255], "r": 256, "g": 256, "b": 256, "sat": 256, "vibrance": 0, "split_balance": 128, "split_shadow": [0, 0, 0], "split_high": [0, 0, 0], "sharp": 3, "sharp_threshold": 0, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Portrait", "code": "PORT", "curve": [0, 66, 128, 190, 255], "r": 260, "g": 256, "b": 250, "sat": 270, "vibrance": 20, "split_balance": 128, "split_shadow": [1, 0, 0], "split_high": [5, 2, -2], "sharp": 2, "sharp_threshold": 4, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Landscape", "code": "LAND", "curve": [0, 58, 128, 200, 255], "r": 250, "g": 260, "b": 268, "sat": 288, "vibrance": 64, "split_balance": 128, "split_shadow": [-2, 0, 3], "split_high": [3, 1, -2], "sharp": 4, "sharp_threshold": 4, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Neutral", "code": "NEUT", "curve": [0, 64, 128, 192, 255], "r": 256, "g": 256, "b": 256, "sat": 256, "vibrance": 0, "split_balance": 128, "split_shadow": [0, 0, 0], "split_high": [0, 0, 0], "sharp": 0, "sharp_threshold": 0, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Faithful", "code": "FAIT", "curve": [0, 64, 128, 192, 255], "r": 256, "g": 256, "b": 256, "sat": 256, "vibrance": 0, "split_balance": 128, "split_shadow": [0, 0, 0], "split_high": [0, 0, 0], "sharp": 0, "sharp_threshold": 0, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Monochrome", "code": "MONO", "curve": [0, 64, 128, 192, 255], "r": 256, "g": 256, "b": 256, "sat": 0, "vibrance": 0, "split_balance": 128, "split_shadow": [0, 0, 0], "split_high": [0, 0, 0], "sharp": 3, "sharp_threshold": 0, "mono": 1, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Kodak Gold 200", "code": "GOLD", "curve": [0, 60, 126, 188, 255], "r": 270, "g": 256, "b": 238, "sat": 280, "vibrance": 64, "split_balance": 128, "split_shadow": [2, 0, -2], "split_high": [10, 4, -6], "sharp": 3, "sharp_threshold": 5, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Classic Chrome", "code": "CLSC", "curve": [0, 60, 128, 196, 255], "r": 252, "g": 250, "b": 262, "sat": 220, "vibrance": -38, "split_balance": 128, "split_shadow": [-4, 0, 6], "split_high": [3, 1, -3], "sharp": 2, "sharp_threshold": 5, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Vision3 250D", "code": "250D", "curve": [0, 56, 126, 194, 255], "r": 264, "g": 256, "b": 250, "sat": 260, "vibrance": 26, "split_balance": 128, "split_shadow": [-2, 0, 4], "split_high": [4, 2, -2], "sharp": 2, "sharp_threshold": 4, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": 9, "wb_kelvin": 5600, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Kodak 2383", "code": "2383", "curve": [0, 48, 124, 198, 255], "r": 272, "g": 252, "b": 240, "sat": 300, "vibrance": 51, "split_balance": 128, "split_shadow": [-4, 0, 8], "split_high": [10, 3, -6], "sharp": 3, "sharp_threshold": 5, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Kodak Tri-X 400", "code": "TRIX", "curve": [0, 48, 122, 200, 255], "r": 256, "g": 256, "b": 256, "sat": 0, "vibrance": 0, "split_balance": 128, "split_shadow": [0, 0, 0], "split_high": [0, 0, 0], "sharp": 4, "sharp_threshold": 6, "mono": 1, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [6, 3, -4], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "CineStill 800T", "code": "800T", "curve": [8, 66, 128, 196, 255], "r": 258, "g": 252, "b": 276, "sat": 285, "vibrance": 38, "split_balance": 128, "split_shadow": [-6, -2, 10], "split_high": [8, 4, -6], "sharp": 2, "sharp_threshold": 4, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": 9, "wb_kelvin": 3200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Kodak Portra 800", "code": "P800", "curve": [0, 66, 128, 188, 255], "r": 270, "g": 258, "b": 244, "sat": 240, "vibrance": -26, "split_balance": 128, "split_shadow": [1, 0, -1], "split_high": [6, 3, -4], "sharp": 2, "sharp_threshold": 5, "mono": 0, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+  {"name": "Newspaper", "code": "NEWS", "curve": [0, 30, 110, 215, 255], "r": 256, "g": 256, "b": 256, "sat": 0, "vibrance": 0, "split_balance": 128, "split_shadow": [0, 0, 0], "split_high": [0, 0, 0], "sharp": 7, "sharp_threshold": 8, "mono": 1, "mr": 77, "mg": 150, "mb": 29, "mono_tone": [0, 0, 0], "wb_mode": -1, "wb_kelvin": 5200, "wb_gm": 0, "wb_ba": 0, "wb_gain_r": 0, "wb_gain_g": 0, "wb_gain_b": 0, "iso": -1},
+];
+/* END GENERATED BUILTINS */
+
+const TONE_X = [0, 64, 128, 192, 255];
+const PREVIEW_MAX = 960;
+const WB_SHIFT_MIN = -9;
+const WB_SHIFT_MAX = 9;
+
+const S = {
+  name: 'Custom 01',
+  code: 'C01',
+  curve: [0, 64, 128, 192, 255],
+  r: 256, g: 256, b: 256,
+  sat: 256,
+  vibrance: 0,
+  split_balance: 128,
+  split_shadow: [0, 0, 0],
+  split_high: [0, 0, 0],
+  sharp: 3,
+  sharp_threshold: 0,
+  mono: 0, mr: 77, mg: 150, mb: 29,
+  mono_tone: [0, 0, 0],
+  wb_mode: -1, wb_kelvin: 5200, wb_gm: 0, wb_ba: 0,
+  wb_gain_r: 0, wb_gain_g: 0, wb_gain_b: 0, iso: -1,
+  mode: 'post',
+  split: 0.5,
+  previewSharp: true,
+};
+
+/* Last loaded preset or .PST, used by the per-section Reset buttons.  With no
+ * preset loaded this is the default style the editor starts with. */
+function snapshotStyle(src) {
+  return {
+    curve: src.curve.slice(),
+    r: src.r, g: src.g, b: src.b,
+    sat: src.sat, sharp: src.sharp,
+    sharp_threshold: src.sharp_threshold ?? 0,
+    vibrance: src.vibrance ?? 0,
+    split_balance: src.split_balance ?? 128,
+    split_shadow: (src.split_shadow || [0, 0, 0]).slice(),
+    split_high: (src.split_high || [0, 0, 0]).slice(),
+    mono: src.mono, mr: src.mr, mg: src.mg, mb: src.mb,
+    mono_tone: (src.mono_tone || [0, 0, 0]).slice(),
+    wb_mode: src.wb_mode ?? -1,
+    wb_kelvin: src.wb_kelvin ?? 5200,
+    wb_gm: src.wb_gm ?? 0,
+    wb_ba: src.wb_ba ?? 0,
+    wb_gain_r: src.wb_gain_r ?? 0,
+    wb_gain_g: src.wb_gain_g ?? 0,
+    wb_gain_b: src.wb_gain_b ?? 0,
+    iso: src.iso ?? -1,
+  };
+}
+
+let baseline = snapshotStyle(S);
+
+/* Editor-only derived controls.  They are not stored in .PST: they rewrite
+ * the curve points or the channel gains, and the resulting curve/gains are
+ * what gets saved. */
+const TONE_NEUTRAL = {
+  contrast: 0, black: 0, white: 0, shadows: 0, highlights: 0, mid: 0,
+};
+const COLOR_NEUTRAL = { gain: 100, temp: 0, tint: 0 };
+
+let toneVal = { ...TONE_NEUTRAL };
+let toneBase = S.curve.slice();
+let colorVal = { ...COLOR_NEUTRAL };
+let colorBase = [S.r, S.g, S.b];
+
+/* Editor-only Mono shortcuts.  They set mono, the RGB weights and the mono
+ * tone; the .PST stores the resulting values, not the preset name. */
+const MONO_PRESETS = [
+  { name: 'Neutral',   mr: 77, mg: 150, mb: 29, tone: [0, 0, 0] },
+  { name: 'Sepia',     mr: 77, mg: 150, mb: 29, tone: [24, 8, -16] },
+  { name: 'Blue',      mr: 77, mg: 150, mb: 29, tone: [-16, 0, 24] },
+  { name: 'Purple',    mr: 77, mg: 150, mb: 29, tone: [8, -8, 24] },
+  { name: 'Green',     mr: 77, mg: 150, mb: 29, tone: [-16, 8, -8] },
+  { name: 'Selenium',  mr: 77, mg: 150, mb: 29, tone: [4, -4, 12] },
+  { name: 'Cyanotype', mr: 77, mg: 150, mb: 29, tone: [-24, -4, 32] },
+  { name: 'Warm',      mr: 77, mg: 150, mb: 29, tone: [16, 4, -12] },
+  { name: 'Cool',      mr: 77, mg: 150, mb: 29, tone: [-8, 0, 12] },
+  { name: 'Vintage',   mr: 77, mg: 150, mb: 29, tone: [18, 6, -10] },
+];
+
+function monoPresetIndex() {
+  for (let i = 0; i < MONO_PRESETS.length; i++) {
+    const p = MONO_PRESETS[i];
+    if (p.mr === S.mr && p.mg === S.mg && p.mb === S.mb &&
+        p.tone[0] === S.mono_tone[0] &&
+        p.tone[1] === S.mono_tone[1] &&
+        p.tone[2] === S.mono_tone[2])
+      return i;
+  }
+  return -1;
+}
+
+function syncMonoPreset() {
+  const i = monoPresetIndex();
+  $('monoPreset').value = i >= 0 ? String(i) : '';
+}
+
+function monoManualEdit() {
+  $('monoPreset').value = '';
+}
+
+function applyMonoPreset(i) {
+  const p = MONO_PRESETS[i];
+  if (!p)
+    return;
+  S.mono = 1;
+  S.mr = p.mr;
+  S.mg = p.mg;
+  S.mb = p.mb;
+  S.mono_tone = p.tone.slice();
+  syncControls();
+  edited();
+}
+
+/* ------------------------------------------------------------------ */
+/* DOM and buffers                                                     */
+/* ------------------------------------------------------------------ */
+
+const $ = (id) => document.getElementById(id);
+
+const stage = $('stage');
+const frame = $('frame');
+const styled = $('styled');
+const orig = $('orig');
+const sctx = styled.getContext('2d', { willReadFrequently: true });
+const octx = orig.getContext('2d', { willReadFrequently: true });
+const curveCv = $('curve');
+
+let srcData = null;
+let outData = null;
+let srcW = 0;
+let srcH = 0;
+let srcInfo = 'sample';
+let srcLuma = null;
+let srcOutLuma = null;
+let dragSplit = false;
+let dragCurve = -1;
+let rafPending = 0;
+let flashTimer = 0;
+
+/* Native image and the visible viewport.  srcW/srcH stay the size of the
+ * working buffer; imgW/imgH are the full source dimensions.  view.zoom is
+ * relative to fit (1 = fit), and cx/cy is the centre of the visible crop in
+ * normalised image coordinates. */
+let srcImage = null;
+let imgW = 0;
+let imgH = 0;
+let workCanvas = null;
+let workCtx = null;
+const view = { zoom: 1, cx: 0.5, cy: 0.5 };
+const ZOOM_MAX = 16;
+let panning = false;
+let panX = 0;
+let panY = 0;
+let panCx = 0;
+let panCy = 0;
+let resizeTimer = 0;
+
+/* ------------------------------------------------------------------ */
+/* controls                                                            */
+/* ------------------------------------------------------------------ */
+
+const toneRows = [];
+const weightRows = [];
+const monoToneRows = [];
+const syncRows = [];
+
+function addRange(parent, label, min, max, get, set, fmt) {
+  const row = document.createElement('div');
+  row.className = 'ctl';
+  const lab = document.createElement('label');
+  lab.textContent = label;
+  const inp = document.createElement('input');
+  inp.type = 'range';
+  inp.min = String(min);
+  inp.max = String(max);
+  inp.step = '1';
+  inp.value = String(get());
+  const out = document.createElement('output');
+  out.textContent = fmt ? fmt(get()) : String(get());
+  inp.addEventListener('input', () => {
+    set(Number(inp.value));
+    out.textContent = fmt ? fmt(Number(inp.value)) : inp.value;
+    edited();
+  });
+  row.append(lab, inp, out);
+  parent.append(row);
+  const rec = { inp, out, get, fmt, row };
+  syncRows.push(rec);
+  return rec;
+}
+
+function addSelect(parent, label, options, get, set, after) {
+  const row = document.createElement('div');
+  row.className = 'ctl';
+  const lab = document.createElement('label');
+  lab.textContent = label;
+  const sel = document.createElement('select');
+  for (const o of options) {
+    const opt = document.createElement('option');
+    opt.value = String(o.value);
+    opt.textContent = o.label;
+    sel.append(opt);
+  }
+  sel.value = String(get());
+  sel.addEventListener('change', () => {
+    set(Number(sel.value));
+    if (after) after();
+    edited();
+  });
+  row.append(lab, sel);
+  parent.append(row);
+  const rec = { inp: sel, get, fmt: null, row };
+  syncRows.push(rec);
+  return rec;
+}
+
+for (let k = 0; k < 5; k++) {
+  const idx = k;
+  toneRows.push(addRange(
+    $('toneRows'), 'Tone ' + TONE_X[k], 0, 255,
+    () => S.curve[idx],
+    (v) => { S.curve[idx] = v; toneManualEdit(); },
+    (v) => String(v)
+  ));
+}
+
+const toneDerivedRows = {};
+
+toneDerivedRows.contrast = addRange($('toneDerivedRows'), 'Contrast', -100, 100,
+  () => toneVal.contrast,
+  (v) => { toneVal.contrast = v; applyToneDerived(); },
+  (v) => signed(v) + '%');
+
+toneDerivedRows.black = addRange($('toneDerivedRows'), 'Black point', -64, 64,
+  () => toneVal.black,
+  (v) => { toneVal.black = v; applyToneDerived(); },
+  signed);
+
+toneDerivedRows.white = addRange($('toneDerivedRows'), 'White point', -64, 64,
+  () => toneVal.white,
+  (v) => { toneVal.white = v; applyToneDerived(); },
+  signed);
+
+toneDerivedRows.shadows = addRange($('toneDerivedRows'), 'Shadows', -64, 64,
+  () => toneVal.shadows,
+  (v) => { toneVal.shadows = v; applyToneDerived(); },
+  signed);
+
+toneDerivedRows.highlights = addRange($('toneDerivedRows'), 'Highlights', -64, 64,
+  () => toneVal.highlights,
+  (v) => { toneVal.highlights = v; applyToneDerived(); },
+  signed);
+
+toneDerivedRows.mid = addRange($('toneDerivedRows'), 'Midpoint', -64, 64,
+  () => toneVal.mid,
+  (v) => { toneVal.mid = v; applyToneDerived(); },
+  signed);
+
+const colorDerivedRows = {};
+
+colorDerivedRows.gain = addRange($('colorDerivedRows'), 'Gain', 25, 200,
+  () => colorVal.gain,
+  (v) => { colorVal.gain = v; applyColorDerived(); },
+  (v) => v + '%');
+
+colorDerivedRows.temp = addRange($('colorDerivedRows'), 'Temperature', -100, 100,
+  () => colorVal.temp,
+  (v) => { colorVal.temp = v; applyColorDerived(); },
+  signed);
+
+colorDerivedRows.tint = addRange($('colorDerivedRows'), 'Tint', -100, 100,
+  () => colorVal.tint,
+  (v) => { colorVal.tint = v; applyColorDerived(); },
+  signed);
+
+const rgbRows = [];
+
+rgbRows.push(addRange($('gainRows'), 'Red', 64, 512,
+  () => S.r, (v) => { S.r = v; colorManualEdit(); },
+  (v) => v + ' (' + (v / 256).toFixed(2) + 'x)'));
+rgbRows.push(addRange($('gainRows'), 'Green', 64, 512,
+  () => S.g, (v) => { S.g = v; colorManualEdit(); },
+  (v) => v + ' (' + (v / 256).toFixed(2) + 'x)'));
+rgbRows.push(addRange($('gainRows'), 'Blue', 64, 512,
+  () => S.b, (v) => { S.b = v; colorManualEdit(); },
+  (v) => v + ' (' + (v / 256).toFixed(2) + 'x)'));
+
+addRange($('satRows'), 'Saturation', 0, 512,
+  () => S.sat, (v) => { S.sat = v; },
+  (v) => v + ' (' + (v / 256).toFixed(2) + 'x)');
+
+addRange($('gradeRows'), 'Vibrance', -100, 100,
+  () => Math.round(S.vibrance * 100 / 256),
+  (v) => { S.vibrance = Math.round(v * 256 / 100); },
+  (v) => signed(v) + '%');
+
+addRange($('gradeRows'), 'Split balance', 0, 255,
+  () => S.split_balance, (v) => { S.split_balance = v; },
+  (v) => String(v));
+
+addRange($('gradeRows'), 'Shadow R', -64, 64,
+  () => S.split_shadow[0], (v) => { S.split_shadow[0] = v; }, signed);
+addRange($('gradeRows'), 'Shadow G', -64, 64,
+  () => S.split_shadow[1], (v) => { S.split_shadow[1] = v; }, signed);
+addRange($('gradeRows'), 'Shadow B', -64, 64,
+  () => S.split_shadow[2], (v) => { S.split_shadow[2] = v; }, signed);
+
+addRange($('gradeRows'), 'Highlight R', -64, 64,
+  () => S.split_high[0], (v) => { S.split_high[0] = v; }, signed);
+addRange($('gradeRows'), 'Highlight G', -64, 64,
+  () => S.split_high[1], (v) => { S.split_high[1] = v; }, signed);
+addRange($('gradeRows'), 'Highlight B', -64, 64,
+  () => S.split_high[2], (v) => { S.split_high[2] = v; }, signed);
+
+addRange($('sharpRows'), 'Sharpness', 0, 7,
+  () => S.sharp, (v) => { S.sharp = v; },
+  (v) => String(v));
+
+addRange($('sharpRows'), 'Threshold', 0, 255,
+  () => S.sharp_threshold, (v) => { S.sharp_threshold = v; },
+  (v) => String(v));
+
+weightRows.push(addRange($('weightRows'), 'Mono R', 0, 256,
+  () => S.mr, (v) => { S.mr = v; monoManualEdit(); }, (v) => String(v)));
+weightRows.push(addRange($('weightRows'), 'Mono G', 0, 256,
+  () => S.mg, (v) => { S.mg = v; monoManualEdit(); }, (v) => String(v)));
+weightRows.push(addRange($('weightRows'), 'Mono B', 0, 256,
+  () => S.mb, (v) => { S.mb = v; monoManualEdit(); }, (v) => String(v)));
+
+monoToneRows.push(addRange($('monoToneRows'), 'Tone R', -64, 64,
+  () => S.mono_tone[0], (v) => { S.mono_tone[0] = v; monoManualEdit(); }, signed));
+monoToneRows.push(addRange($('monoToneRows'), 'Tone G', -64, 64,
+  () => S.mono_tone[1], (v) => { S.mono_tone[1] = v; monoManualEdit(); }, signed));
+monoToneRows.push(addRange($('monoToneRows'), 'Tone B', -64, 64,
+  () => S.mono_tone[2], (v) => { S.mono_tone[2] = v; monoManualEdit(); }, signed));
+
+for (let i = 0; i < MONO_PRESETS.length; i++) {
+  const o = document.createElement('option');
+  o.value = String(i);
+  o.textContent = MONO_PRESETS[i].name;
+  $('monoPreset').append(o);
+}
+
+/* Camera WB/ISO.  These are written to the camera when the style is
+ * selected; they do not change the image preview. */
+const wbModeOptions = [
+  { value: -1, label: 'None (leave)' },
+  { value: 0, label: 'Auto' },
+  { value: 1, label: 'Sunny' },
+  { value: 2, label: 'Cloudy' },
+  { value: 3, label: 'Tungsten' },
+  { value: 4, label: 'Fluorescent' },
+  { value: 5, label: 'Flash' },
+  { value: 8, label: 'Shade' },
+  { value: 9, label: 'Kelvin (Custom on 450D)' },
+  { value: 6, label: 'Custom (camera)' },
+];
+const isoOptions = [
+  { value: -1, label: 'None (leave)' },
+  { value: 0, label: 'Auto' },
+  { value: 100, label: '100' }, { value: 125, label: '125' },
+  { value: 160, label: '160' }, { value: 200, label: '200' },
+  { value: 250, label: '250' }, { value: 320, label: '320' },
+  { value: 400, label: '400' }, { value: 500, label: '500' },
+  { value: 640, label: '640' }, { value: 800, label: '800' },
+  { value: 1000, label: '1000' }, { value: 1250, label: '1250' },
+  { value: 1600, label: '1600' },
+];
+
+const camRows = [];
+camRows.push(addSelect($('camRows'), 'WB', wbModeOptions,
+  () => S.wb_mode, (v) => { S.wb_mode = v; }, () => syncControls()));
+camRows.push(addRange($('camRows'), 'Kelvin', 2500, 10000,
+  () => S.wb_kelvin, (v) => { S.wb_kelvin = v; }, (v) => v + ' K'));
+camRows.push(addRange($('camRows'), 'Shift GM', WB_SHIFT_MIN, WB_SHIFT_MAX,
+  () => S.wb_gm, (v) => { S.wb_gm = v; }, signed));
+camRows.push(addRange($('camRows'), 'Shift BA', WB_SHIFT_MIN, WB_SHIFT_MAX,
+  () => S.wb_ba, (v) => { S.wb_ba = v; }, signed));
+camRows.push(addRange($('camRows'), 'Custom R', 0, 8192,
+  () => S.wb_gain_r, (v) => { S.wb_gain_r = v; }, (v) => String(v)));
+camRows.push(addRange($('camRows'), 'Custom G', 0, 8192,
+  () => S.wb_gain_g, (v) => { S.wb_gain_g = v; }, (v) => String(v)));
+camRows.push(addRange($('camRows'), 'Custom B', 0, 8192,
+  () => S.wb_gain_b, (v) => { S.wb_gain_b = v; }, (v) => String(v)));
+camRows.push(addSelect($('camRows'), 'ISO', isoOptions,
+  () => S.iso, (v) => { S.iso = v; }));
+
+for (const b of BUILTINS) {
+  const o = document.createElement('option');
+  o.value = String(BUILTINS.indexOf(b));
+  o.textContent = b.name;
+  $('preset').append(o);
+}
+
+/* ------------------------------------------------------------------ */
+/* state <-> controls                                                  */
+/* ------------------------------------------------------------------ */
+
+function syncControls() {
+  for (const rec of syncRows) {
+    const v = rec.get();
+    rec.inp.value = String(v);
+    if (rec.out) rec.out.textContent = rec.fmt ? rec.fmt(v) : String(v);
+  }
+  syncToneDerivedControls();
+  syncColorDerivedControls();
+  $('name').value = S.name;
+  $('code').value = S.code;
+  $('mono').checked = !!S.mono;
+  $('mode').value = S.mode;
+  $('previewSharp').checked = !!S.previewSharp;
+  for (const rec of weightRows) {
+    rec.inp.disabled = !S.mono;
+    rec.row.classList.toggle('dim', !S.mono);
+  }
+  for (const rec of monoToneRows) {
+    rec.inp.disabled = !S.mono;
+    rec.row.classList.toggle('dim', !S.mono);
+  }
+  syncMonoPreset();
+  const isKelvin = S.wb_mode === 9;
+  const isCustom = S.wb_mode === 6;
+  camRows[1].inp.disabled = !isKelvin;
+  camRows[1].row.classList.toggle('dim', !isKelvin);
+  for (const rec of camRows.slice(4, 7)) {
+    rec.inp.disabled = !isCustom;
+    rec.row.classList.toggle('dim', !isCustom);
+  }
+  updateTarget();
+  drawCurve();
+  updateText();
+}
+
+function applyStyle(st) {
+  S.curve = st.curve.slice();
+  S.r = st.r; S.g = st.g; S.b = st.b;
+  S.sat = st.sat;
+  S.vibrance = st.vibrance ?? 0;
+  S.split_balance = st.split_balance ?? 128;
+  S.split_shadow = (st.split_shadow || [0, 0, 0]).slice();
+  S.split_high = (st.split_high || [0, 0, 0]).slice();
+  S.sharp = st.sharp;
+  S.sharp_threshold = st.sharp_threshold ?? 0;
+  S.mono = st.mono ? 1 : 0;
+  S.mr = st.mr; S.mg = st.mg; S.mb = st.mb;
+  S.mono_tone = (st.mono_tone || [0, 0, 0]).slice();
+  S.wb_mode = st.wb_mode ?? -1;
+  S.wb_kelvin = st.wb_kelvin ?? 5200;
+  S.wb_gm = st.wb_gm ?? 0;
+  S.wb_ba = st.wb_ba ?? 0;
+  S.wb_gain_r = st.wb_gain_r ?? 0;
+  S.wb_gain_g = st.wb_gain_g ?? 0;
+  S.wb_gain_b = st.wb_gain_b ?? 0;
+  S.iso = st.iso ?? -1;
+  if (st.name) S.name = st.name.slice(0, 31);
+  if (st.code) S.code = sanitizeCode(st.code);
+  toneVal = { ...TONE_NEUTRAL };
+  toneBase = S.curve.slice();
+  colorVal = { ...COLOR_NEUTRAL };
+  colorBase = [S.r, S.g, S.b];
+  baseline = snapshotStyle(st);
+  syncControls();
+  render();
+}
+
+function edited() {
+  $('preset').value = '';
+  drawCurve();
+  updateText();
+  if (!rafPending) {
+    rafPending = requestAnimationFrame(() => {
+      rafPending = 0;
+      render();
+    });
+  }
+}
+
+/* Restore one section from the loaded preset/.PST (or the startup defaults). */
+function resetSection(name) {
+  if (name === 'tone') {
+    S.curve = baseline.curve.slice();
+    toneBase = S.curve.slice();
+    toneVal = { ...TONE_NEUTRAL };
+  } else if (name === 'colour') {
+    S.r = baseline.r;
+    S.g = baseline.g;
+    S.b = baseline.b;
+    S.sat = baseline.sat;
+    colorBase = [S.r, S.g, S.b];
+    colorVal = { ...COLOR_NEUTRAL };
+  } else if (name === 'grade') {
+    S.vibrance = baseline.vibrance;
+    S.split_balance = baseline.split_balance;
+    S.split_shadow = baseline.split_shadow.slice();
+    S.split_high = baseline.split_high.slice();
+  } else if (name === 'sharp') {
+    S.sharp = baseline.sharp;
+    S.sharp_threshold = baseline.sharp_threshold;
+  } else if (name === 'mono') {
+    S.mono = baseline.mono ? 1 : 0;
+    S.mr = baseline.mr;
+    S.mg = baseline.mg;
+    S.mb = baseline.mb;
+    S.mono_tone = baseline.mono_tone.slice();
+  } else if (name === 'cam') {
+    S.wb_mode = baseline.wb_mode;
+    S.wb_kelvin = baseline.wb_kelvin;
+    S.wb_gm = baseline.wb_gm;
+    S.wb_ba = baseline.wb_ba;
+    S.wb_gain_r = baseline.wb_gain_r;
+    S.wb_gain_g = baseline.wb_gain_g;
+    S.wb_gain_b = baseline.wb_gain_b;
+    S.iso = baseline.iso;
+  } else {
+    return;
+  }
+  syncControls();
+  render();
+}
+
+function sanitizeCode(v) {
+  return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+}
+
+function snapIso(v) {
+  if (v <= 0) return v;
+  const vals = [100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600];
+  let best = vals[0];
+  let bd = Math.abs(v - best);
+  for (const x of vals) {
+    const d = Math.abs(x - v);
+    if (d < bd) { bd = d; best = x; }
+  }
+  return best;
+}
+
+function currentCode() {
+  return sanitizeCode(S.code) || 'C01';
+}
+
+function currentName() {
+  return String(S.name || 'Custom').replace(/[\r\n]/g, ' ').trim().slice(0, 31) || 'Custom';
+}
+
+/* ------------------------------------------------------------------ */
+/* .PST load / save                                                    */
+/* ------------------------------------------------------------------ */
+
+function styleText() {
+  return 'PST1\n'
+    + 'name=' + currentName() + '\n'
+    + 'code=' + currentCode() + '\n'
+    + 'curve=' + S.curve.join(',') + '\n'
+    + 'gains=' + [S.r, S.g, S.b].join(',') + '\n'
+    + 'saturation=' + S.sat + '\n'
+    + 'vibrance=' + S.vibrance + '\n'
+    + 'split_balance=' + S.split_balance + '\n'
+    + 'split_shadow=' + S.split_shadow.join(',') + '\n'
+    + 'split_highlight=' + S.split_high.join(',') + '\n'
+    + 'sharpness=' + S.sharp + '\n'
+    + 'sharp_threshold=' + S.sharp_threshold + '\n'
+    + 'mono=' + (S.mono ? 1 : 0) + '\n'
+    + 'mono_weights=' + [S.mr, S.mg, S.mb].join(',') + '\n'
+    + 'mono_tone=' + S.mono_tone.join(',') + '\n'
+    + 'wb_mode=' + S.wb_mode + '\n'
+    + 'wb_kelvin=' + S.wb_kelvin + '\n'
+    + 'wb_gm=' + S.wb_gm + '\n'
+    + 'wb_ba=' + S.wb_ba + '\n'
+    + 'wb_gain_r=' + S.wb_gain_r + '\n'
+    + 'wb_gain_g=' + S.wb_gain_g + '\n'
+    + 'wb_gain_b=' + S.wb_gain_b + '\n'
+    + 'iso=' + S.iso + '\n';
+}
+
+/* Same policy as ps_parse_ints(): read count integers separated by commas,
+ * clamp each one, and ignore anything after the last number.  Return null if
+ * a number is missing or malformed. */
+function parseInts(value, count, min, max) {
+  const s = String(value);
+  let pos = 0;
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const m = /^\s*([+-]?\d+)/.exec(s.slice(pos));
+    if (!m) return null;
+    let v = parseInt(m[1], 10);
+    if (!isFinite(v)) return null;
+    if (v < min) v = min;
+    if (v > max) v = max;
+    out.push(v);
+    pos += m[0].length;
+    if (i + 1 < count) {
+      const sep = /^\s*,/.exec(s.slice(pos));
+      if (!sep) return null;
+      pos += sep[0].length;
+    }
+  }
+  return out;
+}
+
+function parsePst(text) {
+  const st = {
+    name: '',
+    code: '',
+    curve: BUILTINS[0].curve.slice(),
+    r: 256, g: 256, b: 256,
+    sat: 256, sharp: 3, sharp_threshold: 0,
+    vibrance: 0, split_balance: 128,
+    split_shadow: [0, 0, 0], split_high: [0, 0, 0],
+    mono: 0, mr: 77, mg: 150, mb: 29,
+    mono_tone: [0, 0, 0],
+    wb_mode: -1, wb_kelvin: 5200, wb_gm: 0, wb_ba: 0,
+    wb_gain_r: 0, wb_gain_g: 0, wb_gain_b: 0, iso: -1,
+  };
+
+  for (let line of String(text).split(/\r?\n/)) {
+    line = line.trim();
+    if (!line || line.charAt(0) === '#') continue;
+    if (line === 'PST1') continue;
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const key = line.slice(0, eq).trim().toLowerCase();
+    const val = line.slice(eq + 1).trim();
+
+    if (key === 'name') {
+      st.name = val.slice(0, 31);
+    } else if (key === 'code') {
+      st.code = sanitizeCode(val);
+    } else if (key === 'curve') {
+      const v = parseInts(val, 5, 0, 255);
+      if (v) st.curve = v;
+    } else if (key === 'gains') {
+      const v = parseInts(val, 3, 64, 512);
+      if (v) { st.r = v[0]; st.g = v[1]; st.b = v[2]; }
+    } else if (key === 'saturation') {
+      const v = parseInts(val, 1, 0, 512);
+      if (v) st.sat = v[0];
+    } else if (key === 'vibrance') {
+      const v = parseInts(val, 1, -256, 256);
+      if (v) st.vibrance = v[0];
+    } else if (key === 'split_balance') {
+      const v = parseInts(val, 1, 0, 255);
+      if (v) st.split_balance = v[0];
+    } else if (key === 'split_shadow') {
+      const v = parseInts(val, 3, -64, 64);
+      if (v) st.split_shadow = v;
+    } else if (key === 'split_highlight') {
+      const v = parseInts(val, 3, -64, 64);
+      if (v) st.split_high = v;
+    } else if (key === 'sharpness') {
+      const v = parseInts(val, 1, 0, 7);
+      if (v) st.sharp = v[0];
+    } else if (key === 'sharp_threshold') {
+      const v = parseInts(val, 1, 0, 255);
+      if (v) st.sharp_threshold = v[0];
+    } else if (key === 'mono') {
+      const v = parseInts(val, 1, 0, 1);
+      if (v) st.mono = v[0];
+    } else if (key === 'mono_weights') {
+      const v = parseInts(val, 3, 0, 256);
+      if (v) { st.mr = v[0]; st.mg = v[1]; st.mb = v[2]; }
+    } else if (key === 'mono_tone') {
+      const v = parseInts(val, 3, -64, 64);
+      if (v) st.mono_tone = v;
+    } else if (key === 'wb_mode') {
+      const v = parseInts(val, 1, -1, 9);
+      if (v) st.wb_mode = v[0];
+    } else if (key === 'wb_kelvin') {
+      const v = parseInts(val, 1, 0, 15000);
+      if (v) st.wb_kelvin = v[0];
+    } else if (key === 'wb_gm') {
+      const v = parseInts(val, 1, WB_SHIFT_MIN, WB_SHIFT_MAX);
+      if (v) st.wb_gm = v[0];
+    } else if (key === 'wb_ba') {
+      const v = parseInts(val, 1, WB_SHIFT_MIN, WB_SHIFT_MAX);
+      if (v) st.wb_ba = v[0];
+    } else if (key === 'wb_gain_r') {
+      const v = parseInts(val, 1, 0, 8192);
+      if (v) st.wb_gain_r = v[0];
+    } else if (key === 'wb_gain_g') {
+      const v = parseInts(val, 1, 0, 8192);
+      if (v) st.wb_gain_g = v[0];
+    } else if (key === 'wb_gain_b') {
+      const v = parseInts(val, 1, 0, 8192);
+      if (v) st.wb_gain_b = v[0];
+    } else if (key === 'iso') {
+      const v = parseInts(val, 1, -1, 1600);
+      if (v) st.iso = v[0];
+    }
+  }
+
+  if (!st.name) st.name = 'Custom';
+  if (!st.mono) st.mono = 0;
+  if (st.mono && (st.mr + st.mg + st.mb) === 0) {
+    st.mr = 77; st.mg = 150; st.mb = 29;
+  }
+  if (st.wb_mode === 7) st.wb_mode = -1;
+  st.iso = snapIso(st.iso);
+  return st;
+}
+
+function loadPstText(text, label) {
+  const st = parsePst(text);
+  S.curve = st.curve.slice();
+  S.r = st.r; S.g = st.g; S.b = st.b;
+  S.sat = st.sat;
+  S.vibrance = st.vibrance ?? 0;
+  S.split_balance = st.split_balance ?? 128;
+  S.split_shadow = (st.split_shadow || [0, 0, 0]).slice();
+  S.split_high = (st.split_high || [0, 0, 0]).slice();
+  S.sharp = st.sharp;
+  S.sharp_threshold = st.sharp_threshold ?? 0;
+  S.mono = st.mono;
+  S.mr = st.mr; S.mg = st.mg; S.mb = st.mb;
+  S.mono_tone = (st.mono_tone || [0, 0, 0]).slice();
+  S.wb_mode = st.wb_mode ?? -1;
+  S.wb_kelvin = st.wb_kelvin ?? 5200;
+  S.wb_gm = st.wb_gm ?? 0;
+  S.wb_ba = st.wb_ba ?? 0;
+  S.wb_gain_r = st.wb_gain_r ?? 0;
+  S.wb_gain_g = st.wb_gain_g ?? 0;
+  S.wb_gain_b = st.wb_gain_b ?? 0;
+  S.iso = st.iso ?? -1;
+  S.name = st.name;
+  S.code = st.code || 'C01';
+  toneVal = { ...TONE_NEUTRAL };
+  toneBase = S.curve.slice();
+  colorVal = { ...COLOR_NEUTRAL };
+  colorBase = [S.r, S.g, S.b];
+  baseline = snapshotStyle(st);
+  $('preset').value = '';
+  syncControls();
+  render();
+  flash('Loaded ' + (label || 'style'));
+}
+
+function updateTarget() {
+  $('target').textContent = 'B:/ML/PSTYLES/' + currentCode() + '.PST';
+}
+
+function updateText() {
+  const text = styleText();
+  $('textOut').value = text;
+  $('bytes').textContent = text.length + ' bytes';
+  updateTarget();
+}
+
+function flash(msg) {
+  const el = $('status');
+  el.textContent = msg;
+  if (flashTimer) clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { flashTimer = 0; render(); }, 2500);
+}
+
+/* ------------------------------------------------------------------ */
+/* image source                                                        */
+/* ------------------------------------------------------------------ */
+
+function setSource(img, info) {
+  const iw = img.naturalWidth || img.width;
+  const ih = img.naturalHeight || img.height;
+  if (!iw || !ih) return;
+
+  srcImage = img;
+  imgW = iw;
+  imgH = ih;
+
+  const scale = Math.min(1, PREVIEW_MAX / Math.max(iw, ih));
+  const w = Math.max(1, Math.round(iw * scale));
+  const h = Math.max(1, Math.round(ih * scale));
+
+  srcW = w;
+  srcH = h;
+  outData = null;
+  srcLuma = new Uint8Array(w * h);
+  srcOutLuma = new Uint8Array(w * h);
+
+  if (!workCanvas)
+    workCanvas = document.createElement('canvas');
+  workCanvas.width = w;
+  workCanvas.height = h;
+  workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+
+  styled.width = w;
+  styled.height = h;
+  orig.width = w;
+  orig.height = h;
+
+  view.zoom = 1;
+  view.cx = 0.5;
+  view.cy = 0.5;
+
+  srcInfo = info || (iw + 'x' + ih);
+  $('hint').hidden = info !== 'sample';
+  applySplit();
+  applyZoomCursor();
+  render();
+}
+
+/* Visible source rectangle, clamped to the image. */
+function cropRect() {
+  const vw = imgW / view.zoom;
+  const vh = imgH / view.zoom;
+  let sx = view.cx * imgW - vw / 2;
+  let sy = view.cy * imgH - vh / 2;
+  sx = Math.max(0, Math.min(imgW - vw, sx));
+  sy = Math.max(0, Math.min(imgH - vh, sy));
+  return { sx: sx, sy: sy, vw: vw, vh: vh };
+}
+
+/* Keep the crop inside the image; at fit the centre is fixed. */
+function clampView() {
+  view.zoom = Math.max(1, Math.min(ZOOM_MAX, view.zoom));
+  const half = 0.5 / view.zoom;
+  view.cx = Math.max(half, Math.min(1 - half, view.cx));
+  view.cy = Math.max(half, Math.min(1 - half, view.cy));
+}
+
+function nativePercent() {
+  const cssW = styled.getBoundingClientRect().width || srcW;
+  const vw = imgW / view.zoom;
+  return Math.max(1, Math.round(100 * cssW / vw));
+}
+
+function updateZoomLabel() {
+  const pct = nativePercent();
+  $('zoomPct').textContent = (view.zoom <= 1.001 ? 'fit ' : '') + pct + '%';
+}
+
+function applyZoomCursor() {
+  stage.style.cursor = view.zoom > 1.001 ? 'grab' : '';
+}
+
+/* Change zoom, keeping the source point under (clientX, clientY) fixed. */
+function setZoom(z, clientX, clientY) {
+  if (!srcImage)
+    return;
+
+  const r = frame.getBoundingClientRect();
+  const old = cropRect();
+  let fx = 0.5;
+  let fy = 0.5;
+
+  if (typeof clientX === 'number' && r.width > 0 && r.height > 0) {
+    fx = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+    fy = Math.max(0, Math.min(1, (clientY - r.top) / r.height));
+  }
+
+  const px = old.sx + fx * old.vw;
+  const py = old.sy + fy * old.vh;
+
+  view.zoom = Math.max(1, Math.min(ZOOM_MAX, z));
+  const vw = imgW / view.zoom;
+  const vh = imgH / view.zoom;
+  view.cx = (px + (0.5 - fx) * vw) / imgW;
+  view.cy = (py + (0.5 - fy) * vh) / imgH;
+
+  clampView();
+  applyZoomCursor();
+  render();
+}
+
+function fitView() {
+  view.zoom = 1;
+  view.cx = 0.5;
+  view.cy = 0.5;
+  applyZoomCursor();
+  render();
+}
+
+function drawCrop() {
+  const r = cropRect();
+
+  /* Smooth when reducing, nearest when magnifying so pixels stay crisp. */
+  workCtx.imageSmoothingEnabled = r.vw >= srcW;
+  workCtx.imageSmoothingQuality = 'high';
+  workCtx.drawImage(srcImage, r.sx, r.sy, r.vw, r.vh, 0, 0, srcW, srcH);
+
+  srcData = workCtx.getImageData(0, 0, srcW, srcH);
+  if (!outData || outData.width !== srcW || outData.height !== srcH)
+    outData = workCtx.createImageData(srcW, srcH);
+  octx.putImageData(srcData, 0, 0);
+}
+
+function loadImageFile(file) {
+  if (!/^image\//.test(file.type) && !/\.(jpe?g|png|webp|bmp|gif)$/i.test(file.name)) {
+    loadPstFile(file);
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url);
+    setSource(img, file.name + ' (' + img.naturalWidth + 'x' + img.naturalHeight + ')');
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    flash('Could not read ' + file.name);
+  };
+  img.src = url;
+}
+
+function loadPstFile(file) {
+  const r = new FileReader();
+  r.onload = () => loadPstText(String(r.result), file.name);
+  r.onerror = () => flash('Could not read ' + file.name);
+  r.readAsText(file);
+}
+
+/* ------------------------------------------------------------------ */
+/* sample image                                                        */
+/* ------------------------------------------------------------------ */
+
+function makeSample() {
+  const w = 960;
+  const h = 640;
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  const g = cv.getContext('2d');
+
+  const sky = g.createLinearGradient(0, 0, 0, h * 0.62);
+  sky.addColorStop(0, '#123a63');
+  sky.addColorStop(0.55, '#5b93c4');
+  sky.addColorStop(1, '#cfe2ee');
+  g.fillStyle = sky;
+  g.fillRect(0, 0, w, Math.round(h * 0.62));
+
+  const ground = g.createLinearGradient(0, h * 0.62, 0, h);
+  ground.addColorStop(0, '#5d6b32');
+  ground.addColorStop(1, '#22280f');
+  g.fillStyle = ground;
+  g.fillRect(0, Math.round(h * 0.62), w, h);
+
+  const sun = g.createRadialGradient(w * 0.78, h * 0.18, 4, w * 0.78, h * 0.18, 120);
+  sun.addColorStop(0, 'rgba(255,250,220,1)');
+  sun.addColorStop(0.35, 'rgba(255,220,140,0.85)');
+  sun.addColorStop(1, 'rgba(255,200,120,0)');
+  g.fillStyle = sun;
+  g.beginPath();
+  g.arc(w * 0.78, h * 0.18, 120, 0, 7);
+  g.fill();
+
+  /* horizon */
+  g.fillStyle = '#3c4a24';
+  g.fillRect(0, Math.round(h * 0.60), w, Math.round(h * 0.03));
+
+  /* neutral patches and primaries */
+  const cols = [
+    '#f2c9a5', '#d9a273', '#b1744a', '#7c4a2c',
+    '#c62828', '#ef6c00', '#f9a825', '#2e7d32',
+    '#1565c0', '#6a1b9a', '#00838f', '#ad1457',
+    '#ffffff', '#c8c8c8', '#8a8a8a', '#4a4a4a'
+  ];
+  const pw = 76;
+  const ph = 56;
+  const gap = 8;
+  const x0 = 24;
+  const y0 = Math.round(h * 0.655);
+  for (let i = 0; i < cols.length; i++) {
+    const cx = x0 + (i % 8) * (pw + gap);
+    const cy = y0 + Math.floor(i / 8) * (ph + gap);
+    g.fillStyle = cols[i];
+    g.fillRect(cx, cy, pw, ph);
+  }
+
+  /* fine detail for sharpening */
+  for (let i = 0; i < 160; i++) {
+    g.fillStyle = (i & 1) ? '#ffffff' : '#000000';
+    g.fillRect(30 + i, 300, 1, 30);
+  }
+  g.strokeStyle = '#000000';
+  g.lineWidth = 1;
+  for (let i = 0; i < 6; i++) {
+    g.beginPath();
+    g.moveTo(300 + i * 30, 240);
+    g.lineTo(360 + i * 30, 320);
+    g.stroke();
+  }
+
+  /* greyscale ramp */
+  for (let x = 0; x < w; x++) {
+    const v = Math.round(255 * x / (w - 1));
+    g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')';
+    g.fillRect(x, h - 46, 1, 46);
+  }
+
+  return cv;
+}
+
+/* ------------------------------------------------------------------ */
+/* style maths (mirrors ps_post_jpeg.c / ps_post_style.c)               */
+/* ------------------------------------------------------------------ */
+
+function buildLut(c) {
+  const lut = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    const seg = i >> 6;
+    const frac = i & 63;
+    let v = c[seg] + (((c[seg + 1] - c[seg]) * frac) >> 6);
+    if (v < 0) v = 0;
+    else if (v > 255) v = 255;
+    lut[i] = v;
+  }
+  return lut;
+}
+
+function clampByte(v) {
+  return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+function buildVibranceLut(v) {
+  const lut = new Uint16Array(256);
+  for (let m = 0; m < 256; m++) {
+    let f = 256 + Math.trunc(v * (255 - m) / 255);
+    if (f < 0) f = 0;
+    else if (f > 512) f = 512;
+    lut[m] = f;
+  }
+  return lut;
+}
+
+function buildSplitLuts(balance) {
+  if (balance < 0) balance = 0;
+  else if (balance > 255) balance = 255;
+
+  const ws = new Uint16Array(256);
+  const wh = new Uint16Array(256);
+  for (let y = 0; y < 256; y++) {
+    if (y < balance && balance > 0)
+      ws[y] = Math.trunc((balance - y) * 256 / balance);
+    if (y > balance && balance < 255)
+      wh[y] = Math.trunc((y - balance) * 256 / (255 - balance));
+  }
+  return { ws, wh };
+}
+
+function transformPixels() {
+  const n = srcW * srcH;
+  const src = srcData.data;
+  const dst = outData.data;
+  const lut = buildLut(S.curve);
+
+  if (S.mono) {
+    const mr = S.mr, mg = S.mg, mb = S.mb;
+    const tr = S.mono_tone[0], tg = S.mono_tone[1], tb = S.mono_tone[2];
+    const hasTone = tr !== 0 || tg !== 0 || tb !== 0;
+
+    for (let p = 0, i = 0; p < n; p++, i += 4) {
+      const r = src[i], g = src[i + 1], b = src[i + 2];
+      let y = (mr * r + mg * g + mb * b + 128) >> 8;
+      if (y < 0) y = 0;
+      else if (y > 255) y = 255;
+      const v = lut[y];
+
+      if (hasTone) {
+        dst[i] = clampByte(v + ((tr * v + 128) >> 8));
+        dst[i + 1] = clampByte(v + ((tg * v + 128) >> 8));
+        dst[i + 2] = clampByte(v + ((tb * v + 128) >> 8));
+      } else {
+        dst[i] = v;
+        dst[i + 1] = v;
+        dst[i + 2] = v;
+      }
+      dst[i + 3] = 255;
+    }
+    return;
+  }
+
+  const rg = S.r, gg = S.g, bg = S.b, sat = S.sat;
+  const hasGain = rg !== 256 || gg !== 256 || bg !== 256;
+  const hasSat = sat !== 256;
+  const hasVib = S.vibrance !== 0;
+  const hasSplit = (S.split_shadow[0] || S.split_shadow[1] ||
+                    S.split_shadow[2] || S.split_high[0] ||
+                    S.split_high[1] || S.split_high[2]) !== 0;
+  const vibLut = hasVib ? buildVibranceLut(S.vibrance) : null;
+  const split = hasSplit ? buildSplitLuts(S.split_balance) : null;
+
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const r = src[i], g = src[i + 1], b = src[i + 2];
+    let r2 = r, g2 = g, b2 = b;
+
+    if (hasGain) {
+      r2 = (r * rg + 128) >> 8;
+      g2 = (g * gg + 128) >> 8;
+      b2 = (b * bg + 128) >> 8;
+    }
+
+    if (hasSat) {
+      const y = (77 * r2 + 150 * g2 + 29 * b2 + 128) >> 8;
+      r2 = y + (((r2 - y) * sat + 128) >> 8);
+      g2 = y + (((g2 - y) * sat + 128) >> 8);
+      b2 = y + (((b2 - y) * sat + 128) >> 8);
+    }
+
+    r2 = lut[clampByte(r2)];
+    g2 = lut[clampByte(g2)];
+    b2 = lut[clampByte(b2)];
+
+    if (hasVib) {
+      const mx = Math.max(r2, g2, b2);
+      const mn = Math.min(r2, g2, b2);
+      const f = vibLut[mx - mn];
+      const yv = (77 * r2 + 150 * g2 + 29 * b2 + 128) >> 8;
+      r2 = clampByte(yv + (((r2 - yv) * f + 128) >> 8));
+      g2 = clampByte(yv + (((g2 - yv) * f + 128) >> 8));
+      b2 = clampByte(yv + (((b2 - yv) * f + 128) >> 8));
+    }
+
+    if (hasSplit) {
+      const yv = (77 * r2 + 150 * g2 + 29 * b2 + 128) >> 8;
+      const ws = split.ws[yv];
+      const wh = split.wh[yv];
+      r2 = clampByte(r2 + ((S.split_shadow[0] * ws + S.split_high[0] * wh + 128) >> 8));
+      g2 = clampByte(g2 + ((S.split_shadow[1] * ws + S.split_high[1] * wh + 128) >> 8));
+      b2 = clampByte(b2 + ((S.split_shadow[2] * ws + S.split_high[2] * wh + 128) >> 8));
+    }
+
+    dst[i] = r2;
+    dst[i + 1] = g2;
+    dst[i + 2] = b2;
+    dst[i + 3] = 255;
+  }
+}
+
+function sharpenPass() {
+  const w = srcW;
+  const h = srcH;
+  const n = w * h;
+  const dst = outData.data;
+  const y0 = srcLuma;
+
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    y0[p] = (77 * dst[i] + 150 * dst[i + 1] + 29 * dst[i + 2] + 128) >> 8;
+  }
+
+  const post = S.mode !== 'capture';
+  const amt = S.sharp * (post ? 32 : 28);
+  const thr = S.sharp_threshold;
+  const y1 = srcOutLuma;
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const p = row + x;
+      const c = y0[p];
+      let blur;
+
+      if (post) {
+        const up = y > 0 ? y0[p - w] : c;
+        const dn = y < h - 1 ? y0[p + w] : c;
+        const lf = x > 0 ? y0[p - 1] : c;
+        const rt = x < w - 1 ? y0[p + 1] : c;
+        blur = (4 * c + up + dn + lf + rt + 4) >> 3;
+        const d = c - blur;
+        let v = c;
+        if (!(thr > 0 && d > -thr && d < thr))
+          v = c + (((d * amt) + 128) >> 8);
+        y1[p] = v < 0 ? 0 : (v > 255 ? 255 : v);
+      } else {
+        const lf = x > 0 ? y0[p - 1] : c;
+        const rt = x < w - 1 ? y0[p + 1] : c;
+        blur = (lf + 2 * c + rt) >> 2;
+        const d = c - blur;
+        let v = c;
+        if (!(thr > 0 && d > -thr && d < thr))
+          v = c + ((d * amt) >> 8);
+        y1[p] = v < 0 ? 0 : (v > 255 ? 255 : v);
+      }
+    }
+  }
+
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const d = y1[p] - y0[p];
+    if (d) {
+      dst[i] += d;
+      dst[i + 1] += d;
+      dst[i + 2] += d;
+    }
+  }
+}
+
+function render() {
+  if (!srcImage) return;
+  const t0 = performance.now();
+  drawCrop();
+  transformPixels();
+  if (S.previewSharp && S.sharp > 0) sharpenPass();
+  const ms = performance.now() - t0;
+  sctx.putImageData(outData, 0, 0);
+  $('hint').hidden = view.zoom > 1.001 || srcInfo !== 'sample';
+  const pct = nativePercent();
+  $('status').replaceChildren();
+  const b = document.createElement('b');
+  b.textContent = srcW + 'x' + srcH;
+  $('status').append(b, document.createTextNode(
+    ' proxy - ' + ms.toFixed(0) + ' ms - ' +
+    (view.zoom <= 1.001 ? 'fit ' : '') + pct + '% - ' + srcInfo));
+  updateZoomLabel();
+}
+
+/* ------------------------------------------------------------------ */
+/* curve editor                                                        */
+/* ------------------------------------------------------------------ */
+
+function curvePad() {
+  return 10;
+}
+
+function curveXPos(v, w) {
+  const pad = curvePad();
+  return pad + (v / 255) * (w - 1 - 2 * pad);
+}
+
+function curveYPos(v, h) {
+  const pad = curvePad();
+  return h - pad - (v / 255) * (h - 1 - 2 * pad);
+}
+
+function drawCurve() {
+  const ctx = curveCv.getContext('2d');
+  const W = curveCv.width;
+  const H = curveCv.height;
+  const pad = curvePad();
+
+  ctx.fillStyle = '#14161a';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = '#2b3038';
+  ctx.lineWidth = 1;
+  for (const v of TONE_X) {
+    const x = Math.round(curveXPos(v, W)) + 0.5;
+    const y = Math.round(curveYPos(v, H)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, pad); ctx.lineTo(x, H - pad); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - pad, y); ctx.stroke();
+  }
+
+  ctx.strokeStyle = '#3a4048';
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(pad, H - pad);
+  ctx.lineTo(W - pad, pad);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const lut = buildLut(S.curve);
+  ctx.strokeStyle = '#f0a13a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < 256; i++) {
+    const x = curveXPos(i, W);
+    const y = curveYPos(lut[i], H);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  for (let k = 0; k < 5; k++) {
+    const x = curveXPos(TONE_X[k], W);
+    const y = curveYPos(S.curve[k], H);
+    ctx.fillStyle = '#e6e8ea';
+    ctx.beginPath();
+    ctx.arc(x, y, 4.5, 0, 7);
+    ctx.fill();
+    ctx.strokeStyle = '#14161a';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+}
+
+function curveHit(e) {
+  const r = curveCv.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (curveCv.width / r.width);
+  let best = -1;
+  let bestd = 1e9;
+  for (let k = 0; k < 5; k++) {
+    const d = Math.abs(curveXPos(TONE_X[k], curveCv.width) - x);
+    if (d < bestd) { bestd = d; best = k; }
+  }
+  if (bestd > 30) return -1;
+  return best;
+}
+
+function curveValueAt(e) {
+  const r = curveCv.getBoundingClientRect();
+  const y = (e.clientY - r.top) * (curveCv.height / r.height);
+  const pad = curvePad();
+  let v = Math.round((1 - (y - pad) / (curveCv.height - 1 - 2 * pad)) * 255);
+  if (v < 0) v = 0;
+  else if (v > 255) v = 255;
+  return v;
+}
+
+curveCv.addEventListener('pointerdown', (e) => {
+  const k = curveHit(e);
+  if (k < 0) return;
+  dragCurve = k;
+  curveCv.setPointerCapture(e.pointerId);
+  setCurvePoint(k, curveValueAt(e));
+  e.preventDefault();
+});
+
+curveCv.addEventListener('pointermove', (e) => {
+  if (dragCurve < 0) return;
+  setCurvePoint(dragCurve, curveValueAt(e));
+});
+
+curveCv.addEventListener('pointerup', () => { dragCurve = -1; });
+curveCv.addEventListener('pointercancel', () => { dragCurve = -1; });
+
+function syncToneRows() {
+  for (let k = 0; k < 5; k++) {
+    const v = S.curve[k];
+    toneRows[k].inp.value = String(v);
+    toneRows[k].out.textContent = String(v);
+  }
+}
+
+function signed(v) {
+  return (v > 0 ? '+' : '') + v;
+}
+
+function clamp8(v) {
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+function clampGain(v) {
+  return Math.max(64, Math.min(512, Math.round(v)));
+}
+
+function syncToneDerivedControls() {
+  for (const key of Object.keys(toneDerivedRows)) {
+    const rec = toneDerivedRows[key];
+    const v = toneVal[key];
+    rec.inp.value = String(v);
+    rec.out.textContent = rec.fmt(v);
+  }
+}
+
+function applyToneDerived() {
+  const b = toneBase;
+  const c = S.curve;
+  const k = 1 + toneVal.contrast / 100;
+
+  c[0] = clamp8(b[0] + toneVal.black);
+  c[1] = clamp8(128 + (b[1] + toneVal.shadows - 128) * k);
+  c[2] = clamp8(b[2] + toneVal.mid);
+  c[3] = clamp8(128 + (b[3] + toneVal.highlights - 128) * k);
+  c[4] = clamp8(b[4] + toneVal.white);
+
+  syncToneRows();
+}
+
+/* A manual curve edit becomes the new base and resets every derived tone
+ * control, so the sliders always mean "relative to the current curve". */
+function toneManualEdit() {
+  toneBase = S.curve.slice();
+  toneVal = { ...TONE_NEUTRAL };
+  syncToneDerivedControls();
+}
+
+function syncRgbRows() {
+  const gains = [S.r, S.g, S.b];
+  for (let k = 0; k < 3; k++) {
+    const rec = rgbRows[k];
+    const v = gains[k];
+    rec.inp.value = String(v);
+    rec.out.textContent = v + ' (' + (v / 256).toFixed(2) + 'x)';
+  }
+}
+
+function syncColorDerivedControls() {
+  for (const key of Object.keys(colorDerivedRows)) {
+    const rec = colorDerivedRows[key];
+    const v = colorVal[key];
+    rec.inp.value = String(v);
+    rec.out.textContent = rec.fmt(v);
+  }
+}
+
+function applyColorDerived() {
+  const k = colorVal.gain / 100;
+  const t = colorVal.temp / 100;
+  const u = colorVal.tint / 100;
+  const b = colorBase;
+
+  S.r = clampGain(b[0] * k * (1 + 0.30 * t) * (1 + 0.10 * u));
+  S.g = clampGain(b[1] * k * (1 - 0.20 * u));
+  S.b = clampGain(b[2] * k * (1 - 0.30 * t) * (1 + 0.10 * u));
+
+  syncRgbRows();
+}
+
+/* A manual channel edit becomes the new base and resets gain/temperature/tint. */
+function colorManualEdit() {
+  colorBase = [S.r, S.g, S.b];
+  colorVal = { ...COLOR_NEUTRAL };
+  syncColorDerivedControls();
+}
+
+function setCurvePoint(k, v) {
+  S.curve[k] = v;
+  toneManualEdit();
+  toneRows[k].inp.value = String(v);
+  toneRows[k].out.textContent = String(v);
+  edited();
+}
+
+/* ------------------------------------------------------------------ */
+/* split view                                                          */
+/* ------------------------------------------------------------------ */
+
+function applySplit() {
+  const on = $('splitChk').checked;
+  $('orig').hidden = !on;
+  $('divider').hidden = !on;
+  const p = Math.max(0, Math.min(100, S.split * 100));
+  $('orig').style.clipPath = 'inset(0 ' + (100 - p) + '% 0 0)';
+  $('divider').style.left = p + '%';
+}
+
+function moveSplit(e) {
+  const r = frame.getBoundingClientRect();
+  if (!r.width) return;
+  S.split = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  applySplit();
+}
+
+/* Pan the visible crop.  Only enabled when zoomed in. */
+function startPan(e) {
+  panning = true;
+  panX = e.clientX;
+  panY = e.clientY;
+  panCx = view.cx;
+  panCy = view.cy;
+  stage.style.cursor = 'grabbing';
+}
+
+function movePan(e) {
+  const r = frame.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const vw = imgW / view.zoom;
+  const vh = imgH / view.zoom;
+  view.cx = panCx - ((e.clientX - panX) * (vw / r.width)) / imgW;
+  view.cy = panCy - ((e.clientY - panY) * (vh / r.height)) / imgH;
+  clampView();
+  render();
+}
+
+stage.addEventListener('pointerdown', (e) => {
+  const onDivider = e.target && e.target.closest && e.target.closest('#divider');
+
+  if (onDivider && $('splitChk').checked) {
+    dragSplit = true;
+  } else if (view.zoom > 1.001) {
+    startPan(e);
+  } else if ($('splitChk').checked) {
+    dragSplit = true;
+  } else {
+    return;
+  }
+
+  stage.setPointerCapture(e.pointerId);
+  if (dragSplit) moveSplit(e);
+  e.preventDefault();
+});
+
+stage.addEventListener('pointermove', (e) => {
+  if (dragSplit) moveSplit(e);
+  else if (panning) movePan(e);
+});
+
+function endDrag() {
+  dragSplit = false;
+  panning = false;
+  applyZoomCursor();
+}
+
+stage.addEventListener('pointerup', endDrag);
+stage.addEventListener('pointercancel', endDrag);
+
+stage.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const factor = Math.max(0.5, Math.min(2, Math.exp(-e.deltaY * 0.0015)));
+  setZoom(view.zoom * factor, e.clientX, e.clientY);
+}, { passive: false });
+
+/* ------------------------------------------------------------------ */
+/* events                                                             */
+/* ------------------------------------------------------------------ */
+
+$('splitChk').addEventListener('change', applySplit);
+
+$('preset').addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (v === '') return;
+  applyStyle(BUILTINS[Number(v)]);
+});
+
+$('newBtn').addEventListener('click', () => {
+  applyStyle(BUILTINS[0]);
+  S.name = 'Custom 01';
+  S.code = 'C01';
+  $('preset').value = '';
+  syncControls();
+  render();
+});
+
+$('saveBtn').addEventListener('click', () => {
+  const text = styleText();
+  const code = currentCode();
+  const blob = new Blob([text], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = code + '.PST';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  flash('Saved ' + code + '.PST');
+});
+
+$('name').addEventListener('input', (e) => {
+  S.name = e.target.value;
+  $('preset').value = '';
+  updateText();
+});
+
+$('code').addEventListener('input', (e) => {
+  const s = sanitizeCode(e.target.value);
+  S.code = s;
+  if (e.target.value !== s) e.target.value = s;
+  $('preset').value = '';
+  updateText();
+});
+
+$('mono').addEventListener('change', (e) => {
+  S.mono = e.target.checked ? 1 : 0;
+  $('preset').value = '';
+  syncControls();
+  render();
+});
+
+$('monoPreset').addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (v === '') return;
+  applyMonoPreset(Number(v));
+});
+
+$('mode').addEventListener('change', (e) => {
+  S.mode = e.target.value;
+  edited();
+});
+
+$('previewSharp').addEventListener('change', (e) => {
+  S.previewSharp = e.target.checked;
+  edited();
+});
+
+$('zoomIn').addEventListener('click', () => setZoom(view.zoom * 1.5));
+$('zoomOut').addEventListener('click', () => setZoom(view.zoom / 1.5));
+$('zoomFit').addEventListener('click', fitView);
+
+window.addEventListener('resize', () => {
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    resizeTimer = 0;
+    if (srcImage) render();
+  }, 150);
+});
+
+document.querySelectorAll('button[data-reset]').forEach((btn) => {
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resetSection(btn.dataset.reset);
+  });
+  btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+});
+
+$('imgFile').addEventListener('change', (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) loadImageFile(f);
+  e.target.value = '';
+});
+
+$('pstFile').addEventListener('change', (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) loadPstFile(f);
+  e.target.value = '';
+});
+
+stage.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+
+stage.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) loadImageFile(f);
+});
+
+/* ------------------------------------------------------------------ */
+/* start                                                               */
+/* ------------------------------------------------------------------ */
+
+syncControls();
+setSource(makeSample(), 'sample');
+</script>
+</body>
+</html>

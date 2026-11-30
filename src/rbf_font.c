@@ -23,9 +23,18 @@ static int RBF_HDR_MAGIC2 = 0x00000003;
 
 struct font font_dynamic[MAX_DYN_FONTS+1];
 static char *dyn_font_name[MAX_DYN_FONTS+1];
+static char *dyn_font_failed[MAX_DYN_FONTS+1];
+static int dyn_fonts_failed = 0;
 uint32_t dyn_fonts = 0;
 
 //-------------------------------------------------------------------
+
+static void font_free(font *f)
+{
+    if (!f) return;
+    if (f->cTable) free(f->cTable);
+    free(f);
+}
 
 static font *new_font() {
     // allocate font from cached memory
@@ -51,11 +60,18 @@ uint32_t font_by_name(char *file, uint32_t fg_color, uint32_t bg_color)
             return FONT_DYN(pos, fg_color, bg_color);
         }
     }
+
+    /* a font that failed to load must not be retried on every menu redraw;
+     * the retry opened/read the font file repeatedly and made the menu crawl */
+    for (int pos = 0; pos < dyn_fonts_failed; pos++)
+    {
+        if (!strcmp(file, dyn_font_failed[pos]))
+            return FONT_CANON;
+    }
     
     /* too many fonts loaded, return default font */
     if(dyn_fonts >= MAX_DYN_FONTS)
     {
-        beep();
         bmp_printf(FONT_CANON, 0, 0, "Too many fonts");
         return FONT_CANON;
     }
@@ -67,8 +83,9 @@ uint32_t font_by_name(char *file, uint32_t fg_color, uint32_t bg_color)
     uint32_t size;
     if((FIO_GetFileSize( filename, &size ) != 0) || (size == 0))
     {
-        /* failed to load, return default font */
-        beep();
+        /* failed to load, return default font; remember the failure */
+        if (dyn_fonts_failed < MAX_DYN_FONTS + 1)
+            dyn_font_failed[dyn_fonts_failed++] = file;
         bmp_printf(FONT_CANON, 0, 0, "%s not found", file);
         return FONT_CANON;
     }
@@ -79,13 +96,23 @@ uint32_t font_by_name(char *file, uint32_t fg_color, uint32_t bg_color)
     if(!rbf_font_load(filename, font, 0))
     {
         bmp_printf(FONT_CANON, 0, 0, "%s not loaded", file);
-        free(font);
+        if (dyn_fonts_failed < MAX_DYN_FONTS + 1)
+            dyn_font_failed[dyn_fonts_failed++] = file;
+        font_free(font);
         return FONT_CANON;
     }
 
     /* now updated cached font name (not filename) */
-    dyn_font_name[dyn_fonts] = malloc(strlen(filename) + 1);
-    strcpy(dyn_font_name[dyn_fonts], file);
+    char *namecopy = malloc(strlen(file) + 1);
+    if (!namecopy)
+    {
+        font_free(font);
+        if (dyn_fonts_failed < MAX_DYN_FONTS + 1)
+            dyn_font_failed[dyn_fonts_failed++] = file;
+        return FONT_CANON;
+    }
+    strcpy(namecopy, file);
+    dyn_font_name[dyn_fonts] = namecopy;
     
     /* and measure font sizes */
     font_dynamic[dyn_fonts].bitmap = font;
@@ -144,20 +171,44 @@ static inline char* FAST rbf_font_char(font* f, int ch)
 // font memory
 static int font_read(FILE* fd, unsigned char *dest, int len)
 {
-    // Return actual bytes read
-    int bytes_read = 0;
+    /* Use a fixed 4 KB DMA bounce buffer.  The old code allocated exactly
+     * len bytes: a 24-byte width table was too small for the FIO/DMA read
+     * (memcheck underflow/overflow), and a 57 KB cTable needed a large
+     * temporary allocation that could fail on the small heap. */
+    if (!fd || !dest || len <= 0)
+        return 0;
 
-    unsigned char *ubuffer = fio_malloc(len);
-    
-    if (ubuffer)
+    #define FONT_READ_CHUNK 4096
+    /* FIO/DMA can write up to a sector past the requested size (PITFALLS
+     * 15.2b), so the bounce buffer is larger than the chunk asked for.  A
+     * tight 4096-byte buffer produced "overflow ... alloc-by rbf_font.c:182"
+     * as soon as a font needed a full-chunk read. */
+    #define FONT_READ_SLACK 512
+    unsigned char *ubuffer = fio_malloc(FONT_READ_CHUNK + FONT_READ_SLACK);
+    if (!ubuffer)
+        return 0;
+
+    int done = 0;
+    while (done < len)
     {
-        // Read block and copy to dest
-        bytes_read += FIO_ReadFile(fd, ubuffer, len);
-        memcpy(dest, ubuffer, len);
-        fio_free(ubuffer);
+        int n = len - done;
+        if (n > FONT_READ_CHUNK)
+            n = FONT_READ_CHUNK;
+
+        int r = FIO_ReadFile(fd, ubuffer, n);
+        if (r <= 0)
+            break;
+        if (r > n)
+            r = n;
+
+        memcpy(dest + done, ubuffer, r);
+        done += r;
+        if (r < n)
+            break;
     }
 
-    return bytes_read;
+    fio_free(ubuffer);
+    return done;
 }
 //-------------------------------------------------------------------
 // Load from from file. If maxchar != 0 limit charLast (for symbols)
@@ -184,6 +235,7 @@ static int rbf_font_load(char *file, font* f, int maxchar)
     // check size read is correct and magic numbers are valid
     if ((i != sizeof(font_hdr)) || (f->hdr.magic1 != RBF_HDR_MAGIC1) || (f->hdr.magic2 != RBF_HDR_MAGIC2))
     {
+        FIO_CloseFile(fd);
         return 0;
     }
     
@@ -192,16 +244,44 @@ static int rbf_font_load(char *file, font* f, int maxchar)
         f->hdr.charLast = maxchar;
     }
 
+    if (f->hdr.charFirst < 0 || f->hdr.charFirst > 255 ||
+        f->hdr.charLast < f->hdr.charFirst || f->hdr.charLast > 255 ||
+        f->hdr.charSize <= 0 || f->hdr.charSize > 1024 * 1024)
+    {
+        FIO_CloseFile(fd);
+        return 0;
+    }
+
     alloc_cTable(f);
+    if (!f->cTable || f->charCount <= 0 || f->charCount > 256)
+    {
+        if (f->cTable) { free(f->cTable); f->cTable = 0; }
+        FIO_CloseFile(fd);
+        return 0;
+    }
 
     // read width table (using uncached buffer)
     memset(&f->wTable[0], 0, sizeof(f->wTable));
     FIO_SeekSkipFile(fd, f->hdr._wmapAddr, SEEK_SET);
-    font_read(fd, (unsigned char*)&f->wTable[f->hdr.charFirst], f->charCount);
+    int wread = font_read(fd, (unsigned char*)&f->wTable[f->hdr.charFirst], f->charCount);
+    if (wread != f->charCount)
+    {
+        free(f->cTable);
+        f->cTable = 0;
+        FIO_CloseFile(fd);
+        return 0;
+    }
 
     // read cTable data (using uncached buffer)
     FIO_SeekSkipFile(fd, f->hdr._cmapAddr, SEEK_SET);
-    font_read(fd, (unsigned char*)f->cTable, f->charCount*f->hdr.charSize);
+    int cread = font_read(fd, (unsigned char*)f->cTable, f->charCount * f->hdr.charSize);
+    if (cread != f->charCount * f->hdr.charSize)
+    {
+        free(f->cTable);
+        f->cTable = 0;
+        FIO_CloseFile(fd);
+        return 0;
+    }
 
     FIO_CloseFile(fd);
 
@@ -214,7 +294,10 @@ static inline int rbf_font_height(font *rbf_font) {
 }
 //-------------------------------------------------------------------
 static inline int rbf_char_width(font *rbf_font, int ch) {
-    return rbf_font->wTable[ch];
+    /* ch comes from a signed char, so bytes >= 0x80 are negative.  Index the
+     * 256-entry table as unsigned instead of reading before it. */
+    unsigned c = (unsigned char) ch;
+    return rbf_font->wTable[c];
 }
 
 //-------------------------------------------------------------------
@@ -290,7 +373,7 @@ static void FAST font_draw_char_shadow(font *rbf_font, int x, int y, char *cdata
     int xx, yy;
     uint8_t * bmp = bmp_vram();
     int fg = FG_COLOR(fontspec);
-    int bg = BG_COLOR(fontspec);
+    //int bg = BG_COLOR(fontspec);
     
     // draw pixels for font character
     if (cdata)
@@ -318,7 +401,7 @@ static void FAST font_draw_char_shadow(font *rbf_font, int x, int y, char *cdata
                             if (!pxx)
                             {
 // Theres a shadow bug on low resoultions displays that makes the text hard to read and ugly. The shadow (background) is painted on some of 
-// (foreground) active white text pixels. Thís happens in drop down menus. Skips shadow drawing until someone figure out the real problem.
+// (foreground) active white text pixels. This happens in drop down menus. Skips shadow drawing until someone figure out the real problem.
 #ifndef CONFIG_LOW_RESOLUTION_DISPLAY
                                 bmp_putpixel_fast(bmp, x+xxx, y+yyy, bg);
 #endif
@@ -333,17 +416,18 @@ static void FAST font_draw_char_shadow(font *rbf_font, int x, int y, char *cdata
 
 //-------------------------------------------------------------------
 static int FAST rbf_draw_char(font *rbf_font, int x, int y, int ch, int fontspec) {
+    unsigned c = (unsigned char) ch;
     // Get char data pointer
     char* cdata = rbf_font_char(rbf_font, ch);
     
     if (!rbf_font->cTable)
-        bfnt_draw_char(ch, x, y, FG_COLOR(fontspec), BG_COLOR(fontspec));
+        bfnt_draw_char(c, x, y, FG_COLOR(fontspec), BG_COLOR(fontspec));
     else if (fontspec & SHADOW_MASK)
-        font_draw_char_shadow(rbf_font, x, y, cdata, rbf_font->width, rbf_font->hdr.height, rbf_font->wTable[ch], fontspec);
+        font_draw_char_shadow(rbf_font, x, y, cdata, rbf_font->width, rbf_font->hdr.height, rbf_font->wTable[c], fontspec);
     else
-        font_draw_char(rbf_font, x, y, cdata, rbf_font->width, rbf_font->hdr.height, rbf_font->wTable[ch], fontspec);
+        font_draw_char(rbf_font, x, y, cdata, rbf_font->width, rbf_font->hdr.height, rbf_font->wTable[c], fontspec);
 
-    return rbf_font->wTable[ch];
+    return rbf_font->wTable[c];
 }
 
 

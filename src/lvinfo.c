@@ -169,17 +169,34 @@ static void lvinfo_justify_items(struct lvinfo_item * items[], int count, int to
     /* how much we can stretch? */
     int extra_spacing = total_width - used_width;
 
-    /* todo: use Bresenham algorithm to get rid of these floats */
-    float spacing_per_item = (float) extra_spacing / used_items;
-    float x = spacing_per_item / 2;
-    
+    if (used_items <= 0)
+    {
+        for (int i = 0; i < count; i++)
+            items[i]->x = items[i]->width / 2;
+        return;
+    }
+
+    /* Distribute spacing with integer math (no FPU).  Work in half-pixels so
+     * the "start at half a spacing" offset stays exact, and carry the
+     * division remainder across items (Bresenham). */
+    int step2 = 2 * extra_spacing / used_items;  /* half-pixels per item */
+    int rem2  = 2 * extra_spacing % used_items;  /* remainder to spread */
+    int pos2  = step2 / 2;                       /* x, in half-pixels */
+    int acc   = 0;
+
     for (int i = 0; i < count; i++)
     {
-        items[i]->x = x + items[i]->width/2;
+        items[i]->x = pos2 / 2 + items[i]->width / 2;
 
         if (is_active(items[i]))
         {
-            x += items[i]->width + spacing_per_item;
+            pos2 += 2 * items[i]->width + step2;
+            acc += rem2;
+            while (acc >= used_items)
+            {
+                pos2 += 2;      /* one extra pixel */
+                acc -= used_items;
+            }
         }
     }
 }

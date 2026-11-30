@@ -1,29 +1,17 @@
-#User-defined values for ML build system
-#Copy me to Makefile.user, keeping ONLY the options that you want to customize
-
 SUPPORTED_MODELS:=450D
-#GCC_VERSION=-4.7.3
-#ARM_PATH=~/gcc-arm-none-eabi-4_7-2012q4
 
-#GCC_VERSION=-4.8.3
-#ARM_PATH=~/gcc-arm-none-eabi-4_8-2013q4
-
-GCC_VERSION=-5.4.1
-ARM_PATH=~/gcc-arm-none-eabi-5_4-2016q3
+GCC_VERSION=-10.3.1
+ARM_PATH=$(HOME)/work/tc/gcc-arm-none-eabi-10.3-2021.10
 
 RST2LATEX=rst2latex
-PYTHON=python2
-CONFIG_PTP          = y
-CONFIG_PTP_CHDK     = y
+PYTHON=python3
 
-#CONFIG_DEBUGMSG     = 1
+CONFIG_PTP          = n
+CONFIG_PTP_CHDK     = n
+
 CONFIG_DEBUGMSG     = 0
 CONFIG_DEBUG_INTERCEPT = y
-# CONFIG_DEBUG_INTERCEPT_STARTUP = y
-# CONFIG_DEBUG_INTERCEPT_STARTUP_BLINK = y
+CONFIG_DEBUG_INTERCEPT_STARTUP = n
+CONFIG_DEBUG_INTERCEPT_STARTUP_BLINK = n
 
-#CONFIG_QEMU         = y
-
-#HOST_CC=gcc-5
-#HOST_LD=gcc-5
-#HOST_AR=$(shell which ar)
+ML_JPEG_DECODER=rom

@@ -62,13 +62,13 @@ static void cache_require(int lock)
     {
         if (!cache_locked())
         {
-            printf("Locking cache\n");
+            DebugMsg(DM_MAGIC, 3, "Locking cache");
             cache_lock();
         }
     }
     else
     {
-        printf("Unlocking cache\n");
+        DebugMsg(DM_MAGIC, 3, "Unlocking cache");
         cache_unlock();
     }
 }

@@ -4,6 +4,7 @@
 #include <bmp.h>
 #include <config.h>
 
+
 int get_prop_picstyle_from_index(int index)
 {
 	switch(index)
@@ -18,7 +19,6 @@ int get_prop_picstyle_from_index(int index)
 		case 8: return 0x22;
 		case 9: return 0x23;
 	}
-	bmp_printf(FONT_LARGE, 0, 0, "unk picstyle index: %x", index);
 	return 0;
 }
 
@@ -36,46 +36,25 @@ int get_prop_picstyle_index(int pic_style)
 		case 0x22: return 8;
 		case 0x23: return 9;
 	}
-	bmp_printf(FONT_LARGE, 0, 0, "unk picstyle: %x", pic_style);
 	return 0;
 }
 
 struct prop_picstyle_settings picstyle_settings[10];
 
-// prop_register_slave is much more difficult to use than copy/paste...
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_STANDARD ) {
-	memcpy(&picstyle_settings[1], buf, 24);
+/* PROP_PICSTYLE_SETTINGS_* carry a 24-byte struct.  Check the property
+ * length instead of reading past a short/missing buffer. */
+#define PICSTYLE_SETTINGS_HANDLER(id, idx) \
+PROP_HANDLER(id) { \
+	if (len >= 24 && (idx) >= 0 && (idx) < (int)COUNT(picstyle_settings)) \
+		memcpy(&picstyle_settings[idx], buf, 24); \
 }
 
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_PORTRAIT ) {
-	memcpy(&picstyle_settings[2], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_LANDSCAPE ) {
-	memcpy(&picstyle_settings[3], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_NEUTRAL ) {
-	memcpy(&picstyle_settings[4], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_FAITHFUL ) {
-	memcpy(&picstyle_settings[5], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_MONOCHROME ) {
-	memcpy(&picstyle_settings[6], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF1 ) {
-	memcpy(&picstyle_settings[7], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF2 ) {
-	memcpy(&picstyle_settings[8], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF3 ) {
-	memcpy(&picstyle_settings[9], buf, 24);
-}
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_STANDARD, 1 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_PORTRAIT, 2 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_LANDSCAPE, 3 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_NEUTRAL, 4 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_FAITHFUL, 5 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_MONOCHROME, 6 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF1, 7 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF2, 8 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF3, 9 )

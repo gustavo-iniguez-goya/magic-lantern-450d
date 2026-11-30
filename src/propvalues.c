@@ -156,7 +156,13 @@ PROP_HANDLER(PROP_VIDEO_MODE)
 #ifdef CONFIG_LIVEVIEW
 PROP_HANDLER( PROP_LV_ACTION )
 {
+    int old_lv = lv;
     lv = !buf[0];
+#ifdef CONFIG_450D
+    ML_TRACE(2, "[ML] LV_ACTION len=%d b0=%d b1=%d lv=%d->%d",
+             (int)len, (int)buf[0], len >= 8 ? (int)buf[1] : -1,
+             old_lv, (int)lv);
+#endif
 }
 #endif
 

@@ -11,6 +11,7 @@
 #include "shoot.h"
 #include "zebra.h"
 #include "raw.h"
+#include "cropmarks.h"
 
 //~ #define CONFIG_DEBUGMSG 1
 
@@ -270,12 +271,22 @@ void _update_vram_params()
     os.off_169 = 0;
     os.off_1610 = 0;
 #elif defined(CONFIG_40D) || defined(CONFIG_450D)
+#ifdef CONFIG_450D
+    /* The 450D LV buffer is 1024x680 YUV422 (UYVY), pitch 2048:
+     * YUV422_LV_BUFFER_2 - YUV422_LV_BUFFER_1 = 1024*680*2.
+     * The old 768/pitch-1536 guess made peaking scan the wrong stride and
+     * produced a horizontal band. */
+    vram_lv.width = 1024;
+    vram_lv.height = 680;
+    vram_lv.pitch = 2048;
+#else
     //~ vram_lv.width = 720; // we only know the HD buffer for now... let's try to pretend it can be used as LV :)
     //~ vram_lv.height = 480;
     // we only know the HD buffer for now... let's try to pretend it can be used as LV :)
     vram_lv.width = 768; // real width is 1024 in yuv411, but ML code assumes yuv422
     vram_lv.height = 680;
-    vram_lv.pitch = vram_lv.width * 2;    
+    vram_lv.pitch = vram_lv.width * 2;
+#endif
     os.x0 = 0;
     //~ os.y0 = 0;
     os.y0 = lv ? 0 : 48; 
@@ -492,7 +503,15 @@ void guess_fastrefresh_direction() {
 
 void* get_fastrefresh_422_buf()
 {
+#ifdef CONFIG_450D
+    /* YUV422_LV_BUFFER_DISPLAY_ADDR is fixed to YUV422_LV_BUFFER_1 on this
+     * port, so get_yuv422buffer(2) returns YUV422_LV_BUFFER_3, which is
+     * only 4 bytes past buffer 1 and is not a real frame.  The 450D
+     * displays buffer 1; always return it. */
+    return (void*)CACHEABLE(YUV422_LV_BUFFER_1);
+#else
     return get_yuv422buffer(fastrefresh_direction ? 1 : 2);
+#endif
 }
 
 // Unfortunately this doesn't work on every 1100D model yet :(
@@ -643,7 +662,7 @@ vram_print(
         "%s = %d",
         vram_param_names[(int)priv], MEM(vram_params[(int)priv])
     );
-    menu_draw_icon(x,y,MNI_NONE,0);
+    //~ menu_draw_icon(x,y,MNI_NONE,0);  // menu_draw_icon is private to menu.c
 }
 
 static void vram_toggle(void* priv, int delta)

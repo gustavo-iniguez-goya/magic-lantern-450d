@@ -93,7 +93,7 @@ struct config_var
 #define _CONFIG_VAR( NAME, TYPE_ENUM, TYPE, VAR, VALUE, UPDATE_CBR ) \
 TYPE VAR = VALUE; \
 CONFIG_VAR_ATTR struct config_var \
-__attribute__((section(".config_vars"))) \
+__attribute__((used, section(".config_vars"))) \
 __config_##VAR = \
 { \
         .name           = NAME, \
@@ -111,7 +111,7 @@ __config_##VAR = \
 
 #define _CONFIG_ARRAY_ELEMENT( NAME, TYPE_ENUM, VAR, INDEX, VALUE ) \
 struct config_var \
-__attribute__((section(".config_vars"))) \
+__attribute__((used, section(".config_vars"))) \
 __config_##VAR##INDEX = \
 { \
         .name           = NAME, \
@@ -145,6 +145,24 @@ int config_var_was_changed(int* ptr);
 void config_save();
 void config_save_at_shutdown(); /* CBR */
 void config_load();
+
+/* nonzero while config_save() is writing configs to the card.
+ * Used by background log tasks and fullscreen overlays to avoid fighting
+ * the blocking SD-card write. */
+extern int config_save_in_progress;
+
+/* timestamp (get_ms_clock_value) of the last completed config save */
+extern unsigned int config_save_done_ms;
+
+/* Defer the menu autosave while a fullscreen page is being shown.
+ * The config stays dirty and is written when defer is cleared. */
+void config_save_defer(int defer);
+int config_save_deferred(void);
+
+/* Feature markers for modules.  A port without the deferred-save API leaves
+ * these undefined; modules must then skip the related calls. */
+#define FEATURE_CONFIG_SAVE_DEFER
+#define FEATURE_CONFIG_SAVE_STATE
 
 /* simple boolean settings that live outside of config files (just by presence of a file) */
 int config_flag_file_setting_load(char* file);

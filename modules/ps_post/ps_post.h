@@ -1,0 +1,147 @@
+/**
+ * ps_post - apply a Picture Style-like look to an existing JPEG.
+ *
+ * First milestone: JPEG only.  The style model is a 1D tone curve, channel
+ * gains, saturation, optional monochrome and an unsharp-mask sharpness step.
+ * No 3D LUT and no CR2 decoding yet.
+ */
+
+#ifndef _ps_post_h_
+#define _ps_post_h_
+
+#include <stdint.h>
+
+#define PS_MAX_USER_STYLES     32
+#define PS_MAX_STYLES          PS_MAX_USER_STYLES
+#define PS_NAME_LEN            32
+#define PS_CODE_LEN            8
+#define PS_STYLE_FILE_MAX      1024
+
+/* Output buffer tail.  A full L-size 450D JPEG is normally below 4 MB and
+ * 18.2 MB YUV12 + 4 MB tail is the measured 22.4 MB allocation that works on
+ * this port.  A larger output fails cleanly instead of risking the heap. */
+#define PS_JPEG_MAX (4u * 1024u * 1024u)
+
+/* Sanity limits for decoded JPEG dimensions. */
+#define PS_MAX_W 6000
+#define PS_MAX_H 4000
+
+typedef struct
+{
+    const char *name;
+    const char *code;          /* short filename suffix, max 4 chars */
+
+    /* Output values at input 0, 64, 128, 192, 255.  Interpolated to a
+     * 256-entry LUT at run time. */
+    uint8_t curve[5];
+
+    int16_t r_gain;            /* Q8: 256 = 1.0 */
+    int16_t g_gain;
+    int16_t b_gain;
+
+    int16_t saturation;        /* Q8: 256 = 1.0, 0 = monochrome */
+
+    int16_t vibrance;          /* Q8: 0 = neutral, -256..256 */
+    uint8_t split_balance;     /* 0..255, 128 = neutral midpoint */
+    int8_t split_shadow[3];    /* signed RGB offsets, -64..64 */
+    int8_t split_high[3];      /* signed RGB offsets, -64..64 */
+
+    uint8_t sharpness;         /* 0..7, mapped to unsharp amount */
+    uint8_t sharp_threshold;   /* 0..255 luma delta below which sharpening is skipped */
+
+    uint8_t mono;
+    int16_t mono_r;            /* Q8 weights, 0..256, sum about 256 */
+    int16_t mono_g;
+    int16_t mono_b;
+    int8_t mono_tone[3];       /* signed RGB tint, -64..64, applied with luma */
+
+    /* Camera settings applied when the style is selected.  -1 = leave the
+     * camera alone.  These are not part of the JPEG maths. */
+    int16_t wb_mode;           /* -1 none, 0 auto, 1 sunny, 2 cloudy,
+                                  3 tungsten, 4 fluorescent, 5 flash,
+                                  6 custom, 8 shade, 9 kelvin */
+    int16_t wb_kelvin;         /* 2500..10000 when wb_mode = 9 */
+    int8_t wb_gm;              /* white-balance shift, WB_SHIFT_MIN..MAX */
+    int8_t wb_ba;
+    int16_t wb_gain_r;         /* custom WB gains, stored only on 450D */
+    int16_t wb_gain_g;
+    int16_t wb_gain_b;
+    int16_t iso;               /* -1 none, 0 auto, 100..1600 */
+} ps_style_t;
+
+/* Internal Standard-like default.  Used for parsing fields missing from old
+ * .PST files and as the starting point for the in-camera editor.  It is not
+ * listed in the Style menu. */
+const ps_style_t *ps_default_style(void);
+
+/* Precompute per-style grading tables.  Divisions happen here, once, not in
+ * the per-pixel loops (PITFALLS 3.21). */
+void ps_build_vibrance_lut(int vibrance, uint16_t lut[256]);
+void ps_build_split_luts(int balance, uint16_t shadow[256],
+                         uint16_t highlight[256]);
+
+/* Current style index, defined by the CONFIG_INT in ps_post.c. */
+extern int ps_style_idx;
+extern int ps_hw_jpeg;
+extern int ps_hw_max_kb;
+
+/* Loaded user styles.  The name/code pointers point into the static buffers
+ * owned by ps_post_store.c. */
+extern ps_style_t ps_user_styles[PS_MAX_USER_STYLES];
+extern int ps_user_style_count;
+extern int ps_style_load_skipped;
+
+/* Loaded user styles only; no compiled built-in list. */
+int ps_total_style_count(void);
+const ps_style_t *ps_style_get(int index);
+
+/* Load all *.PST files from B:/ML/PSTYLES.  Returns the number of user styles
+ * loaded, or a negative error.  Safe to call repeatedly. */
+int ps_styles_load(void);
+
+/* Save a style as B:/ML/PSTYLES/<code>.PST.  Returns 0 on success. */
+int ps_style_save(const ps_style_t *style);
+
+/* Delete one user style by user index (0..ps_user_style_count-1). */
+int ps_style_delete_user(int user_index);
+
+/* Rebuild the dynamic style choice list and clamp ps_style_idx. */
+void ps_styles_refresh_menu(void);
+
+/* Select a style by combined index; clamps and refreshes the menu. */
+void ps_set_style_index(int index);
+
+/* Capture hook state changed: apply or restore camera WB/ISO. */
+void ps_cam_hook_changed(void);
+
+/* Apply the currently selected style to the newest JPEG (menu/task entry). */
+void ps_apply_task(int arg);
+
+/* Add the style editor menu (called from ps_post_init). */
+void ps_editor_init(void);
+
+/* Set by the module on deinit; long jobs check it between MCU rows. */
+extern volatile int ps_post_cancel;
+
+/* Last source file size seen by ps_process_jpeg(), for logging. */
+extern uint32_t ps_last_src_size;
+
+/* Human-readable name for a ps_process_jpeg() error. */
+const char *ps_error_name(int code);
+
+/* Append a line to B:/ML/LOGS/PSTYLE.LOG when logging is enabled. */
+void ps_log(const char *fmt, ...);
+
+void ps_build_curve(const ps_style_t *style, uint8_t curve[256]);
+void ps_sharpen_yuv(uint8_t *yuv, int w, int h, int amount, int threshold);
+
+/* Process one JPEG and write a new JPEG to B:/DCIM/PSTYLE.
+ * Returns 0 on success, negative on error.  On success out_path receives the
+ * written file name. */
+int ps_process_jpeg(const char *path, const ps_style_t *style,
+                    char *out_path, int out_len);
+
+/* Find the newest .JPG in the DCIM/NNNNCANON folders.  Returns 1 on success. */
+int ps_scan_newest_jpeg(char *path, int path_len);
+
+#endif

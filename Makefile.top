@@ -9,6 +9,16 @@ export BIN_FILES=magiclantern magiclantern.bin autoexec.bin autoexec
 DATE=date -u
 
 BINARIES_PATH=binaries
+
+# JPEG decoder backend for the 450D port:
+#   picojpeg = software decoder only (default, current behavior)
+#   rom      = enable the 450D ImagePlayer hardware decoder
+# Native and picojpeg modules are not interchangeable: build the core and
+# modules with the same value, and keep separate distribution folders.
+ML_JPEG_DECODER ?= picojpeg
+ifeq ($(filter $(ML_JPEG_DECODER),picojpeg rom),)
+$(error ML_JPEG_DECODER must be picojpeg or rom)
+endif
 LUA_PATH=$(TOP_DIR)/lua
 PWD=$(shell pwd)
 SRC_DIR=$(TOP_DIR)/src

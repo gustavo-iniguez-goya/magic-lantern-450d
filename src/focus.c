@@ -12,6 +12,7 @@
 #include "bmp.h"
 #include "lens.h"
 #include "config.h"
+#include "property.h"
 #include "ptp.h"
 #include "beep.h"
 #include "zebra.h"
@@ -71,14 +72,54 @@ int LensFocus2(int num_steps, int step_size)
 }
 
 static int focus_stack_enabled = 0;
+static int focus_custom_active = 0;
 //~ CONFIG_INT( "focus.stack", focus_stack_enabled, 0);
 
 static CONFIG_INT( "focus.bracket.step",   focus_stack_steps_per_picture, 5 );
 static CONFIG_INT( "focus.bracket.front",  focus_bracket_front, 0 );
 static CONFIG_INT( "focus.bracket.behind",  focus_bracket_behind, 0 );
+static CONFIG_INT( "focus.stack.settle",    focus_stack_settle, 2 );
+
+/* Directional custom sequence: first shot at the current focus, then move
+ * by Step N after shot N.  Values are signed focus-command counts. */
+#define FOCUS_SEQ_MAX 8
+static CONFIG_INT( "focus.seq.count",  focus_seq_count, 4 );
+static CONFIG_INT( "focus.seq.step1",  focus_seq_step1, 2 );
+static CONFIG_INT( "focus.seq.step2",  focus_seq_step2, 3 );
+static CONFIG_INT( "focus.seq.step3",  focus_seq_step3, 15 );
+static CONFIG_INT( "focus.seq.step4",  focus_seq_step4, 0 );
+static CONFIG_INT( "focus.seq.step5",  focus_seq_step5, 0 );
+static CONFIG_INT( "focus.seq.step6",  focus_seq_step6, 0 );
+static CONFIG_INT( "focus.seq.step7",  focus_seq_step7, 0 );
+static CONFIG_INT( "focus.seq.step8",  focus_seq_step8, 0 );
+static CONFIG_INT( "focus.seq.reverse", focus_seq_reverse, 0 );
+static CONFIG_INT( "focus.seq.restore", focus_seq_restore, 1 );
+
+static int focus_seq_get_step(int index)
+{
+    switch (index)
+    {
+        case 0: return focus_seq_step1;
+        case 1: return focus_seq_step2;
+        case 2: return focus_seq_step3;
+        case 3: return focus_seq_step4;
+        case 4: return focus_seq_step5;
+        case 5: return focus_seq_step6;
+        case 6: return focus_seq_step7;
+        case 7: return focus_seq_step8;
+        default: return 0;
+    }
+}
+
 //~ CONFIG_INT( "focus.bracket.dir",  focus_bracket_dir, 0 );
 
 #define FOCUS_BRACKET_COUNT (focus_bracket_front + focus_bracket_behind + 1)
+
+#ifdef CONFIG_450D
+#define FOCUS_STACK_STEPS_MAX 30
+#else
+#define FOCUS_STACK_STEPS_MAX 10
+#endif
 
 static CONFIG_INT( "focus.follow", follow_focus, 0 );
 static CONFIG_INT( "focus.follow.mode", follow_focus_mode, 0 ); // 0=arrows, 1=LCD sensor
@@ -361,31 +402,131 @@ static void wait_notify(int seconds, char* msg)
 static int fstack_zoom = 1;
 
 static int focus_stack_should_stop = 0;
+
+/* Any of these means the user is in a menu and may be changing a setting
+ * (in particular Canon's LiveView function settings).  Leave the GUI alone:
+ * do not enter LiveView and do not close the menu. */
+static int focus_stack_menu_open()
+{
+    return gui_menu_shown()
+        || CURRENT_GUI_MODE == 2 // Canon menu
+        || gui_state == GUISTATE_MENUDISP;
+}
+
 static int focus_stack_check_stop()
 {
-    if (gui_menu_shown()) focus_stack_should_stop = 1;
-    if (CURRENT_GUI_MODE == 2) focus_stack_should_stop = 1; // Canon menu open
+    if (focus_stack_menu_open()) focus_stack_should_stop = 1;
     return focus_stack_should_stop;
 }
 
-static void focus_stack_ensure_preconditions()
+#ifdef CONFIG_450D
+/*
+ * Auto entry uses the normal 450D SET/LV button (event 4).  That goes
+ * through Canon's own LiveView-preference check, so a disabled setting is
+ * ignored instead of starting the LV app and hanging the GUI.
+ */
+static CONFIG_INT( "focus.stack.lv_auto", focus_stack_lv_auto, 1 );
+static int focus_stack_lv_450d_allowed()
+{
+    return focus_stack_lv_auto;
+}
+#endif
+
+/* Number of times the LV retry loop may try force_liveview().
+ * On the 450D one attempt is enough: the SET press is either accepted or
+ * ignored by Canon's LiveView preference, and repeated presses would toggle
+ * LiveView back off. */
+#ifdef CONFIG_450D
+#define FOCUS_STACK_LV_RETRIES 1
+#else
+#define FOCUS_STACK_LV_RETRIES 3
+#endif
+
+#define FOCUS_STACK_LV_TEXT "Focus stacking needs LiveView.\nEnable it in Canon menu."
+#define FOCUS_STACK_LV_STATUS "Enable LiveView in Canon menu"
+
+static int focus_stack_lv_statusbar_set = 0;
+
+static void focus_stack_lv_notice()
+{
+    NotifyBoxHide();
+    NotifyBoxCentered(3000, FOCUS_STACK_LV_TEXT);
+    statusbar_message(FOCUS_STACK_LV_STATUS, 0);
+    focus_stack_lv_statusbar_set = 1;
+}
+
+static void focus_stack_lv_notice_clear()
+{
+    if (focus_stack_lv_statusbar_set)
+    {
+        statusbar_clear();
+        focus_stack_lv_statusbar_set = 0;
+    }
+}
+
+/* Returns 1 when the sequence may run, 0 when it must abort.
+ * The caller is responsible for the final message. */
+static int focus_stack_ensure_preconditions()
 {
     while (lens_info.job_state) msleep(100);
+
     if (!lv)
     {
-        while (!lv)
+#ifdef CONFIG_450D
+        if (!focus_stack_lv_450d_allowed())
         {
-            focus_stack_check_stop();
+            focus_stack_should_stop = 1;
+            focus_stack_lv_notice();
+            return 0;
+        }
+#endif
+        for (int tries = 0; tries < FOCUS_STACK_LV_RETRIES && !lv; tries++)
+        {
+            /* Never touch the GUI while a menu is open. */
+            if (focus_stack_check_stop()) return 0;
+            if (focus_stack_menu_open())
+            {
+                focus_stack_should_stop = 1;
+                return 0;
+            }
+
             exit_play_qr_mode();
-            focus_stack_check_stop();
+
+            if (focus_stack_check_stop()) return 0;
+            if (focus_stack_menu_open())
+            {
+                focus_stack_should_stop = 1;
+                return 0;
+            }
+
             if (!lv) force_liveview();
+
+            /* force_liveview() already waits; give the property a little
+             * more time to be delivered before declaring failure. */
+            for (int i = 0; i < 60 && !lv; i++)
+            {
+                if (focus_stack_check_stop()) return 0;
+                if (focus_stack_menu_open())
+                {
+                    focus_stack_should_stop = 1;
+                    return 0;
+                }
+                msleep(50);
+            }
+
             if (lv) break;
-            NotifyBoxHide();
-            NotifyBox(2000, "Please switch to LiveView");
-            msleep(200);
+        }
+
+        if (!lv)
+        {
+            focus_stack_should_stop = 1;
+            focus_stack_lv_notice();
+            return 0;
         }
         msleep(200);
     }
+
+    focus_stack_lv_notice_clear();
 
     if (is_movie_mode())
     {
@@ -394,6 +535,8 @@ static void focus_stack_ensure_preconditions()
         #else
             while (is_movie_mode())
             {
+                if (focus_stack_check_stop() || focus_stack_menu_open())
+                    return 0;
                 NotifyBox(2000, "Please switch to photo mode");
                 msleep(2000);
             }
@@ -402,6 +545,8 @@ static void focus_stack_ensure_preconditions()
     
     while (is_manual_focus())
     {
+        if (focus_stack_check_stop() || focus_stack_menu_open())
+            return 0;
         NotifyBoxHide();
         NotifyBox(2000, "Please enable autofocus");
         msleep(2000);
@@ -410,6 +555,48 @@ static void focus_stack_ensure_preconditions()
     msleep(300);
 
     if (fstack_zoom > 1) set_lv_zoom(fstack_zoom);
+    return 1;
+}
+
+/* Early guard for the menu actions.  The 450D can attempt LV auto-entry with
+ * the "Auto LV" option; when it is off, report the requirement immediately
+ * instead of arming a sequence that cannot run. */
+static int focus_stack_require_lv()
+{
+    if (lv)
+    {
+        focus_stack_lv_notice_clear();
+        return 1;
+    }
+
+    /* Leave a user-opened Canon/ML menu alone. */
+    if (focus_stack_menu_open())
+    {
+        focus_stack_should_stop = 1;
+        return 0;
+    }
+
+    /* Playback/quick-review is not a menu; leave it as before. */
+    if (PLAY_OR_QR_MODE)
+        exit_play_qr_mode();
+    if (lv)
+    {
+        focus_stack_lv_notice_clear();
+        return 1;
+    }
+
+#ifdef CONFIG_450D
+    if (!focus_stack_lv_450d_allowed())
+    {
+        focus_stack_should_stop = 1;
+        focus_stack_lv_notice();
+        return 0;
+    }
+#endif
+
+    /* Non-450D, or 450D with the auto-entry enabled: let the precondition
+     * helper run the retry loop. */
+    return 1;
 }
 
 static void
@@ -422,6 +609,14 @@ focus_stack(
 )
 {
     focus_stack_should_stop = 0;
+
+    if (is_intervalometer_running())
+    {
+        NotifyBox(2000, "Stop the intervalometer first");
+        return;
+    }
+
+    if (!focus_stack_require_lv()) return;
     
     int delay = 0;
     if (drive_mode == DRIVE_SELFTIMER_2SEC) delay = 2;
@@ -443,9 +638,29 @@ focus_stack(
     int focus_moved_total = 0;
 
     if (pre_focus) {
-        NotifyBox(1000, "Pre-focusing %d steps...", ABS(num_steps*pre_focus) );
-        focus_stack_ensure_preconditions();
-        if (LensFocus(-num_steps*pre_focus) == 0) { beep(); return; }
+        NotifyBox(1000, "Pre-focusing %d steps (%dcm)...",
+                  ABS(num_steps*pre_focus), lens_info.focus_dist);
+        if (!focus_stack_ensure_preconditions())
+        {
+            if (prev_drive_mode != -1)
+                lens_set_drivemode(prev_drive_mode);
+            return;
+        }
+        if (focus_stack_check_stop())
+        {
+            if (prev_drive_mode != -1)
+                lens_set_drivemode(prev_drive_mode);
+            return;
+        }
+        if (LensFocus(-num_steps*pre_focus) == 0)
+        {
+            beep();
+            /* set_drive_single() was already called; do not leave the
+             * camera in Single drive mode after a failed pre-focus. */
+            if (prev_drive_mode != -1)
+                lens_set_drivemode(prev_drive_mode);
+            return;
+        }
         focus_moved_total -= (num_steps*pre_focus);
     }
 
@@ -456,10 +671,10 @@ focus_stack(
         
         NotifyBox(1000, "Focus stack: %d of %d", i+1, count );
         
-        focus_stack_ensure_preconditions();
+        if (!focus_stack_ensure_preconditions()) break;
         if (focus_stack_check_stop()) break;
 
-        if (gui_menu_shown() || CURRENT_GUI_MODE == 2) break; // menu open? stop here
+        if (focus_stack_menu_open()) break; // menu open? stop here
 
         if (!(
             (!is_bracket && skip_frame && (i == 0)) ||              // first frame in SNAP-stack
@@ -467,6 +682,8 @@ focus_stack(
             (is_bracket && (skip_frame == count) && (i == count-1)) // last frame in SNAP-bracket
         )) 
         {
+            if (focus_stack_settle)
+                wait_notify(focus_stack_settle, "Settling...");
             hdr_shot(0,1);
             msleep(300);
         }
@@ -474,7 +691,7 @@ focus_stack(
         if( count-1 == i )
             break;
 
-        focus_stack_ensure_preconditions();
+        if (!focus_stack_ensure_preconditions()) break;
         if (focus_stack_check_stop()) break;
 
         // skip orginal frame on SNAP-bracket (but dont double-focus if last frame)
@@ -485,7 +702,8 @@ focus_stack(
             real_steps = num_steps;
         }
         
-        NotifyBox(1000, "Focusing %d steps...", ABS(real_steps)); msleep(500);
+        NotifyBox(1000, "Focusing %d steps (%dcm)...",
+                  ABS(real_steps), lens_info.focus_dist); msleep(500);
         if (LensFocus(real_steps) == 0)
             break;
         focus_moved_total += real_steps;
@@ -499,8 +717,8 @@ focus_stack(
     // Restore to the starting focus position
     if (focus_moved_total) {
         NotifyBox(1000, "Reversing %d steps...", ABS(focus_moved_total)); msleep(500);
-        focus_stack_ensure_preconditions();
-        LensFocus(-focus_moved_total); 
+        if (focus_stack_ensure_preconditions() && !focus_stack_check_stop())
+            LensFocus(-focus_moved_total); 
         NotifyBoxHide();
     }
     
@@ -525,13 +743,134 @@ static int focus_task_dir_n_speedx;
 static int focus_task_delta;
 static int focus_rack_delta;
 
-int is_focus_stack_enabled() { return focus_stack_enabled && (FOCUS_BRACKET_COUNT-1); }
+int is_focus_stack_enabled()
+{
+    int configured = focus_custom_active
+                   ? (focus_seq_count > 1)
+                   : (FOCUS_BRACKET_COUNT > 1);
+    return focus_stack_enabled && configured;
+}
 
 #ifdef FEATURE_FOCUS_STACKING
+
+/* Directional custom sequence: first shot at the current focus, then move by
+ * a signed per-shot step count.  The last step entry is unused. */
+static void focus_stack_custom()
+{
+    focus_stack_should_stop = 0;
+
+    if (is_intervalometer_running())
+    {
+        NotifyBox(2000, "Stop the intervalometer first");
+        return;
+    }
+
+    int count = focus_seq_count;
+    if (count < 2) { beep(); return; }
+    if (count > FOCUS_SEQ_MAX) count = FOCUS_SEQ_MAX;
+
+    if (!focus_stack_require_lv()) return;
+
+    int delay = 0;    if (drive_mode == DRIVE_SELFTIMER_2SEC) delay = 2;
+    else if (drive_mode == DRIVE_SELFTIMER_REMOTE) delay = 10;
+    if (focus_rack_delay && focus_rack_enable_delay) delay += focus_rack_delay;
+    if (delay) wait_notify(delay, "Focus sequence");
+
+    if (focus_stack_check_stop()) return;
+
+    NotifyBox(1000, "Focus sequence: %d shots", count);
+    msleep(1000);
+
+    int prev_drive_mode = set_drive_single();
+    int focus_moved_total = 0;
+    int completed = 0;
+
+    for (int i = 0; i < count; i++)
+    {
+        if (focus_stack_check_stop()) break;
+
+        NotifyBox(1000, "Focus sequence: %d of %d", i + 1, count);
+
+        if (!focus_stack_ensure_preconditions()) break;
+        if (focus_stack_check_stop()) break;
+        if (focus_stack_menu_open()) break;
+
+        if (focus_stack_settle)
+            wait_notify(focus_stack_settle, "Settling...");
+
+        hdr_shot(0, 1);
+        msleep(300);
+        completed++;
+
+        if (i == count - 1)
+            break;
+
+        int delta = focus_seq_get_step(i);
+        if (focus_seq_reverse)
+            delta = -delta;
+
+        ML_TRACE(2, "[ML] focus custom %d/%d delta=%d fd=%d",
+                 i + 1, count, delta, lens_info.focus_dist);
+
+        if (delta)
+        {
+            NotifyBox(1000, "Focusing %d steps (%dcm)...",
+                      ABS(delta), lens_info.focus_dist);
+
+            if (!focus_stack_ensure_preconditions()) break;
+            if (focus_stack_check_stop()) break;
+
+            if (LensFocus(delta) == 0)
+            {
+                beep();
+                break;
+            }
+
+            focus_moved_total += delta;
+            msleep(500);
+        }
+
+        if (focus_flash_delay)
+            wait_notify(focus_flash_delay, "Delaying...");
+    }
+
+    msleep(1000);
+    NotifyBoxHide();
+
+    if (focus_seq_restore && focus_moved_total)
+    {
+        NotifyBox(1000, "Reversing %d steps...", ABS(focus_moved_total));
+        msleep(500);
+        if (focus_stack_ensure_preconditions() && !focus_stack_check_stop())
+            LensFocus(-focus_moved_total);
+        NotifyBoxHide();
+    }
+
+    if (completed >= count)
+    {
+        if (beep_enabled) beep_custom(300, 1000, false);
+        NotifyBox(2000, "Focus sequence done!");
+        msleep(1000);
+    }
+    else
+    {
+        if (beep_enabled) beep_custom(300, 250, false);
+        NotifyBox(2000, "Focus sequence not completed");
+    }
+
+    if (prev_drive_mode != -1)
+        lens_set_drivemode(prev_drive_mode);
+}
 
 // will be called from shoot_task
 void focus_stack_run(int skip_frame)
 {
+    if (focus_custom_active)
+    {
+        focus_stack_custom();
+        return;
+    }
+
     int focus_bracket_sign = -1;
     if (skip_frame) skip_frame = focus_bracket_front+1; // skip original picture instead of first
     //~ if (focus_bracket_dir == 1) focus_bracket_sign = 1; // reverse movement direction
@@ -540,12 +879,98 @@ void focus_stack_run(int skip_frame)
 
 static void focus_stack_trigger_from_menu_work()
 {
+    focus_stack_should_stop = 0;
+    focus_custom_active = 0;
     if (!(FOCUS_BRACKET_COUNT-1)) { beep(); return; }
     msleep(1000);
+    if (!focus_stack_require_lv()) return;
     focus_stack_enabled = 1;
     schedule_remote_shot();
-    msleep(1000);
+    /* Give the 450D shoot task time to pick up the request before clearing
+     * the enabled flag. */
+    msleep(2000);
     focus_stack_enabled = 0;
+}
+
+static void focus_stack_custom_trigger_work()
+{
+    focus_stack_should_stop = 0;
+    focus_custom_active = 0;
+    if (focus_seq_count < 2) { beep(); return; }
+    msleep(1000);
+    if (!focus_stack_require_lv()) return;
+    focus_custom_active = 1;
+    focus_stack_enabled = 1;
+    schedule_remote_shot();
+    msleep(2000);
+    focus_stack_enabled = 0;
+    focus_custom_active = 0;
+}
+
+static MENU_SELECT_FUNC(focus_stack_trigger_custom)
+{
+    run_in_separate_task(focus_stack_custom_trigger_work, 0);
+}
+
+/* Spike: always capture exactly three frames (one in front, current, one
+ * behind).  The step count and step size come from the menu so they can be
+ * tuned without rebuilding. */
+static void focus_stack_3shot_work()
+{
+    msleep(1000);
+    if (!focus_stack_require_lv()) return;
+    focus_bracket_front = 1;
+    focus_bracket_behind = 1;
+    focus_stack_trigger_from_menu_work();
+}
+
+static MENU_SELECT_FUNC(focus_stack_trigger_3shot)
+{
+    run_in_separate_task(focus_stack_3shot_work, 0);
+}
+
+static void focus_move_test_work()
+{
+    focus_stack_should_stop = 0;
+
+    if (is_intervalometer_running())
+    {
+        NotifyBox(2000, "Stop the intervalometer first");
+        return;
+    }
+
+    /* run_in_separate_task() has just asked the ML menu to close; give it
+     * time before deciding whether LiveView is available. */
+    msleep(1000);
+
+    if (!focus_stack_require_lv()) return;
+
+    if (!focus_stack_ensure_preconditions()) return;
+    if (focus_stack_check_stop()) return;
+
+    int steps = focus_stack_steps_per_picture;
+    if (steps < 1) steps = 1;
+    if (steps > FOCUS_STACK_STEPS_MAX) steps = FOCUS_STACK_STEPS_MAX;
+
+    NotifyBox(1000, "Move +%d steps...", steps);
+    if (LensFocus(steps) == 0)
+    {
+        NotifyBox(2000, "Focus move failed");
+        return;
+    }
+
+    msleep(1000);
+
+    NotifyBox(1000, "Move -%d steps...", steps);
+    if (LensFocus(-steps) == 0)
+        NotifyBox(2000, "Focus return failed");
+    else
+        NotifyBox(1000, "Focus move test done");
+}
+
+static MENU_SELECT_FUNC(focus_move_test)
+{
+    run_in_separate_task(focus_move_test_work, 0);
 }
 
 static void focus_stack_trigger_from_menu(void* priv, int delta)
@@ -634,8 +1059,22 @@ rack_focus_start_delayed( void * priv, int delta )
     focus_toggle(priv);
 }
 
+static MENU_UPDATE_FUNC(focus_stack_lv_update)
+{
+    if (!lv)
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING,
+            "Enable LiveView in Canon menu first.");
+}
+
 static MENU_UPDATE_FUNC(focus_stack_update)
 {
+    if (!lv)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING,
+            "Enable LiveView in Canon menu first.");
+        return;
+    }
+
     if (FOCUS_BRACKET_COUNT <= 1)
     {
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Focus stacking not configured.");
@@ -647,6 +1086,36 @@ static MENU_UPDATE_FUNC(focus_stack_update)
             FOCUS_BRACKET_COUNT
         );
     }
+}
+
+static MENU_UPDATE_FUNC(focus_seq_preview_update)
+{
+    int count = focus_seq_count;
+    if (count < 2) count = 2;
+    if (count > FOCUS_SEQ_MAX) count = FOCUS_SEQ_MAX;
+
+    char buf[64];
+    int n = 0;
+    buf[0] = 0;
+
+    for (int i = 0; i < count - 1; i++)
+    {
+        int d = focus_seq_get_step(i);
+        if (focus_seq_reverse) d = -d;
+
+        int w = snprintf(buf + n, sizeof(buf) - n, "%s%s%d",
+                         i ? ", " : "",
+                         d >= 0 ? "+" : "",
+                         d);
+        if (w < 0 || n + w >= (int)sizeof(buf))
+            break;
+        n += w;
+    }
+
+    if (!n)
+        snprintf(buf, sizeof(buf), "-");
+
+    MENU_SET_VALUE("%s", buf);
 }
 
 static MENU_SELECT_FUNC(focus_stack_copy_rack_focus_settings)
@@ -1168,6 +1637,118 @@ static struct menu_entry focus_menu[] = {
                 .help2 = "Tip: press MENU to interrupt the stacking sequence.",
             },
             {
+                .name = "Run 3-shot test",
+                .select = focus_stack_trigger_3shot,
+                .update = focus_stack_lv_update,
+                .help = "Sets front=1, behind=1 and runs 3 shots.",
+                .help2 = "Uses the current steps and step size; capture only.",
+            },
+            {
+                .name = "Move focus test",
+                .select = focus_move_test,
+                .update = focus_stack_lv_update,
+                .help = "Move +N then -N steps; takes no pictures.",
+                .help2 = "Uses Focus steps/picture and Step Size.",
+            },
+            {
+                .name = "Custom sequence",
+                .select = menu_open_submenu,
+                .help = "Arbitrary signed focus steps from here.",
+                .help2 = "First shot at current focus; Step 1 moves after it.",
+                .children = (struct menu_entry[]) {
+                    {
+                        .name = "Run custom sequence",
+                        .select = focus_stack_trigger_custom,
+                        .update = focus_stack_lv_update,
+                        .help = "Capture the custom focus sequence.",
+                        .help2 = "First shot at current focus; then Step 1, 2, ...",
+                    },
+                    {
+                        .name = "Invert steps",
+                        .priv = &focus_seq_reverse,
+                        .max = 1,
+                        .choices = CHOICES("OFF", "ON"),
+                        .help = "Flip the sign of every Step value.",
+                    },
+                    {
+                        .name = "Effective steps",
+                        .update = focus_seq_preview_update,
+                        .help = "Signed steps after Invert steps; last unused.",
+                    },
+                    {
+                        .name = "Shots",
+                        .priv = &focus_seq_count,
+                        .min = 2,
+                        .max = FOCUS_SEQ_MAX,
+                        .help = "Number of shots in the custom sequence.",
+                    },
+                    {
+                        .name = "Step 1",
+                        .priv = &focus_seq_step1,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 1.",
+                    },
+                    {
+                        .name = "Step 2",
+                        .priv = &focus_seq_step2,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 2.",
+                    },
+                    {
+                        .name = "Step 3",
+                        .priv = &focus_seq_step3,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 3.",
+                    },
+                    {
+                        .name = "Step 4",
+                        .priv = &focus_seq_step4,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 4.",
+                    },
+                    {
+                        .name = "Step 5",
+                        .priv = &focus_seq_step5,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 5.",
+                    },
+                    {
+                        .name = "Step 6",
+                        .priv = &focus_seq_step6,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 6.",
+                    },
+                    {
+                        .name = "Step 7",
+                        .priv = &focus_seq_step7,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 7.",
+                    },
+                    {
+                        .name = "Step 8",
+                        .priv = &focus_seq_step8,
+                        .min = -100,
+                        .max = 100,
+                        .help = "Focus steps after shot 8 (ignored on the last shot).",
+                    },
+                    {
+                        .name = "Restore focus",
+                        .priv = &focus_seq_restore,
+                        .max = 1,
+                        .choices = CHOICES("OFF", "ON"),
+                        .help = "Return to the starting focus at the end.",
+                    },
+                    MENU_EOL
+                },
+            },
+            {
                 .name = "Num. pics in front",
                 .priv = &focus_bracket_front,
                 .min = 0,
@@ -1187,8 +1768,16 @@ static struct menu_entry focus_menu[] = {
                 .name = "Focus steps / picture",
                 .priv = &focus_stack_steps_per_picture, 
                 .min = 1,
-                .max = 10,
+                .max = FOCUS_STACK_STEPS_MAX,
                 .help = "Number of focus steps between two pictures.",
+                .help2 = "450D allows up to 30; try 10-30 with Step Size 3.",
+            },
+            {
+                .name = "Settle delay",
+                .priv = &focus_stack_settle,
+                .max = 10,
+                .help = "Seconds after the focus move before the shot.",
+                .help2 = "2 s is a good tripod/mirror-vibration default.",
             },
             {
                 .name = "Flash Delay",
@@ -1201,6 +1790,16 @@ static struct menu_entry focus_menu[] = {
                 .select = focus_stack_copy_rack_focus_settings,
                 .help = "Sets up stack focus to use the same range as rack focus.",
             },
+#ifdef CONFIG_450D
+            {
+                .name = "Auto LV",
+                .priv = &focus_stack_lv_auto,
+                .max = 1,
+                .choices = CHOICES("OFF", "ON"),
+                .help = "Press SET/LV before the sequence.",
+                .help2 = "OFF: enter LiveView manually first.",
+            },
+#endif
 
             #if 0
             {

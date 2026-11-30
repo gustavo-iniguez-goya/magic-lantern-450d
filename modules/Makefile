@@ -6,7 +6,8 @@ include $(TOP_DIR)/Makefile.setup
 
 MODULES_ALL_TARGETS = $(ML_MODULES_DYNAMIC) $(ML_MODULES_STATIC)
 
-MODULES_CLEAN_ALL_TARGETS = $(call targets_rules, $(shell ls -d */), clean)
+MODULE_DIRS = $(sort $(patsubst %/,%,$(dir $(wildcard */Makefile))))
+MODULES_CLEAN_ALL_TARGETS = $(call targets_rules, $(MODULE_DIRS), clean)
 
 MODULES_INSTALL_DYNAMIC_TARGETS = $(call targets_rules, $(ML_MODULES_DYNAMIC), install)
 

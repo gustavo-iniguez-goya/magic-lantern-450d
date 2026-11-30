@@ -5,6 +5,7 @@
 #include "state-object.h"
 #include "cache_hacks.h"
 #include "qemu-util.h"
+#include "boot-log.h"
 
 // #define CONFIG_PTP
 /** Was this an autoboot or firmware file load? */
@@ -113,11 +114,19 @@ void ml_big_init_task()
     call_init_funcs(0);
     msleep(500); // leave some time for property handlers to run
 	config_load();
+    boot_log_init();
+    boot_log("core init: config loaded");
+    /* Fixed context for every boot: ML's top-of-RAM limit is 0xA00000, so keep
+     * an eye on headroom, and record Canon's malloc free space (the relocate
+     * block placement depends on it). */
+    boot_log("core init: bss_end=%x ml_used=%d mfree=%d",
+             (unsigned int)&_bss_end, (int)ml_used_mem, (int)MALLOC_FREE_MEMORY);
     debug_init_stuff();
 	// qprintf("\nHello at QEMU console!\n\n");
     _hold_your_horses = 0; // config read, other overriden tasks may start doing their job
 
     // Create all of our auto-create tasks
+    boot_log("core init: creating tasks");
     extern struct task_create _tasks_start[];
     extern struct task_create _tasks_end[];
     struct task_create * task = _tasks_start;

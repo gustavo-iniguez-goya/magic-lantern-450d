@@ -19,7 +19,6 @@ int get_prop_picstyle_from_index(int index)
 		case 9: return 0x22;
 		case 10: return 0x23;
 	}
-	bmp_printf(FONT_LARGE, 0, 0, "unk picstyle index: %x", index);
 	return 0;
 }
 
@@ -36,15 +35,15 @@ int get_prop_picstyle_index(int pic_style)
 		case 0x86: return 7; // mono
 		case 0x21: return 8; // user 1
 		case 0x22: return 9; // user 2
-		case 0x23: return 10; // user 3
+		case 0x23: return (NUM_PICSTYLES >= 10) ? 10 : 0; // user 3 only on newer bodies
 	}
-	bmp_printf(FONT_LARGE, 0, 0, "unk picstyle: %x", pic_style);
 	return 0;
 }
 
 
 PROP_HANDLER(PROP_PICTURE_STYLE)
 {
+	if (len < 4) return;
 	const uint32_t raw = *(uint32_t *) buf;
 	lens_info.raw_picstyle = raw;
 	lens_info.picstyle = get_prop_picstyle_index(raw);
@@ -52,44 +51,25 @@ PROP_HANDLER(PROP_PICTURE_STYLE)
 
 struct prop_picstyle_settings picstyle_settings[NUM_PICSTYLES + 1];
 
-// prop_register_slave is much more difficult to use than copy/paste...
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_AUTO ) {
-	memcpy(&picstyle_settings[1], buf, 24);
+/*
+ * PROP_PICSTYLE_SETTINGS_* carry a 24-byte struct.  On this port the property
+ * may be missing or shorter, and USERDEF3 only exists on bodies with 10
+ * picture styles.  The old code memcpy'd unconditionally, writing 24 bytes
+ * past picstyle_settings[] for USERDEF3 on a 9-style camera.
+ */
+#define PICSTYLE_SETTINGS_HANDLER(id, idx) \
+PROP_HANDLER(id) { \
+	if (len >= 24 && (idx) >= 0 && (idx) <= NUM_PICSTYLES) \
+		memcpy(&picstyle_settings[idx], buf, 24); \
 }
 
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_STANDARD ) {
-	memcpy(&picstyle_settings[2], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_PORTRAIT ) {
-	memcpy(&picstyle_settings[3], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_LANDSCAPE ) {
-	memcpy(&picstyle_settings[4], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_NEUTRAL ) {
-	memcpy(&picstyle_settings[5], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_FAITHFUL ) {
-	memcpy(&picstyle_settings[6], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_MONOCHROME ) {
-	memcpy(&picstyle_settings[7], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF1 ) {
-	memcpy(&picstyle_settings[8], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF2 ) {
-	memcpy(&picstyle_settings[9], buf, 24);
-}
-
-PROP_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF3 ) {
-	memcpy(&picstyle_settings[10], buf, 24);
-}
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_AUTO, 1 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_STANDARD, 2 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_PORTRAIT, 3 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_LANDSCAPE, 4 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_NEUTRAL, 5 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_FAITHFUL, 6 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_MONOCHROME, 7 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF1, 8 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF2, 9 )
+PICSTYLE_SETTINGS_HANDLER( PROP_PICSTYLE_SETTINGS_USERDEF3, 10 )

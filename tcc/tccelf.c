@@ -1614,7 +1614,9 @@ static void *load_data(int fd, unsigned long file_offset, unsigned long size)
 {
     void *data;
 
-    data = tcc_malloc(size);
+    /* FIO/DMA on this port can write up to a sector past the requested size
+     * (see PITFALLS 15.2b), so never allocate exactly `size`. */
+    data = tcc_malloc(size + 512);
     lseek(fd, file_offset, SEEK_SET);
     read(fd, data, size);
     return data;
@@ -1776,6 +1778,10 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
         if (sh->sh_type != SHT_NOBITS) {
             unsigned char *ptr;
             lseek(fd, file_offset + sh->sh_offset, SEEK_SET);
+            /* leave a sector of slack: FIO may write past `size` (15.2b).
+             * Grow before section_ptr_add(), which may move s->data. */
+            if (s->data_allocated < s->data_offset + size + 512)
+                section_realloc(s, s->data_offset + size + 512);
             ptr = section_ptr_add(s, size);
             read(fd, ptr, size);
         } else {
@@ -1865,10 +1871,10 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
                 rel < rel_end;
                 rel++) {
                 int type;
-                unsigned sym_index;
+                unsigned sym_index, sym_index_raw;
                 /* convert symbol index */
                 type = ELFW(R_TYPE)(rel->r_info);
-                sym_index = ELFW(R_SYM)(rel->r_info);
+                sym_index = sym_index_raw = ELFW(R_SYM)(rel->r_info);
                 /* NOTE: only one symtab assumed */
                 if (sym_index >= nb_syms)
                     goto invalid_reloc;
@@ -1880,8 +1886,14 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
 #endif
                    ) {
                 invalid_reloc:
-                    tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x",
-                        i, strsec + sh->sh_name, rel->r_offset);
+                    /* Canon's vsnprintf has no precision (PITFALLS 4.8), so
+                     * "%.8x" printed as ".8x" and lost the offset.  `raw' is
+                     * the symbol index stored in the file, `sym' the one after
+                     * remapping (0 when the symbol was not merged). */
+                    tcc_error_noabort("Invalid relocation entry [%d] '%s' @ 0x%x "
+                                      "sym=%d raw=%d nb=%d rinfo=0x%x",
+                        i, strsec + sh->sh_name, rel->r_offset,
+                        sym_index, sym_index_raw, nb_syms, rel->r_info);
                     goto fail;
                 }
                 rel->r_info = ELFW(R_INFO)(sym_index, type);
@@ -2007,7 +2019,7 @@ PUB_FUNC void* tcc_load_offline_section(char* filename, char* section_name)
             /* found section, read it contents and return it (of course, after cleaning up) */
             lseek(fd, sh->sh_offset, SEEK_SET);
             int size = sh->sh_size;
-            void* ptr = tcc_malloc(size);
+            void* ptr = tcc_malloc(size + 512);     /* FIO overrun slack, 15.2b */
             read(fd, ptr, size);
             ret = ptr;
             break;

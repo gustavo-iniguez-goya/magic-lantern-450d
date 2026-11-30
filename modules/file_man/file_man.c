@@ -7,6 +7,8 @@
 #include <bmp.h>
 #include <menu.h>
 #include <beep.h>
+#include <string.h>
+#include <fio-ml.h>
 #include "file_man.h"
 
 
@@ -77,6 +79,327 @@ static struct semaphore * mfile_sem = 0; /* exclusive access to the list of sele
 }
 
 static int fileman_filetype_registered = 0;
+
+#ifdef CONFIG_450D
+/*
+ * The 450D FM/FC catalog is not updated by FIO_RemoveFile().  Deleting a DCF
+ * file through FIO leaves a stale Playback entry, and erasing that entry
+ * crashes with Err 99.  Delete DCF files through Canon's FC instead.
+ *
+ * Packed FC handle (ROM extractor 0xFFD178D8):
+ *   bits 30-31 drive, 28-29 object class (1 = file),
+ *   bits 18-27 dir, bits 4-17 file, bits 0-3 byFileType.
+ * byFileType: 0 = whole shot, 1 = CR2, 2 = JPG.
+ *
+ * The guard is a safety net: if an FC delete fails, disable further DCF
+ * modifications until the camera is rebooted.
+ */
+#ifndef FILEMAN_DCIM_GUARD_DEFAULT
+#define FILEMAN_DCIM_GUARD_DEFAULT 0
+#endif
+static int fileman_dcim_guard = FILEMAN_DCIM_GUARD_DEFAULT;
+
+static int fileman_ci_prefix(const char *s, const char *prefix)
+{
+    while (*prefix)
+    {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
+        if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* 1 for [drive:]/DCIM/<digits>CANON[/...] */
+static int path_is_dcim_dcf(const char *path)
+{
+    if (!path) return 0;
+
+    const char *p = path;
+    if (p[0] && p[1] == ':') p += 2;
+    while (*p == '/') p++;
+
+    if (!fileman_ci_prefix(p, "DCIM/")) return 0;
+    p += 5;
+
+    const char *q = p;
+    while (*q >= '0' && *q <= '9') q++;
+    if (q == p) return 0;
+
+    if (!fileman_ci_prefix(q, "CANON")) return 0;
+    q += 5;
+
+    return (*q == '/' || *q == 0);
+}
+
+/* FC error codes seen on this port. */
+#define FILEMAN_FC_NOT_FOUND 0x82110019u /* no such object in the catalog */
+#define FILEMAN_FC_LOCKED    0x82110007u /* _FC_LockCatalog failed */
+#define FILEMAN_FC_NO_FILE   0x1000000eu /* file missing on the card (CFS) */
+
+/* 4-digit DCF number in a basename (first exactly-four-digit run), or -1 */
+static int fileman_dcf_number(const char *name)
+{
+    for (const char *r = name; *r && *r != '.'; r++)
+    {
+        if (r[0] >= '0' && r[0] <= '9' &&
+            r[1] >= '0' && r[1] <= '9' &&
+            r[2] >= '0' && r[2] <= '9' &&
+            r[3] >= '0' && r[3] <= '9' &&
+            !(r[4] >= '0' && r[4] <= '9'))
+        {
+            return (r[0] - '0') * 1000 + (r[1] - '0') * 100 +
+                   (r[2] - '0') * 10 + (r[3] - '0');
+        }
+    }
+    return -1;
+}
+
+/* case-insensitive compare of the first n chars */
+static int fileman_ci_equal_n(const char *a, const char *b, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca -= 'a' - 'A';
+        if (cb >= 'a' && cb <= 'z') cb -= 'a' - 'A';
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+/* basename without extension: IMG_9664.JPG and IMG_9664.CR2 have the same
+ * stem and are one DCF object; P2ST0001.JPG and IMG_0001.JPG do not. */
+static int fileman_same_stem(const char *a, const char *b)
+{
+    const char *da = strrchr(a, '.');
+    const char *db = strrchr(b, '.');
+    int la = da ? (int)(da - a) : (int)strlen(a);
+    int lb = db ? (int)(db - b) : (int)strlen(b);
+    return la == lb && fileman_ci_equal_n(a, b, la);
+}
+
+/*
+ * Canon's catalog is keyed by (drive, folder, DCF number), not by filename.
+ * If two different names in the same folder share the number (e.g.
+ * IMG_0001.JPG and a module-written P2ST0001.JPG), an FC delete by handle
+ * would act on whichever one Canon catalogued, possibly deleting the other
+ * file.  Report that ambiguity so the caller uses FIO instead.  A RAW+JPG
+ * pair (same stem, same number) is not ambiguous: that is what byFileType
+ * selects.
+ */
+static int fileman_dcf_number_is_shared(const char *path, const char *base,
+                                        int number)
+{
+    char dir[MAX_PATH_LEN];
+    snprintf(dir, sizeof(dir), "%s", path);
+
+    char *slash = strrchr(dir, '/');
+    if (!slash) return 1; /* cannot tell: be conservative */
+    slash[1] = 0;         /* keep the trailing slash */
+
+    struct fio_file file;
+    struct fio_dirent * dirent = FIO_FindFirstEx(dir, &file);
+    if (IS_ERROR(dirent)) return 1;
+
+    int shared = 0;
+    do
+    {
+        if (file.name[0] == 0) continue;
+        if (file.name[0] == '.') continue;
+        if (file.mode & ATTR_DIRECTORY) continue;
+        if (fileman_same_stem(file.name, base)) continue; /* same shot / itself */
+        if (fileman_dcf_number(file.name) == number)
+        {
+            shared = 1;
+            break;
+        }
+    }
+    while (FIO_FindNextEx(dirent, &file) == 0);
+
+    FIO_FindClose(dirent);
+    return shared;
+}
+
+/*
+ * FC operations take a packed Canon file handle, not a path.  The handle
+ * layout (extracted by ROM helper 0xFFD178D8) is:
+ *   bits 30-31 drive, 28-29 object class (1 = file),
+ *   bits 18-27 dir, bits 4-17 file, bits 0-3 byFileType.
+ * byFileType: 0 = whole shot, 1 = CR2, 2 = JPG.
+ * For example IMG_9645.JPG on B:/DCIM/100CANON is 0x91925AD2:
+ *   drive=2, class=1, dir=100, file=9645, byFileType=2.
+ */
+static int fileman_parse_dcf(const char *path, int *drive, int *dir, int *file)
+{
+    const char *p = path;
+    if (!p) return 0;
+
+    *drive = 2; /* B: on the 450D */
+    if (p[0] && p[1] == ':')
+    {
+        if (p[0] == 'A' || p[0] == 'a') *drive = 0;
+        else if (p[0] == 'B' || p[0] == 'b') *drive = 2;
+        p += 2;
+    }
+
+    while (*p == '/') p++;
+    if (!fileman_ci_prefix(p, "DCIM/")) return 0;
+    p += 5;
+
+    const char *q = p;
+    int d = 0;
+    while (*q >= '0' && *q <= '9')
+    {
+        d = d * 10 + (*q - '0');
+        q++;
+    }
+    if (q == p) return 0;
+    if (!fileman_ci_prefix(q, "CANON")) return 0;
+    q += 5;
+    if (*q != '/' && *q != 0) return 0;
+    while (*q == '/') q++;
+
+    /* first exactly-four-digit run in the basename, e.g. IMG_9645.JPG */
+    int f = fileman_dcf_number(q);
+    if (f < 0) return 0;
+
+    *dir = d;
+    *file = f;
+    return 1;
+}
+
+static uint32_t fileman_make_handle(int drive, int type, int dir, int file,
+                                    int by_file_type)
+{
+    return ((uint32_t)drive << 30) |
+           ((uint32_t)type << 28) |
+           ((uint32_t)dir << 18) |
+           ((uint32_t)file << 4) |
+           ((uint32_t)by_file_type & 0xf);
+}
+
+static int fileman_handle_for_path(const char *path, uint32_t *handle,
+                                   int *type, int *subtype)
+{
+    if (!path_is_dcim_dcf(path)) return 0;
+
+    const char *ext = strrchr(path, '.');
+    if (!ext) return 0;
+
+    *type = 1; /* FC object class: file */
+    if (!strcasecmp(ext, ".JPG") || !strcasecmp(ext, ".JPEG"))
+        *subtype = 2; /* byFileType: JPG */
+    else if (!strcasecmp(ext, ".CR2"))
+        *subtype = 1; /* byFileType: CR2 */
+    else
+        return 0;
+
+    int drive = 0, dir = 0, file = 0;
+    if (!fileman_parse_dcf(path, &drive, &dir, &file)) return 0;
+
+    *handle = fileman_make_handle(drive, *type, dir, file, *subtype);
+    return 1;
+}
+
+/*
+ * Only real Canon still types are in its catalog: JPG and CR2.  Other DCF
+ * extensions (a pano BMP, a sidecar TXT, ...) were written outside Canon's
+ * capture pipeline and must be removed with FIO.
+ *
+ * Also refuse the FC path when another file in the folder shares the same
+ * DCF number: the catalog is keyed by number, so the handle could resolve to
+ * the other file.
+ */
+static int fileman_use_fc(const char *path)
+{
+    if (!path_is_dcim_dcf(path)) return 0;
+
+    const char *ext = strrchr(path, '.');
+    if (!ext) return 0;
+    if (strcasecmp(ext, ".JPG") && strcasecmp(ext, ".JPEG") &&
+        strcasecmp(ext, ".CR2"))
+        return 0;
+
+    int drive = 0, dir = 0, file = 0;
+    if (!fileman_parse_dcf(path, &drive, &dir, &file)) return 0;
+
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+
+    if (fileman_dcf_number_is_shared(path, base, file)) return 0;
+
+    return 1;
+}
+
+/* Human-readable status text for the FC/CFS errors seen here.  The numeric
+ * code is still written to the Canon log for diagnosis. */
+static const char *fileman_fc_error_text(int rc)
+{
+    switch ((uint32_t)rc)
+    {
+    case FILEMAN_FC_NOT_FOUND: return "not in card index";
+    case FILEMAN_FC_LOCKED:    return "card index busy";
+    case FILEMAN_FC_NO_FILE:   return "file missing";
+    default:                   return "card error";
+    }
+}
+
+/* Delete one DCF file through the FC catalog.  Returns 0 on success. */
+static int fileman_fc_delete_path(const char *path)
+{
+    if (fileman_dcim_guard)
+    {
+        snprintf(gStatusMsg, sizeof(gStatusMsg),
+                 "DCF delete disabled (prev op failed?); reboot camera");
+        beep();
+        return -1;
+    }
+
+    uint32_t handle = 0;
+    int type = 0, subtype = 0;
+    if (!fileman_handle_for_path(path, &handle, &type, &subtype))
+    {
+        snprintf(gStatusMsg, sizeof(gStatusMsg),
+                 "Unsupported DCF file; use Playback erase");
+        beep();
+        return -1;
+    }
+
+    int rc = FC_RemoveFileWithFreeCluster(handle, 0, 0);
+    if (rc == 0) return 0;
+
+    if ((uint32_t)rc == FILEMAN_FC_NOT_FOUND)
+    {
+        /* Not in Canon's catalog: a module-written file (pano P2ST####.JPG)
+         * or an already removed entry.  There is no catalog entry that could
+         * go stale, so the plain FIO delete is safe here. */
+        int fio_rc = FIO_RemoveFile(path);
+        DryosDebugMsg(50, 3,
+                      "[FILEMAN] %s not in FC catalog (%d); FIO delete = %d",
+                      path, rc, fio_rc);
+
+        if (fio_rc == 0) return 0;
+
+        snprintf(gStatusMsg, sizeof(gStatusMsg),
+                 "Delete failed: file not removed");
+        beep();
+        return -1; /* nothing changed: do not arm the guard */
+    }
+
+    fileman_dcim_guard = 1;
+    snprintf(gStatusMsg, sizeof(gStatusMsg),
+             "Delete failed: %s; reboot before Playback",
+             fileman_fc_error_text(rc));
+    beep();
+    DryosDebugMsg(50, 3, "[FILEMAN] FC delete %s failed: %d (0x%x)",
+                  path, rc, rc);
+    return rc;
+}
+#endif
 
 //Prototypes
 static MENU_UPDATE_FUNC(main_update);
@@ -316,6 +639,45 @@ static void build_file_menu()
 
 static struct semaphore * scandir_sem = 0;
 
+/*
+ * Canon's directory view can still return a just-deleted file for a short
+ * while.  The rescan that follows a delete would then re-add that file to the
+ * menu, and restore_menu_selection() would even select it again, inviting a
+ * second (failing) delete.  Hide the paths that were actually removed for the
+ * one scan that rebuilds the list.  Only the delete callback fills this list,
+ * and it is cleared immediately after the rescan.
+ */
+#define FILEMAN_HIDE_MAX 16
+static char fileman_hide_paths[FILEMAN_HIDE_MAX][MAX_PATH_LEN];
+static int fileman_hide_count = 0;
+
+static void fileman_hide_reset(void)
+{
+    fileman_hide_count = 0;
+}
+
+static void fileman_hide_add(const char *path)
+{
+    if (fileman_hide_count >= FILEMAN_HIDE_MAX) return;
+    snprintf(fileman_hide_paths[fileman_hide_count],
+             sizeof(fileman_hide_paths[0]), "%s", path);
+    fileman_hide_count++;
+}
+
+/* 1 if dir+name is one of the paths just deleted */
+static int fileman_is_hidden(const char *dir, const char *name)
+{
+    if (!fileman_hide_count) return 0;
+
+    char full[MAX_PATH_LEN];
+    snprintf(full, sizeof(full), "%s%s", dir, name);
+
+    for (int i = 0; i < fileman_hide_count; i++)
+        if (!strcasecmp(full, fileman_hide_paths[i])) return 1;
+
+    return 0;
+}
+
 /* this is called from file copy/move tasks as well as from GUI task, so it needs to be thread safe */
 static void ScanDir(char *path)
 {
@@ -349,6 +711,7 @@ static void ScanDir(char *path)
     {
         if (file.name[0] == 0) continue;        /* on ExFat it may return empty entries */ 
         if (file.name[0] == '.') continue;
+        if (fileman_is_hidden(path, file.name)) continue;
         n++;
         if (file.mode & ATTR_DIRECTORY)
         {
@@ -435,6 +798,32 @@ static void restore_menu_selection(char* old_dir)
     }
 }
 
+/* After a delete the deleted entry is gone from the list; select the next
+ * remaining file so repeated deletes stay in place. */
+static void fileman_select_file_after(const char *name)
+{
+    struct file_entry * pick = NULL;
+    struct file_entry * last = NULL;
+
+    for (struct file_entry * fe = file_entries; fe; fe = fe->next)
+    {
+        if (fe->type != TYPE_FILE) continue;
+        last = fe;
+        if (strcasecmp(fe->name, name) > 0)
+        {
+            pick = fe;
+            break;
+        }
+    }
+
+    if (!pick) pick = last; /* deleted file was the last one */
+    if (!pick) pick = file_entries; /* empty folder: fall back to the first entry */
+    if (!pick) return;
+
+    for (struct file_entry * fe = file_entries; fe; fe = fe->next)
+        fe->menu_entry->selected = (fe == pick);
+}
+
 static void BrowseUp()
 {
     view_file = 0;
@@ -486,7 +875,17 @@ MFILE_SEM (
         
         snprintf(dstfile,MAX_PATH_LEN,"%s%s",tmpdst,fname);
         if(streq(mf->name,dstfile)) continue; // src and dst are idential.skip this transaction.
-        
+
+#ifdef CONFIG_450D
+        if (path_is_dcim_dcf(dstfile))
+        {
+            snprintf(gStatusMsg, sizeof(gStatusMsg),
+                     "Copy into DCIM blocked; copy outside instead");
+            beep();
+            continue;
+        }
+#endif
+
         snprintf(gStatusMsg, sizeof(gStatusMsg), "Copying %s to %s...", mf->name, tmpdst);
         int err = FIO_CopyFile(mf->name,dstfile);
         if (err) snprintf(gStatusMsg, sizeof(gStatusMsg), "Copy error (%d)", err);
@@ -523,7 +922,23 @@ MFILE_SEM (
         
         snprintf(dstfile,MAX_PATH_LEN,"%s%s",tmpdst,fname);
         if(streq(mf->name,dstfile)) continue; // src and dst are idential.skip this transaction.
-        
+
+#ifdef CONFIG_450D
+        if (path_is_dcim_dcf(mf->name))
+        {
+            snprintf(gStatusMsg, sizeof(gStatusMsg),
+                     "Move from DCIM blocked; use Copy + Playback erase");
+            beep();
+            continue;
+        }
+        if (path_is_dcim_dcf(dstfile))
+        {
+            snprintf(gStatusMsg, sizeof(gStatusMsg), "Move into DCIM blocked");
+            beep();
+            continue;
+        }
+#endif
+
         snprintf(gStatusMsg, sizeof(gStatusMsg), "Moving %s to %s...", mf->name, tmpdst);
         int err = FIO_MoveFile(mf->name,dstfile);
         if (err) snprintf(gStatusMsg, sizeof(gStatusMsg), "Move error (%d)", err);
@@ -785,19 +1200,51 @@ MFILE_SEM (
     else
     {
         delete_confirm_flag = 0;
-        
+
+        char last_deleted[MAX_PATH_LEN];
+        last_deleted[0] = 0;
+
+        fileman_hide_reset();
+
         for (FILES_LIST *mf = mfile_root->next; mf; mf = mf->next)
         {
+            int err;
+
             if (streq(mf->name+1, ":/AUTOEXEC.BIN"))
             {
                 beep();
                 continue;
             }
-            FIO_RemoveFile(mf->name);
+#ifdef CONFIG_450D
+            if (fileman_use_fc(mf->name))
+            {
+                /* FC delete keeps the Playback catalog consistent */
+                err = fileman_fc_delete_path(mf->name);
+                if (err != 0) break; /* guard already enabled; keep the entry visible */
+            }
+            else
+#endif
+            {
+                err = FIO_RemoveFile(mf->name);
+            }
+
+            if (err == 0)
+            {
+                /* Canon's directory read may still return this entry */
+                fileman_hide_add(mf->name);
+                snprintf(last_deleted, sizeof(last_deleted), "%s", mf->name);
+            }
         }
         
         mfile_clean_all();
         BrowseUp();
+        fileman_hide_reset();
+
+        if (last_deleted[0])
+        {
+            const char *base = strrchr(last_deleted, '/');
+            fileman_select_file_after(base ? base + 1 : last_deleted);
+        }
     }
 
 )

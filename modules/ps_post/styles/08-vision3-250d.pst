@@ -1,0 +1,19 @@
+PST1
+name=Vision3 250D
+code=250D
+curve=0,56,126,194,255
+gains=264,256,250
+saturation=260
+vibrance=26
+split_balance=128
+split_shadow=-2,0,4
+split_highlight=4,2,-2
+sharpness=2
+sharp_threshold=4
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0
+wb_mode=9
+wb_kelvin=5600
+wb_gm=0
+wb_ba=0

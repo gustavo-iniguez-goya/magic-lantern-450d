@@ -1,0 +1,15 @@
+PST1
+name=Kodak 2383
+code=2383
+curve=0,48,124,198,255
+gains=272,252,240
+saturation=300
+vibrance=51
+split_balance=128
+split_shadow=-4,0,8
+split_highlight=10,3,-6
+sharpness=3
+sharp_threshold=5
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0

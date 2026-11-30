@@ -40,6 +40,7 @@
 #include "focus.h"
 #include "lvinfo.h"
 #include "powersave.h"
+#include "debug.h"
 
 #include "imgconv.h"
 #include "falsecolor.h"
@@ -174,7 +175,7 @@ static CONFIG_INT( "transparent.overlay", transparent_overlay, 0);
 static CONFIG_INT( "transparent.overlay.x", transparent_overlay_offx, 0);
 static CONFIG_INT( "transparent.overlay.y", transparent_overlay_offy, 0);
 static CONFIG_INT( "transparent.overlay.autoupd", transparent_overlay_auto_update, 0);
-static int transparent_overlay_hidden = 0;
+//static int transparent_overlay_hidden = 0;
 
 static CONFIG_INT( "global.draw",   global_draw, 3 );
 
@@ -1063,6 +1064,20 @@ void bvram_mirror_init()
 }
 
 #ifdef FEATURE_FOCUS_PEAK
+#ifdef CONFIG_450D
+/* Last state seen by the peaking draw loop, for the menu status line.
+ * The ML menu pauses LiveView, so these must be captured while drawing,
+ * not read live from the menu. */
+static volatile int peak_last_lv = -1;
+static volatile int peak_last_lv_paused = -1;
+static volatile int peak_last_gd = -1;
+static volatile int peak_last_disp = -1;
+static volatile int peak_last_n_over = -1;
+static volatile int peak_last_dirty = -1;
+static volatile int peak_last_thr = -1;
+static volatile int peak_last_dt = -1;
+#endif
+
 static int get_focus_color(int thr, int d)
 {
     return
@@ -1112,12 +1127,24 @@ static inline int zebra_color_word_row(int c, int y)
 
 #ifdef FEATURE_FOCUS_PEAK
 
+#ifdef CONFIG_450D
+/* The 450D's shared framebuffer cannot take the full upstream load.
+ * 500 blocks per update is still enough for a 720x480 screen and keeps
+ * the write/restore bursts short enough not to disturb Canon's display. */
+#define MAX_DIRTY_PIXELS 500
+#else
 #define MAX_DIRTY_PIXELS 5000
+#endif
 
 
 static int* dirty_pixels = 0;
 static uint32_t* dirty_pixel_values = 0;
 static int dirty_pixels_num = 0;
+#ifdef CONFIG_450D
+/* The 450D real BMP buffer can alternate (fastrefresh).  Offsets in the
+ * dirty list are only valid for the buffer they were recorded from. */
+static uint8_t* dirty_bvram = 0;
+#endif
 //~ static unsigned int* bm_hd_r_cache = 0;
 static uint16_t bm_hd_x_cache[BMP_W_PLUS - BMP_W_MINUS];
 static int bm_hd_bm2lv_sx = 0;
@@ -1659,6 +1686,46 @@ void FAST peak_disp_filter()
 
 static void FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const bvram)
 {    
+#ifdef CONFIG_450D
+    /* 4-bit VxWorks BMP.  Each byte holds two horizontal pixels and is
+     * shared by logical rows y and y+1, so address it exactly like
+     * bmp_putpixel_fast() does: (x/2) + (y/2)*BMPPITCH.  The upstream
+     * uint16_t/BM_R() code is for the 8-bit DryOS layout and writes at
+     * roughly (2x, 2y), which caused the horizontal band and the Err99s. */
+    if (x < BMP_W_MINUS || x >= BMP_W_PLUS - 2 ||
+        y < BMP_H_MINUS || y >= BMP_H_PLUS - 2)
+        return;
+
+    int color = get_focus_color(thr, e);
+    /* The 4-bit BMP stores VxWorks palette indices, not ML logical
+     * colours; apply the same D2V() mapping as bmp_putpixel_fast(). */
+    color = COERCE(color, 0, 79);
+    uint8_t vcolor = (uint8_t)(D2V(color) & 0x0F);
+    uint8_t color4 = (uint8_t)((vcolor << 4) | vcolor);
+
+    int offset = (x >> 1) + (y >> 1) * BMPPITCH;
+    uint8_t* p = bvram + offset;
+    uint8_t* m = bvram_mirror + offset;
+
+    uint8_t old0 = p[0];
+    uint8_t old1 = p[BMPPITCH];
+    uint8_t mir0 = m[0];
+    uint8_t mir1 = m[BMPPITCH];
+
+    /* Do not overwrite ML cropmarks / other overlays. */
+    if ((mir0 & 0x88) || (mir1 & 0x88))
+        return;
+
+    if (dirty_pixels_num < MAX_DIRTY_PIXELS)
+    {
+        dirty_pixel_values[dirty_pixels_num] = old0 | (old1 << 8);
+        dirty_pixels[dirty_pixels_num++] = offset;
+    }
+
+    p[0] = p[BMPPITCH] = color4;
+    m[0] = m[BMPPITCH] = color4;
+    return;
+#else
     int color = get_focus_color(thr, e);
     //~ int color = COLOR_RED;
     color = (color << 8) | color;
@@ -1693,6 +1760,7 @@ static void FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const
 
     b_row[x_half] = b_row[pos] = 
     m_row[x_half] = m_row[pos] = color;
+#endif
 }
 
 static void focus_found_pixel_playback(int x, int y, int e, int thr, uint8_t * const bvram)
@@ -1719,12 +1787,44 @@ static void focus_found_pixel_playback(int x, int y, int e, int thr, uint8_t * c
 static int FAST
 draw_zebra_and_focus( int Z, int F )
 {
+#if defined(CONFIG_450D) && defined(FEATURE_FOCUS_PEAK)
+    peak_last_gd = get_global_draw();
+    peak_last_lv = lv;
+    peak_last_lv_paused = lv_paused;
+    peak_last_disp = lv_disp_mode;
+#endif
     if (unlikely(!get_global_draw())) return 0;
 
+#if defined(CONFIG_450D) && defined(FEATURE_FOCUS_PEAK)
+    /* Do not draw across a mode transition.  The 450D shares the BMP (and
+     * its palette) with Canon; touching either while Canon is entering
+     * playback/quick review can trigger error 99. */
+    if (!lv || PLAY_MODE || QR_MODE || gui_menu_shown() || !liveview_display_idle())
+    {
+        static int peak_abort_trace;
+        if ((++peak_abort_trace & 7) == 0)
+            ML_TRACE(2, "[ML] peak abort lv=%d play=%d qr=%d menu=%d idle=%d",
+                     (int)lv, (int)PLAY_MODE, (int)QR_MODE, (int)gui_menu_shown(),
+                     (int)liveview_display_idle());
+        return 0;
+    }
+    /* 4-bit BMP now uses the correct addresses, so it is safe to install
+     * ML's palette here.  bmp_vram() also respects bmp_palette_hold. */
+    uint8_t * const bvram = bmp_vram();
+#else
     uint8_t * const bvram = bmp_vram_real();
+#endif
     if (unlikely(!bvram)) return 0;
     if (unlikely(!bvram_mirror)) return 0;
-    
+
+#if defined(CONFIG_450D) && defined(FEATURE_FOCUS_PEAK)
+    static int peak_enter_trace;
+    if ((++peak_enter_trace & 63) == 0)
+        ML_TRACE(2, "[ML] peak enter gd=%d lv=%d idle=%d bmp=%x mir=%x",
+                 get_global_draw(), lv, liveview_display_idle(),
+                 (unsigned)(uintptr_t)bvram, (unsigned)(uintptr_t)bvram_mirror);
+#endif
+
     #ifdef FEATURE_ZEBRA
     draw_zebras(Z);
     #endif
@@ -1750,12 +1850,44 @@ draw_zebra_and_focus( int Z, int F )
 
     if (F && focus_peaking)
     {
+#ifdef CONFIG_450D
+        uint32_t peak_t0 = get_ms_clock_value();
+        if (dirty_pixels_num && bvram != dirty_bvram)
+        {
+            /* Canon switched the real BMP buffer.  Do not restore offsets
+             * recorded from the previous buffer into the new image. */
+            dirty_pixels_num = 0;
+        }
+        dirty_bvram = bvram;
+#endif
         // clear previously written pixels
         if (unlikely(!dirty_pixels)) dirty_pixels = malloc(MAX_DIRTY_PIXELS * sizeof(int));
         if (unlikely(!dirty_pixels)) return -1;
         if (unlikely(!dirty_pixel_values)) dirty_pixel_values = malloc(MAX_DIRTY_PIXELS * sizeof(int));
         if (unlikely(!dirty_pixel_values)) return -1;
         int i;
+#ifdef CONFIG_450D
+        /* 4-bit VxWorks BMP: each byte holds two horizontal pixels and is
+         * shared by two logical rows (y and y+1).  Store one byte-pair per
+         * drawn block and restore only while both bytes are still ours. */
+        for (i = 0; i < dirty_pixels_num; i++)
+        {
+            uint8_t* bp = bvram + dirty_pixels[i];
+            uint8_t* mp = bvram_mirror + dirty_pixels[i];
+            uint8_t b0 = bp[0];
+            uint8_t b1 = bp[BMPPITCH];
+            uint8_t m0 = mp[0];
+            uint8_t m1 = mp[BMPPITCH];
+
+            if (likely(b0 == m0) && likely(b1 == m1))
+            {
+                uint8_t old0 = dirty_pixel_values[i] & 0xFF;
+                uint8_t old1 = (dirty_pixel_values[i] >> 8) & 0xFF;
+                bp[0] = mp[0] = old0;
+                bp[BMPPITCH] = mp[BMPPITCH] = old1;
+            }
+        }
+#else
         for (i = 0; i < dirty_pixels_num; i++)
         {
             #define B1 *(uint16_t*)(bvram + dirty_pixels[i])
@@ -1773,12 +1905,8 @@ draw_zebra_and_focus( int Z, int F )
             #undef M1
             #undef M2
         }
+#endif
         dirty_pixels_num = 0;
-        
-        struct vram_info *hd_vram = focus_peaking_lores ? get_yuv422_vram() : get_yuv422_hd_vram();
-        uint32_t hdvram = (uint32_t)hd_vram->vram;
-        if (focus_peaking_lores) hdvram = (uint32_t)CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR);
-        if (!hdvram) return 0;
         
         int off = get_y_skip_offset_for_overlays();
         int yStart = os.y0 + off + 8;
@@ -1786,10 +1914,21 @@ draw_zebra_and_focus( int Z, int F )
         int xStart = os.x0 + 8;
         int xEnd = os.x_max - 8;
         int n_over = 0;
+#ifdef CONFIG_450D
+        int max_e = 0;
+        int skipped = 0;
+#endif
+
+#ifndef CONFIG_450D
+        struct vram_info *hd_vram = focus_peaking_lores ? get_yuv422_vram() : get_yuv422_hd_vram();
+        uint32_t hdvram = (uint32_t)hd_vram->vram;
+        if (focus_peaking_lores) hdvram = (uint32_t)CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR);
+        if (!hdvram) return 0;
         
         const uint8_t* p8; // that's a moving pointer
         
         zebra_update_lut();
+#endif
 
         /** simple Laplacian filter
          *     -1
@@ -1803,16 +1942,73 @@ draw_zebra_and_focus( int Z, int F )
          */
 
         int n_total = 0;
+#ifdef CONFIG_450D
+        /* Sparse enough for the shared framebuffer: 1/16 of the pixels,
+         * instead of the upstream 1/6. */
+        const int peak_ystep = 4;
+        const int peak_xstep = 4;
+        const int peak_n_div = peak_ystep * peak_xstep;
+#else
+        const int peak_ystep = 3;
+        const int peak_xstep = 2;
+        const int peak_n_div = 6;
+#endif
         if (lv) // fast, realtime
         {
-            n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
-            for(int y = yStart; y < yEnd; y += 3)
+#ifdef CONFIG_450D
+            /* The YUV LV buffer addresses are not reliable on this port
+             * (both fixed frames produce a constant edge map).  Scan the
+             * 4-bit BMP that is actually on screen instead. */
+            /* ML's 16-colour VxWorks palette (set_ml_palette()) in luma. */
+            static const uint8_t peak_luma16[16] = {
+                0,   76, 150,  29, 179, 105, 226, 150,
+                0,    0,  28,  64, 127, 170, 212, 255
+            };
+            uint8_t luma_lut[16];
+            memcpy(luma_lut, peak_luma16, 16);
+
+            #define BMP4_PIX(b, x, y) \
+                (((b)[((x) >> 1) + ((y) >> 1) * BMPPITCH] >> (((x) & 1) ? 4 : 0)) & 0x0F)
+
+            const int bstep = peak_xstep;
+            n_total = ((yEnd - yStart) * (xEnd - xStart)) / (bstep * bstep);
+            for (int y = yStart + bstep; y < yEnd - bstep; y += bstep)
+            {
+                for (int x = xStart + bstep; x < xEnd - bstep; x += bstep)
+                {
+                    int boff = (x >> 1) + (y >> 1) * BMPPITCH;
+                    if (bvram_mirror[boff])
+                    {
+                        skipped++;   // ML overlay / peaking pixel
+                        continue;
+                    }
+
+                    int c = luma_lut[BMP4_PIX(bvram, x, y)];
+                    int l = luma_lut[BMP4_PIX(bvram, x - bstep, y)];
+                    int r = luma_lut[BMP4_PIX(bvram, x + bstep, y)];
+                    int u = luma_lut[BMP4_PIX(bvram, x, y - bstep)];
+                    int d = luma_lut[BMP4_PIX(bvram, x, y + bstep)];
+                    int e = ABS(4 * c - l - r - u - d) * 2;
+                    if (e > max_e) max_e = e;
+
+                    if (unlikely(e >= thr))
+                    {
+                        n_over++;
+                        if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break;
+                        focus_found_pixel(x, y, e, thr, bvram);
+                    }
+                }
+            }
+            #undef BMP4_PIX
+#else
+            n_total = ((yEnd - yStart) * (xEnd - xStart)) / peak_n_div;
+            for(int y = yStart; y < yEnd; y += peak_ystep)
             {
                 uint32_t hd_row = hdvram + (focus_peaking_lores ? BM2LV_R(y) : BM2HD_R(y));
                 
                 if (focus_peaking_lores) // use LV buffer
                 {
-                    for (int x = xStart; x < xEnd; x += 2)
+                    for (int x = xStart; x < xEnd; x += peak_xstep)
                     {
                         p8 = (uint8_t *)(hd_row + bm_hd_x_cache[x - BMP_W_MINUS]); // this was adjusted to hold LV offsets instead of HD
                          
@@ -1829,7 +2025,7 @@ draw_zebra_and_focus( int Z, int F )
                 }
                 else // hi-res, use HD buffer
                 {
-                    for (int x = xStart; x < xEnd; x += 2)
+                    for (int x = xStart; x < xEnd; x += peak_xstep)
                     {
                         p8 = (uint8_t *)(hd_row + bm_hd_x_cache[x - BMP_W_MINUS]);
                          
@@ -1845,7 +2041,9 @@ draw_zebra_and_focus( int Z, int F )
                     }
                 }
             }
+#endif
         }
+#ifndef CONFIG_450D
         else // playback - can be slower and more accurate
         {
             n_total = ((yEnd - yStart) * (xEnd - xStart));
@@ -1871,6 +2069,7 @@ draw_zebra_and_focus( int Z, int F )
                 }
             }
         }
+#endif
 
         //~ bmp_printf(FONT_LARGE, 10, 50, "%d ", thr);
         
@@ -1886,12 +2085,34 @@ draw_zebra_and_focus( int Z, int F )
         }
 
         thr_increment = COERCE(thr_increment, -5, 5);
+#ifdef CONFIG_450D
+        /* BMP-luma Laplacian on 4-bit data is smaller than the YUV one. */
+        int thr_min = 2;
+#else
         int thr_min = 15;
+#endif
         thr = COERCE(thr, thr_min, 255);
 
 
         thr_delta = thr - prev_thr;
         prev_thr = thr;
+
+#ifdef CONFIG_450D
+        peak_last_n_over = n_over;
+        peak_last_dirty = dirty_pixels_num;
+        peak_last_thr = thr;
+        peak_last_dt = get_ms_clock_value() - peak_t0;
+        static int peak_loop_trace;
+        if ((++peak_loop_trace & 15) == 0)
+            ML_TRACE(2, "[ML] peak dt=%dms n_over=%d dirty=%d thr=%d max_e=%d skip=%d "
+                        "b0=%x bm=%x y1=%x y2=%x jpg=%x lvsize=%d",
+                     peak_last_dt, n_over, dirty_pixels_num, thr, max_e, skipped,
+                     bvram ? bvram[0] : 0xFFFF,
+                     bvram ? bvram[(360 >> 1) + (240 >> 1) * BMPPITCH] : 0xFFFF,
+                     ((uint8_t*)UNCACHEABLE(YUV422_LV_BUFFER_1))[100000],
+                     ((uint8_t*)UNCACHEABLE(YUV422_LV_BUFFER_2))[100000],
+                     (unsigned)MEM(0x8308), (int)MEM(0x8304));
+#endif
 
         if (n_over > MAX_DIRTY_PIXELS)
             return thr_delta;
@@ -2048,6 +2269,11 @@ static MENU_UPDATE_FUNC(focus_peaking_display)
             focus_peaking_color == 7 ? "local" : "err",
             focus_peaking_grayscale ? ",Gray" : ""
         );
+#ifdef CONFIG_450D
+    MENU_SET_RINFO("P lv%d p%d g%d d%d n%d t%d",
+                   peak_last_lv, peak_last_lv_paused, peak_last_gd,
+                   peak_last_disp, peak_last_n_over, peak_last_dt);
+#endif
 }
 
 static void focus_peaking_adjust_thr(void* priv, int delta)
@@ -2811,7 +3037,14 @@ struct menu_entry zebra_menus[] = {
         .max = 1,
         .help = "Show which parts of the image are in focus.",
         .submenu_width = 650,
+#ifdef CONFIG_450D
+        /* The ML menu pauses LiveView, so both DEP_LIVEVIEW and
+         * DEP_GLOBAL_DRAW are false while the menu is open.  Keep the
+         * row enabled and let the draw loop decide whether it can run. */
+        .depends_on = 0,
+#else
         .depends_on = DEP_GLOBAL_DRAW,
+#endif
         .children =  (struct menu_entry[]) {
             {
                 .name = "Filter bias", 
@@ -3599,25 +3832,25 @@ int liveview_display_idle()
     extern uintptr_t new_LiveViewApp_handler;
     #endif
 
-    return
+    int r =
         LV_NON_PAUSED && 
         DISPLAY_IS_ON &&
         !menu_active_and_not_hidden() && 
         (// gui_menu_shown() || // force LiveView when menu is active, but hidden
             ( gui_state == GUISTATE_IDLE && 
-              (dialog->handler == (dialog_handler_t) &LiveViewApp_handler 
+              (dialog_get_handler(dialog) == (dialog_handler_t) &LiveViewApp_handler 
                   #if defined(CONFIG_LVAPP_HACK_RELOC)
-                  || dialog->handler == (dialog_handler_t) new_LiveViewApp_handler
+                  || dialog_get_handler(dialog) == (dialog_handler_t) new_LiveViewApp_handler
                   #endif
                   #if defined(CONFIG_5D3)
-                  || dialog->handler == (dialog_handler_t) &LiveViewLevelApp_handler
+                  || dialog_get_handler(dialog) == (dialog_handler_t) &LiveViewLevelApp_handler
                   #endif
                   #if defined(CONFIG_6D)
-                  || dialog->handler == (dialog_handler_t) &LiveViewWifiApp_handler
+                  || dialog_get_handler(dialog) == (dialog_handler_t) &LiveViewWifiApp_handler
                   #endif
                   //~ for this, check value of get_current_dialog_handler()
                   #if defined(CONFIG_DIGIC_V) && !defined(CONFIG_5D3)
-                  || dialog->handler == (dialog_handler_t) &LiveViewShutterApp_handler
+                  || dialog_get_handler(dialog) == (dialog_handler_t) &LiveViewShutterApp_handler
                   #endif
               ) &&
             CURRENT_GUI_MODE <= 3 && 
@@ -3627,6 +3860,24 @@ int liveview_display_idle()
             job_state_ready_to_take_pic() &&
             !mirror_down )
         );
+
+#ifdef CONFIG_450D
+    static uint32_t last_lv_idle_trace;
+    uint32_t now = get_ms_clock_value();
+    if (!r && now - last_lv_idle_trace > 2000)
+    {
+        last_lv_idle_trace = now;
+        ML_TRACE(2, "[ML] lv_idle=0 lv=%d p=%d on=%d menu=%d gui=%d mode=%d handler=%x exp=%x js=%d mirror=%d",
+                 (int)lv, (int)lv_paused, (int)DISPLAY_IS_ON,
+                 (int)menu_active_and_not_hidden(), (int)gui_state,
+                 (int)CURRENT_GUI_MODE,
+                 (unsigned)(uintptr_t)dialog_get_handler(dialog),
+                 (unsigned)(uintptr_t)&LiveViewApp_handler,
+                 (int)job_state_ready_to_take_pic(), (int)mirror_down);
+    }
+#endif
+
+    return r;
 }
 
 // when it's safe to draw zebras and other on-screen stuff
@@ -3894,7 +4145,27 @@ void _redraw_do()
 {
     extern int ml_started;
     if (!ml_started) return;
-    if (gui_menu_shown()) { menu_redraw(); return; }
+    if (gui_menu_shown())
+    {
+        /*
+         * Canon calls redraw() very often, and our own menu redraw causes
+         * further Canon display updates.  Posting a menu redraw for every
+         * one of those created a feedback loop: dm.log showed ~50 back-to-back
+         * 35 ms redraws (~1.8 s stall) after entering a submenu.  Throttle
+         * this path; menu_task still redraws every 500 ms and on every key.
+         */
+        static uint32_t last_menu_redraw = 0;
+        uint32_t now = get_ms_clock_value();
+        if (now - last_menu_redraw >= 200)
+        {
+            last_menu_redraw = now;
+            ML_TRACE(2, "[ML] _redraw_do: menu shown, posting menu_redraw (lv=%d gui=%d mode=%d fb=%d bmp=%d idle=%d)",
+                     lv, gui_state, CURRENT_GUI_MODE,
+                     canon_gui_front_buffer_disabled(), bmp_is_on(), bmp_is_drawing_to_idle());
+            menu_redraw();
+        }
+        return;
+    }
     
 BMP_LOCK (
 
@@ -3924,6 +4195,9 @@ BMP_LOCK (
         {
             // to redraw, we need access to front buffer
             int front_buffer_disabled = canon_gui_front_buffer_disabled();
+            ML_TRACE(2, "[ML] _redraw_do: dialog redraw lv=%d gui=%d mode=%d fb=%d bmp=%d idle=%d type=%s",
+                     lv, gui_state, CURRENT_GUI_MODE, front_buffer_disabled,
+                     bmp_is_on(), bmp_is_drawing_to_idle(), dialog->type);
             if (front_buffer_disabled)
             {
                 /* temporarily enable front buffer to allow the redraw */
@@ -3945,6 +4219,9 @@ BMP_LOCK (
         }
         else
         {
+            ML_TRACE(1, "[ML] _redraw_do: no DIALOG, clrscr (lv=%d gui=%d mode=%d fb=%d bmp=%d idle=%d)",
+                     lv, gui_state, CURRENT_GUI_MODE,
+                     canon_gui_front_buffer_disabled(), bmp_is_on(), bmp_is_drawing_to_idle());
             clrscr(); // out of luck, fallback
         }
     }
@@ -3964,6 +4241,12 @@ BMP_LOCK (
 
 void redraw()
 {
+    /*
+     * Canon rejects GUI_Control(MLEV_REDRAW) while its own menu is displayed
+     * ("GUI_Control_Post(-7)" in the DryOS log) and the GUI can freeze.
+     * Canon will redraw its menu itself; ML can refresh once it is idle.
+     */
+    if (gui_state == GUISTATE_MENUDISP) return;
     fake_simple_button(MLEV_REDRAW);
 }
 
@@ -4054,6 +4337,13 @@ livev_hipriority_task( void* unused )
         
         if (!zebra_should_run())
         {
+#if defined(CONFIG_450D) && defined(FEATURE_FOCUS_PEAK)
+            static int peak_gate_trace;
+            if ((++peak_gate_trace & 31) == 0)
+                ML_TRACE(2, "[ML] peak gate lv=%d p=%d disp=%d bmp=%d on=%d gd=%d idle=%d",
+                         lv, lv_paused, lv_disp_mode, bmp_is_on(), DISPLAY_IS_ON,
+                         get_global_draw(), liveview_display_idle());
+#endif
             while (clearscreen == 1 && (get_halfshutter_pressed() || dofpreview)) msleep(100);
             while (RECORDING_H264_STARTING) msleep(100);
             if (!zebra_should_run())
@@ -4068,6 +4358,14 @@ livev_hipriority_task( void* unused )
                 #endif
                 while (!zebra_should_run()) 
                 {
+#if defined(CONFIG_450D) && defined(FEATURE_FOCUS_PEAK)
+                    static int peak_wait_trace;
+                    if ((++peak_wait_trace & 31) == 0)
+                        ML_TRACE(2, "[ML] peak wait lv=%d p=%d disp=%d bmp=%d on=%d gd=%d idle=%d",
+                                 (int)lv, (int)lv_paused, (int)lv_disp_mode,
+                                 (int)bmp_is_on(), (int)DISPLAY_IS_ON,
+                                 (int)get_global_draw(), (int)liveview_display_idle());
+#endif
                     msleep(100);
                 }
                 vram_params_set_dirty();
@@ -4159,7 +4457,11 @@ livev_hipriority_task( void* unused )
                     if (lv)
                         draw_zebra_and_focus(
                             k % ((focus_peaking ? 5 : 3) * (RECORDING ? 5 : 1)) == 0, /* should redraw zebras? */
+#ifdef CONFIG_450D
+                            k % 10 == 1  /* focus peaking: ~100ms, not ~20ms */
+#else
                             k % 2 == 1  /* should redraw focus peaking? */
+#endif
                         ); 
                 )
             }
@@ -4617,6 +4919,16 @@ PROP_HANDLER(PROP_LV_ACTION)
     
     idle_globaldraw_disable = 0;
     if (buf[0] == 0) lv_paused = 0;
+
+#ifdef FEATURE_FOCUS_PEAK
+    /* Never carry peaking dirty-pixel offsets across an LV stop/playback
+     * transition: the BMP buffer and palette may change. */
+    if (buf[0] != 0)
+    {
+        dirty_pixels_num = 0;
+        dirty_bvram = 0;
+    }
+#endif
     
     #ifdef FEATURE_EXPO_OVERRIDE
     bv_auto_update();

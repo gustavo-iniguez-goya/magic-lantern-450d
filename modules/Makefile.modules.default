@@ -15,5 +15,16 @@ ML_MODULES_DYNAMIC ?= \
 	lua \
 	bench \
 	selftest \
-	adv_int \
 	edmac \
+	adv_int \
+	intprog \
+	bolt_det \
+	timelapse_video \
+	cinemagraph \
+	stacker \
+	lvstack \
+	lvfocus \
+	pano \
+	imgview \
+	mjplay \
+	ps_post

@@ -2,6 +2,15 @@
 #include "dryos.h"
 #include "edmac.h"
 
+/* The 450D is VxWorks: shamem_read() is a stub that returns 0
+ * (platform/450D.110/dummy.c), while the EDMAC registers are plain
+ * memory-mapped I/O. */
+#ifdef CONFIG_450D
+#define EDMAC_READ(addr) MEM(addr)
+#else
+#define EDMAC_READ(addr) shamem_read(addr)
+#endif
+
 #define WRITE(x) (x)
 #define READ(x)  (0x80000000 | (x))
 
@@ -164,7 +173,7 @@ uint32_t edmac_get_flags(uint32_t channel)
         return -1;
     }
 
-    return shamem_read(edmac_get_base(channel) + 0x04);
+    return EDMAC_READ(edmac_get_base(channel) + 0x04);
 }
 
 uint32_t edmac_get_address(uint32_t channel)
@@ -174,7 +183,7 @@ uint32_t edmac_get_address(uint32_t channel)
         return -1;
     }
 
-    return shamem_read(edmac_get_base(channel) + 0x08);
+    return EDMAC_READ(edmac_get_base(channel) + 0x08);
 }
 
 uint32_t edmac_get_pointer(uint32_t channel)
@@ -194,7 +203,7 @@ uint32_t edmac_get_length(uint32_t channel)
         return -1;
     }
 
-    return shamem_read(edmac_get_base(channel) + 0x10);
+    return EDMAC_READ(edmac_get_base(channel) + 0x10);
 }
 
 uint32_t edmac_get_connection(uint32_t channel, uint32_t direction)
@@ -230,7 +239,7 @@ uint32_t edmac_get_connection(uint32_t channel, uint32_t direction)
         for(uint32_t pos = 0; pos < NUM_EDMAC_CONNECTIONS; pos++)
         {
             addr = 0xC0F05020 + (4 * pos);
-            uint32_t dst = shamem_read(addr);
+            uint32_t dst = EDMAC_READ(addr);
             
             if(dst == dest_chan)
             {
@@ -265,7 +274,7 @@ uint32_t edmac_get_connection(uint32_t channel, uint32_t direction)
             addr = 0xC0F05200 + (4 * (pos & 0x0F));
         }
     }
-    return shamem_read(addr);
+    return EDMAC_READ(addr);
 }
 
 int edmac_fix_off1(int32_t off)
@@ -296,17 +305,17 @@ struct edmac_info edmac_get_info(uint32_t channel)
 {
     uint32_t base = edmac_get_base(channel);
     struct edmac_info info = {
-        .xa    = shamem_read(base + 0x14) & 0xFFFF,
-        .xb    = shamem_read(base + 0x10) & 0xFFFF,
-        .xn    = shamem_read(base + 0x0C) & 0xFFFF,
-        .ya    = shamem_read(base + 0x14) >> 16,
-        .yb    = shamem_read(base + 0x10) >> 16,
-        .yn    = shamem_read(base + 0x0C) >> 16,
-        .off1a = edmac_fix_off1(shamem_read(base + 0x20)),
-        .off1b = edmac_fix_off1(shamem_read(base + 0x18)),
-        .off2a = edmac_fix_off2(shamem_read(base + 0x24)),
-        .off2b = edmac_fix_off2(shamem_read(base + 0x1C)),
-        .off3  = edmac_fix_off2(shamem_read(base + 0x28)),
+        .xa    = EDMAC_READ(base + 0x14) & 0xFFFF,
+        .xb    = EDMAC_READ(base + 0x10) & 0xFFFF,
+        .xn    = EDMAC_READ(base + 0x0C) & 0xFFFF,
+        .ya    = EDMAC_READ(base + 0x14) >> 16,
+        .yb    = EDMAC_READ(base + 0x10) >> 16,
+        .yn    = EDMAC_READ(base + 0x0C) >> 16,
+        .off1a = edmac_fix_off1(EDMAC_READ(base + 0x20)),
+        .off1b = edmac_fix_off1(EDMAC_READ(base + 0x18)),
+        .off2a = edmac_fix_off2(EDMAC_READ(base + 0x24)),
+        .off2b = edmac_fix_off2(EDMAC_READ(base + 0x1C)),
+        .off3  = edmac_fix_off2(EDMAC_READ(base + 0x28)),
     };
     return info;
 }

@@ -181,6 +181,13 @@ typedef struct
     int valid;
     int enabled;
     int error;
+    /* Estimated cost of this module in the TCC relocate block, in bytes, read
+     * from the .mo ELF section headers at boot (see module_estimate_relocate).
+     * Used by the Modules menu to predict whether enabling it still fits. */
+    uint32_t relocate_est;
+    /* hash of the config payload last loaded/saved (see config.c) */
+    uint32_t config_hash;
+    int config_hash_valid;
 } module_entry_t;
 
 

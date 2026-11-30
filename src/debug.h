@@ -112,6 +112,25 @@ void debug_init_stuff( void );
 
 extern void debug_menu_init();
 
+/* True while Debug -> Show GUI evts is enabled; used by the 450D GUI task
+ * to trace raw events before ML handlers can consume them. */
+int gui_event_trace_enabled(void);
+
+/*
+ * Lightweight tracing that only emits messages while dm-spy is intercepting
+ * DebugMsg (Debug menu -> DebugMsg Log). This is deliberately independent of
+ * CONFIG_DEBUGMSG: enabling that option also enables the 8192-property debug
+ * handler in debug.c, which is far too heavy for normal use.
+ */
+#ifdef CONFIG_DEBUG_INTERCEPT
+int ml_trace_enabled(void);
+void ml_trace_log(int level, const char* fmt, ...);
+#define ML_TRACE(level, fmt, ...) \
+    do { if (ml_trace_enabled()) ml_trace_log(level, fmt, ## __VA_ARGS__); } while (0)
+#else
+#define ML_TRACE(level, fmt, ...) do { } while (0)
+#endif
+
 /* crash handling */
 void request_crash_log(int type);
 void request_core_dump();

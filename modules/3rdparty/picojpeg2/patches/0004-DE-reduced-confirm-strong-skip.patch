@@ -1,0 +1,674 @@
+diff --git a/modules/3rdparty/picojpeg2/picojpeg.c b/modules/3rdparty/picojpeg2/picojpeg.c
+index 2e1e3c2..58534a9 100644
+--- a/modules/3rdparty/picojpeg2/picojpeg.c
++++ b/modules/3rdparty/picojpeg2/picojpeg.c
+@@ -21,6 +21,7 @@ typedef unsigned short  uint16;
+ typedef signed char     int8;
+ typedef signed short    int16;
+ typedef unsigned int    uint32;
++typedef signed int      int32;
+ //------------------------------------------------------------------------------
+ #if PJPG_RIGHT_SHIFT_IS_ALWAYS_UNSIGNED
+ static int16 replicateSignBit16(int8 n)
+@@ -159,6 +160,11 @@ static uint8 gMCUBufB[256];
+ static int16 gQuant0[8*8];
+ static int16 gQuant1[8*8];
+ 
++// Unscaled quantization tables, kept only for the reduced 1/4 IDCT.  The
++// normal gQuant tables are multiplied by the Winograd scale factors in place.
++static int16 gRawQuant0[8*8];
++static int16 gRawQuant1[8*8];
++
+ // 6 bytes
+ static int16 gLastDC[3];
+ 
+@@ -687,9 +693,15 @@ static uint8 readDQTMarker(void)
+             temp = (temp << 8) + getBits1(8);
+ 
+          if (n)
+-            gQuant1[i] = (int16)temp;            
++         {
++            gQuant1[i] = (int16)temp;
++            gRawQuant1[i] = (int16)temp;
++         }
+          else
+-            gQuant0[i] = (int16)temp;            
++         {
++            gQuant0[i] = (int16)temp;
++            gRawQuant0[i] = (int16)temp;
++         }
+       }
+       
+       createWinogradQuant(n ? gQuant1 : gQuant0);
+@@ -2232,6 +2244,58 @@ static void transformBlockReduce(uint8 mcuBlock)
+    }
+ }
+ //------------------------------------------------------------------------------
++// Reduced 1/4-scale IDCT for the confirmation pass.  The output is 2x2 per
++// 8x8 block, computed from the DC and the first horizontal/vertical AC
++// coefficients.  This is a low-pass approximation, but it preserves the
++// local brightness structure the lightning confirmation needs and avoids the
++// full 8x8 IDCT.  It is luma-only: chroma blocks are skipped.
++static void transformBlockQuarter(uint8 mcuBlock)
++{
++   int32 f00, f01, f10, f11;
++   int bx, by, qw, qy, qx, x, y;
++   // 128 * cos(pi/16), 128 * cos(9*pi/16)
++   static const int32 c[2] = { 126, -25 };
++
++   if (gMCUOrg[mcuBlock] != 0)
++      return;
++
++   f00 = gCoeffBuf[0];
++   f01 = gCoeffBuf[1];
++   f10 = gCoeffBuf[8];
++   f11 = gCoeffBuf[9];
++
++   /* Keep the fixed-point products inside int32 even for malformed or
++    * unusually strong blocks.  Real coefficients are far smaller. */
++   if (f01 > 8191) f01 = 8191; else if (f01 < -8191) f01 = -8191;
++   if (f10 > 8191) f10 = 8191; else if (f10 < -8191) f10 = -8191;
++   if (f11 > 2047) f11 = 2047; else if (f11 < -2047) f11 = -2047;
++
++   bx = mcuBlock % (gMaxMCUXSize / 8);
++   by = mcuBlock / (gMaxMCUXSize / 8);
++   qw = (gMaxMCUXSize / 8) * 2;
++   qy = by * 2;
++   qx = bx * 2;
++
++   for (y = 0; y < 2; y++)
++   {
++      for (x = 0; x < 2; x++)
++      {
++         int32 v = 16 * f00;
++         v += (23 * (f01 * c[y] + f10 * c[x])) >> 7;
++         v += (32 * f11 * c[x] * c[y]) >> 14;
++
++         v = (v >> 7) + 128;
++
++         if (v < 0)
++            v = 0;
++         else if (v > 255)
++            v = 255;
++
++         gMCUBufR[(qy + y) * qw + qx + x] = (uint8)v;
++      }
++   }
++}
++//------------------------------------------------------------------------------
+ static uint8 decodeNextMCU(void)
+ {
+    uint8 status;
+@@ -2254,7 +2318,9 @@ static uint8 decodeNextMCU(void)
+       uint8 compQuant = gCompQuant[componentID];	
+       uint8 compDCTab = gCompDCTab[componentID];
+       uint8 numExtraBits, compACTab, k;
+-      const int16* pQ = compQuant ? gQuant1 : gQuant0;
++      const int16* pQ = (gReduce == 2)
++                      ? (compQuant ? gRawQuant1 : gRawQuant0)
++                      : (compQuant ? gQuant1 : gQuant0);
+       uint16 r, dc;
+ 
+       uint8 s = huffDecode(compDCTab ? &gHuffTab1 : &gHuffTab0, compDCTab ? gHuffVal1 : gHuffVal0);
+@@ -2272,8 +2338,8 @@ static uint8 decodeNextMCU(void)
+ 
+       compACTab = gCompACTab[componentID];
+ 
+-      int skip_chroma = gLumaOnly && !gReduce && (componentID != 0);
+-      if (gReduce || skip_chroma)
++      int skip_chroma = gLumaOnly && (componentID != 0) && (gReduce != 1);
++      if (gReduce == 1 || skip_chroma)
+       {
+          // Decode, but throw out the AC coefficients in reduce mode.
+          for (k = 1; k < 64; k++)
+@@ -2371,7 +2437,10 @@ static uint8 decodeNextMCU(void)
+          while (k < 64)
+             gCoeffBuf[ZAG[k++]] = 0;
+ 
+-         transformBlock(mcuBlock); 
++         if (gReduce == 2)
++            transformBlockQuarter(mcuBlock);
++         else
++            transformBlock(mcuBlock); 
+       }
+    }
+          
+diff --git a/modules/3rdparty/picojpeg2/picojpeg.h b/modules/3rdparty/picojpeg2/picojpeg.h
+index eb5046f..acaca8f 100644
+--- a/modules/3rdparty/picojpeg2/picojpeg.h
++++ b/modules/3rdparty/picojpeg2/picojpeg.h
+@@ -114,6 +114,10 @@ typedef unsigned char (*pjpeg_need_bytes_callback_t)(unsigned char* pBuf, unsign
+ // Initializes the decompressor. Returns 0 on success, or one of the above error codes on failure.
+ // pNeed_bytes_callback will be called to fill the decompressor's internal input buffer.
+ // If reduce is 1, only the first pixel of each block will be decoded. This mode is much faster because it skips the AC dequantization, IDCT and chroma upsampling of every image pixel.
++// If reduce is 2, a 1/4-scale luma-only image is produced: each 8x8 block
++// contributes a 2x2 pixel block computed from the DC and the first
++// horizontal/vertical AC coefficients.  m_pMCUBufR holds one raster
++// (m_MCUWidth/4) x (m_MCUHeight/4) MCU per decoded MCU; chroma is skipped.
+ // Not thread safe.
+ unsigned char pjpeg_decode_init(pjpeg_image_info_t *pInfo, pjpeg_need_bytes_callback_t pNeed_bytes_callback, void *pCallback_data, unsigned char reduce);
+ 
+diff --git a/modules/bolt_det/README.rst b/modules/bolt_det/README.rst
+index 61a0596..22428c7 100644
+--- a/modules/bolt_det/README.rst
++++ b/modules/bolt_det/README.rst
+@@ -34,16 +34,19 @@ The menu is under ``Shoot -> Lightning stills``:
+   roughly 534x356 luma on a 450D.  For a CR2 it decodes the embedded
+   2256x1504 JPEG preview at 1/8 scale.  It finds fainter bolts than the tiny
+   EXIF thumbnail, at the cost of slower card I/O and CPU.
+-* ``Confirm`` - ``OFF`` (default) or ``ON``.  Enabling it full-decodes each
+-  frame already flagged by the screening pass and verifies a residual or
+-  saturated cluster before copying.  This is slower, especially for many
+-  candidates.  With ``Source = Thumbnail`` confirmation uses the full-res
++* ``Confirm`` - ``OFF`` (default) or ``ON``.  Enabling it decodes each frame
++  already flagged by the screening pass at 1/4 luma scale and verifies a
++  residual or saturated cluster before copying.  This is slower than
++  screening, but 1/4-scale confirmation is cheap enough to handle 12 MP JPGs
++  without a CR2 sidecar; a matching CR2 preview is still preferred when
++  present.  With ``Source = Thumbnail`` confirmation uses the
+   saturated-cluster rule; with ``JPEG 1/8`` it compares against the 1/8
+-  temporal background.  A JPG with a matching CR2 is confirmed through the
+-  CR2's 2256x1504 preview.  Full-size 12 MP JPGs without a CR2 cannot be
+-  safely full-decoded on this port; confirmation is skipped for them and they
+-  are **not** counted as matches.  The log records
+-  ``potential candidate, but confirm skipped, large JPEG``.
++  temporal background.
++* ``Strong skip`` - ``OFF`` or ``ON`` (default ``ON``).  When the 1/8
++  screening cluster is saturated (a 16x16 block count of 255) and the
++  residual count is at least 4000, accept the frame without running
++  confirmation.  This is the fastest mode; validate it on a no-lightning
++  control sequence before relying on it.
+ * ``Sensitivity`` - detection threshold.  ``Low`` is the strictest setting
+   (fewest detections, fewest false positives).  ``Medium`` is the default.
+   ``High`` is more sensitive.  ``Faint`` uses a much lower residual threshold
+@@ -61,7 +64,7 @@ The menu is under ``Shoot -> Lightning stills``:
+ While a scan runs with the menu closed, progress is shown on the bottom status
+ strip (``BoltDet: scanning N/M``), followed by the result for a few seconds.
+ The Status row shows the same progress if the menu is open.  The blue info LED
+-blinks while the worker -- including full-resolution confirmation -- is active.
++blinks while the worker -- including 1/4-scale confirmation -- is active.
+ 
+ Counts and detection thresholds are starting points.  Enable ``Log`` and run
+ ``Scan now`` on real night/LE frames to check the metrics before relying on
+diff --git a/modules/bolt_det/bolt_det.c b/modules/bolt_det/bolt_det.c
+index c3696ab..095e9d0 100644
+--- a/modules/bolt_det/bolt_det.c
++++ b/modules/bolt_det/bolt_det.c
+@@ -14,7 +14,8 @@ CONFIG_INT("bolt.det.dest",        bolt_det_dest,        0);  /* 0 DCIM, 1 DCIM/
+ CONFIG_INT("bolt.det.save_raw",    bolt_det_save_raw,    1);
+ CONFIG_INT("bolt.det.log",         bolt_det_log,         0);
+ CONFIG_INT("bolt.det.source",      bolt_det_source,      0);  /* 0 thumb, 1 JPEG 1/8 */
+-CONFIG_INT("bolt.det.confirm",     bolt_det_confirm,     0);  /* full-res confirm */
++CONFIG_INT("bolt.det.confirm",     bolt_det_confirm,     0);  /* 1/4-scale confirm */
++CONFIG_INT("bolt.det.strong_skip", bolt_det_strong_skip, 1);  /* skip confirm on strong screening */
+ 
+ bolt_job_t bolt_job;
+ 
+@@ -706,4 +707,5 @@ MODULE_CONFIGS_START()
+     MODULE_CONFIG(bolt_det_log)
+     MODULE_CONFIG(bolt_det_source)
+     MODULE_CONFIG(bolt_det_confirm)
++    MODULE_CONFIG(bolt_det_strong_skip)
+ MODULE_CONFIGS_END()
+diff --git a/modules/bolt_det/bolt_det.h b/modules/bolt_det/bolt_det.h
+index 1221d54..125f8ef 100644
+--- a/modules/bolt_det/bolt_det.h
++++ b/modules/bolt_det/bolt_det.h
+@@ -37,7 +37,11 @@
+ #define BOLT_MAX_FULL_H         3000
+ #define BOLT_MAX_MCUS           262144
+ #define BOLT_CONFIRM_MAX_PIXELS (4 * 1024 * 1024)
++#define BOLT_CONFIRM_REDUCE     2   /* 1/4-scale luma confirmation */
++#define BOLT_CONFIRM_QUARTER_SCALE 16  /* pixel-count normalization for 1/4 */
+ #define BOLT_CONFIRM_TIMEOUT_MS (60 * 1000)
++#define BOLT_STRONG_RES_BLOCK   255
++#define BOLT_STRONG_RES_PIXELS  4000
+ #define BOLT_MAX_JPEG_BYTES     (32 * 1024 * 1024)
+ #define BOLT_JPEG_HEADER_SIZE   (96 * 1024)
+ #define BOLT_CR2_HEADER_SIZE    (1024 * 1024)
+@@ -111,6 +115,7 @@ extern int bolt_det_save_raw;
+ extern int bolt_det_log;
+ extern int bolt_det_source;
+ extern int bolt_det_confirm;
++extern int bolt_det_strong_skip;
+ 
+ /* shared state */
+ extern bolt_job_t bolt_job;
+diff --git a/modules/bolt_det/bolt_det_detect.c b/modules/bolt_det/bolt_det_detect.c
+index 44299ca..ae5361c 100644
+--- a/modules/bolt_det/bolt_det_detect.c
++++ b/modules/bolt_det/bolt_det_detect.c
+@@ -728,7 +728,7 @@ static int bolt_decode_image_thumbnail(const char* path, int is_raw,
+ }
+ 
+ /* ------------------------------------------------------------------------- */
+-/* whole-file decodes: JPEG 1/8 screening and full-res confirmation          */
++/* whole-file decodes: JPEG 1/8 screening and 1/4-scale confirmation        */
+ /* ------------------------------------------------------------------------- */
+ 
+ /* Read one complete JPEG for a deep/full decode.  The whole-file buffer is
+@@ -1010,20 +1010,24 @@ static const int bolt_min_res_pixels[4] = { 150, 60, 20, 20 };
+ static const int bolt_mean_delta[4]     = { 20, 12, 8, 4 };
+ static const int bolt_min_cluster[4]    = { 0, 0, 0, 8 };
+ 
+-/* Confirm a low-res candidate by streaming the full-resolution JPEG (or CR2
+- * preview) MCU by MCU.  No full-frame luma buffer is allocated: only one
+- * 16x16 block counter per grid cell, so peak memory stays close to the JPEG
+- * file buffer.  With JPEG 1/8 screening, each background sample is the
+- * average of an 8x8 block and maps directly onto the full-res pixels. */
++/* Confirm a low-res candidate by streaming the JPEG (or CR2 preview) MCU by
++ * MCU.  `reduce` selects full (0) or 1/4-scale luma (2).  No full-frame luma
++ * buffer is allocated: only one 16x16 block counter per full-res grid cell,
++ * so peak memory stays close to the JPEG file buffer.  With JPEG 1/8
++ * screening, each background sample is the average of an 8x8 block and maps
++ * directly onto the full-res or 1/4-scale pixels. */
+ static int bolt_confirm_frame(const char* path, int is_raw,
+                               const uint8_t* bg,
+                               int bg_w, int bg_h, int sens,
+-                              int seq, int total,
++                              int seq, int total, int reduce,
+                               bolt_confirm_metrics_t* m)
+ {
+     if (!path || !m)
+         return -1;
+ 
++    if (reduce != 0 && reduce != 2)
++        return -1;
++
+     memset(m, 0, sizeof(*m));
+ 
+     const uint8_t* jpeg = 0;
+@@ -1041,27 +1045,29 @@ static int bolt_confirm_frame(const char* path, int is_raw,
+ 
+     pjpeg_image_info_t info;
+     unsigned char status = pjpeg_decode_init(&info, bolt_jpeg_need_bytes,
+-                                             &src, 0);
++                                             &src, (unsigned char)reduce);
+     if (status)
+     {
+         fio_free(hold);
+         return -10 - status;
+     }
+ 
+-    int w = info.m_width;
+-    int h = info.m_height;
++    int full_w = info.m_width;
++    int full_h = info.m_height;
+ 
+-    if (w <= 0 || h <= 0 ||
+-        w > BOLT_MAX_FULL_W || h > BOLT_MAX_FULL_H)
++    if (full_w <= 0 || full_h <= 0 ||
++        full_w > BOLT_MAX_FULL_W || full_h > BOLT_MAX_FULL_H)
+     {
+         fio_free(hold);
+         return -2;
+     }
+ 
++    int quarter = (reduce == 2);
++
+     /* A 12 MP full JPEG takes too long and has triggered Canon error 99 on
+-     * this port.  Confirm CR2 previews or smaller stills only; for a large
+-     * JPG, prefer its CR2 preview sidecar instead. */
+-    if ((long)w * h > BOLT_CONFIRM_MAX_PIXELS)
++     * this port.  The 1/4-scale path is cheap enough to allow full-size
++     * JPEGs, including 12 MP stills without a CR2 sidecar. */
++    if (!quarter && (long)full_w * full_h > BOLT_CONFIRM_MAX_PIXELS)
+     {
+         fio_free(hold);
+         return -31;
+@@ -1084,8 +1090,10 @@ static int bolt_confirm_frame(const char* path, int is_raw,
+         return -3;
+     }
+ 
+-    int block_cols = (w + 15) / 16;
+-    int block_rows = (h + 15) / 16;
++    int w = quarter ? (full_w + 3) / 4 : full_w;
++    int h = quarter ? (full_h + 3) / 4 : full_h;
++    int block_cols = (full_w + 15) / 16;
++    int block_rows = (full_h + 15) / 16;
+     size_t nblocks = (size_t)block_cols * block_rows;
+ 
+     uint8_t* res_blocks = malloc(nblocks);
+@@ -1128,73 +1136,132 @@ static int bolt_confirm_frame(const char* path, int is_raw,
+ 
+             decoded_mcus++;
+ 
+-            for (int by = 0; by < blocks_y; by++)
++            if (quarter)
+             {
+-                for (int bx = 0; bx < blocks_x; bx++)
++                int qw = mcu_w / 4;
++                int qh = mcu_h / 4;
++
++                for (int qy = 0; qy < qh; qy++)
+                 {
+-                    int block = by * blocks_x + bx;
+-                    int off = (info.m_scanType == PJPG_YH1V2)
+-                            ? (block ? 128 : 0)
+-                            : block * 64;
++                    int gy = my * qh + qy;
++                    if (gy >= h)
++                        continue;
+ 
+-                    const uint8_t* R = info.m_pMCUBufR + off;
+-                    const uint8_t* G = info.m_pMCUBufG + off;
+-                    const uint8_t* B = info.m_pMCUBufB + off;
++                    int py = gy * 4;
++                    int bgy = use_bg
++                            ? (int)((long)py * bg_h / full_h) : 0;
++                    if (use_bg && bgy >= bg_h)
++                        bgy = bg_h - 1;
+ 
+-                    int gx = mx * mcu_w + bx * 8;
+-                    int gy = my * mcu_h + by * 8;
++                    for (int qx = 0; qx < qw; qx++)
++                    {
++                        int gx = mx * qw + qx;
++                        if (gx >= w)
++                            continue;
+ 
+-                    for (int y = 0; y < 8; y++)
++                        int px = gx * 4;
++                        int v = info.m_pMCUBufR[qy * qw + qx];
++
++                        if (v > m->max_luma)
++                            m->max_luma = v;
++
++                        int block_index = (py >> 4) * block_cols +
++                                          (px >> 4);
++
++                        if (v >= 250)
++                        {
++                            m->bright_count++;
++                            if (bright_blocks[block_index] < 255)
++                                bright_blocks[block_index]++;
++                        }
++
++                        if (use_bg)
++                        {
++                            int bgx = (int)((long)px * bg_w / full_w);
++                            if (bgx >= bg_w)
++                                bgx = bg_w - 1;
++
++                            int residual = v - (int)bg[bgy * bg_w + bgx];
++                            if (residual >= rel)
++                            {
++                                m->res_count++;
++                                if (res_blocks[block_index] < 255)
++                                    res_blocks[block_index]++;
++                            }
++                        }
++                    }
++                }
++            }
++            else
++            {
++                for (int by = 0; by < blocks_y; by++)
++                {
++                    for (int bx = 0; bx < blocks_x; bx++)
+                     {
+-                        int py = gy + y;
+-                        if (py >= h)
+-                            break;
++                        int block = by * blocks_x + bx;
++                        int off = (info.m_scanType == PJPG_YH1V2)
++                                ? (block ? 128 : 0)
++                                : block * 64;
+ 
+-                        int bgy = use_bg
+-                                ? (int)((long)py * bg_h / h) : 0;
+-                        if (use_bg && bgy >= bg_h)
+-                            bgy = bg_h - 1;
++                        const uint8_t* R = info.m_pMCUBufR + off;
++                        const uint8_t* G = info.m_pMCUBufG + off;
++                        const uint8_t* B = info.m_pMCUBufB + off;
+ 
+-                        for (int x = 0; x < 8; x++)
++                        int gx = mx * mcu_w + bx * 8;
++                        int gy = my * mcu_h + by * 8;
++
++                        for (int y = 0; y < 8; y++)
+                         {
+-                            int px = gx + x;
+-                            if (px >= w)
++                            int py = gy + y;
++                            if (py >= h)
+                                 break;
+ 
+-                            int idx = y * 8 + x;
+-                            int v;
++                            int bgy = use_bg
++                                    ? (int)((long)py * bg_h / full_h) : 0;
++                            if (use_bg && bgy >= bg_h)
++                                bgy = bg_h - 1;
+ 
+-                            if (info.m_comps == 1)
+-                                v = R[idx];
+-                            else
+-                                v = (77 * R[idx] + 150 * G[idx] +
+-                                     29 * B[idx]) >> 8;
++                            for (int x = 0; x < 8; x++)
++                            {
++                                int px = gx + x;
++                                if (px >= w)
++                                    break;
+ 
+-                            if (v > m->max_luma)
+-                                m->max_luma = v;
++                                int idx = y * 8 + x;
++                                int v;
+ 
+-                            int block_index = (py >> 4) * block_cols +
+-                                              (px >> 4);
++                                if (info.m_comps == 1)
++                                    v = R[idx];
++                                else
++                                    v = (77 * R[idx] + 150 * G[idx] +
++                                         29 * B[idx]) >> 8;
+ 
+-                            if (v >= 250)
+-                            {
+-                                m->bright_count++;
+-                                if (bright_blocks[block_index] < 255)
+-                                    bright_blocks[block_index]++;
+-                            }
++                                if (v > m->max_luma)
++                                    m->max_luma = v;
+ 
+-                            if (use_bg)
+-                            {
+-                                int bgx = (int)((long)px * bg_w / w);
+-                                if (bgx >= bg_w)
+-                                    bgx = bg_w - 1;
++                                int block_index = (py >> 4) * block_cols +
++                                                  (px >> 4);
+ 
+-                                int residual = v - (int)bg[bgy * bg_w + bgx];
+-                                if (residual >= rel)
++                                if (v >= 250)
+                                 {
+-                                    m->res_count++;
+-                                    if (res_blocks[block_index] < 255)
+-                                        res_blocks[block_index]++;
++                                    m->bright_count++;
++                                    if (bright_blocks[block_index] < 255)
++                                        bright_blocks[block_index]++;
++                                }
++
++                                if (use_bg)
++                                {
++                                    int bgx = (int)((long)px * bg_w / full_w);
++                                    if (bgx >= bg_w)
++                                        bgx = bg_w - 1;
++
++                                    int residual = v - (int)bg[bgy * bg_w + bgx];
++                                    if (residual >= rel)
++                                    {
++                                        m->res_count++;
++                                        if (res_blocks[block_index] < 255)
++                                            res_blocks[block_index]++;
++                                    }
+                                 }
+                             }
+                         }
+@@ -1259,22 +1326,25 @@ decode_done:
+ }
+ 
+ static int bolt_confirm_accept(const bolt_confirm_metrics_t* m, int sens,
+-                               int have_bg)
++                               int have_bg, int reduce)
+ {
+     if (!m)
+         return 0;
+ 
+     int min_pixels = bolt_min_res_pixels[sens];
+     int min_cluster = bolt_min_cluster[sens];
++    int scale = (reduce == 2) ? BOLT_CONFIRM_QUARTER_SCALE : 1;
++
+     if (min_cluster < 2)
+         min_cluster = 2;
+ 
+-    if (have_bg && m->res_count >= min_pixels &&
++    if (have_bg && (m->res_count * scale) >= min_pixels &&
+         m->max_res_block >= min_cluster)
+         return 1;
+ 
+     if (m->max_luma >= 250 &&
+-        m->bright_count >= 200 && m->max_bright_block >= 4)
++        (m->bright_count * scale) >= 200 &&
++        m->max_bright_block >= (reduce == 2 ? 1 : 4))
+         return 1;
+ 
+     return 0;
+@@ -1424,6 +1494,7 @@ int bolt_detect_run(bolt_job_t* job)
+     int rejected = 0;
+     int confirm_errors = 0;
+     int scored_upto = 0;
++    int strong_skipped = 0;
+     uint32_t run_started = get_ms_clock_value();
+     uint32_t confirm_ms = 0;
+ 
+@@ -1665,7 +1736,21 @@ int bolt_detect_run(bolt_job_t* job)
+                       bright, raw_count, norm_count, max_res_block,
+                       bg ? 1 : 0, mean_delta, flag);
+ 
+-            if (flag && bolt_det_confirm)
++            int strong = (max_res_block >= BOLT_STRONG_RES_BLOCK) &&
++                         (raw_count >= BOLT_STRONG_RES_PIXELS ||
++                          norm_count >= BOLT_STRONG_RES_PIXELS);
++
++            if (flag && bolt_det_confirm && bolt_det_strong_skip && strong)
++            {
++                strong_skipped++;
++                bolt_logf("%s: strong candidate, confirm skipped "
++                          "(resblk=%d raw=%d norm=%d)",
++                          job->frames[i].path, max_res_block,
++                          raw_count, norm_count);
++                BOLT_TRACE("strong confirm skip: %s",
++                           job->frames[i].path);
++            }
++            else if (flag && bolt_det_confirm)
+             {
+                 char confirm_msg[64];
+                 snprintf(confirm_msg, sizeof(confirm_msg),
+@@ -1677,9 +1762,8 @@ int bolt_detect_run(bolt_job_t* job)
+                 int have_bg = (source == BOLT_SOURCE_JPEG8) &&
+                               bg && valid >= 2;
+ 
+-                /* A 12 MP JPG full decode is too slow/unsafe here.  If a
+-                 * matching CR2 exists, confirm through its 2256x1504 JPEG
+-                 * preview instead. */
++                /* Prefer a CR2 preview when one exists: it is smaller and
++                 * faster than a 12 MP JPEG even at 1/4 scale. */
+                 char confirm_path[BOLT_MAX_PATH];
+                 int confirm_raw = job->frames[i].is_raw;
+                 snprintf(confirm_path, sizeof(confirm_path), "%s",
+@@ -1719,19 +1803,21 @@ int bolt_detect_run(bolt_job_t* job)
+                                             have_bg ? bg : 0,
+                                             have_bg ? ref_w : 0,
+                                             have_bg ? ref_h : 0,
+-                                            sens, i + 1, total, &cm);
++                                            sens, i + 1, total,
++                                            BOLT_CONFIRM_REDUCE, &cm);
+                 confirm_ms += get_ms_clock_value() - confirm_started;
+ 
+                 if (cr == 0)
+                 {
+-                    int accepted = bolt_confirm_accept(&cm, sens, have_bg);
++                    int accepted = bolt_confirm_accept(&cm, sens, have_bg,
++                                                       BOLT_CONFIRM_REDUCE);
+ 
+                     bolt_logf("%s: confirm max=%d res=%d bright=%d "
+-                              "resblk=%d brightblk=%d bg=%d ok=%d",
++                              "resblk=%d brightblk=%d bg=%d q=%d ok=%d",
+                               job->frames[i].path, cm.max_luma,
+                               cm.res_count, cm.bright_count,
+                               cm.max_res_block, cm.max_bright_block,
+-                              have_bg, accepted);
++                              have_bg, BOLT_CONFIRM_REDUCE, accepted);
+ 
+                     if (!accepted)
+                     {
+@@ -1741,15 +1827,14 @@ int bolt_detect_run(bolt_job_t* job)
+                 }
+                 else if (cr == -31)
+                 {
+-                    /* The screening pass may have found something, but a
+-                     * 12 MP JPG cannot be safely full-decoded on this port.
+-                     * Do not count an unverified frame as a match. */
++                    /* Full-res confirmation only: the 4 MP cap is disabled
++                     * on the 1/4-scale path. */
+                     flag = 0;
+                     rejected++;
+-                    BOLT_TRACE("confirm skipped (large JPEG): %s",
++                    BOLT_TRACE("confirm skipped (full-res cap): %s",
+                                job->frames[i].path);
+                     bolt_logf("%s: potential candidate, but confirm "
+-                              "skipped, large JPEG",
++                              "skipped, full-res cap",
+                               job->frames[i].path);
+                 }
+                 else
+@@ -1820,8 +1905,8 @@ int bolt_detect_run(bolt_job_t* job)
+     }
+ 
+     bolt_logf("detect done frames=%d found=%d rejected=%d "
+-              "confirm_errors=%d save_errors=%d cancel=%d",
+-              total, found, rejected, confirm_errors,
++              "confirm_errors=%d strong_skipped=%d save_errors=%d cancel=%d",
++              total, found, rejected, confirm_errors, strong_skipped,
+               bolt_save_errors, bolt_cancel);
+ 
+     /* The header/scratch buffers are only needed while decoding.  A later
+diff --git a/modules/bolt_det/bolt_det_menu.c b/modules/bolt_det/bolt_det_menu.c
+index 4561fde..c61b426 100644
+--- a/modules/bolt_det/bolt_det_menu.c
++++ b/modules/bolt_det/bolt_det_menu.c
+@@ -74,7 +74,7 @@ static MENU_UPDATE_FUNC(bolt_status_display)
+                          "Scan count is capped at %d frames.", BOLT_MAX_QUEUE);
+     else if (bolt_det_confirm && bolt_det_source == BOLT_SOURCE_THUMB)
+         MENU_SET_WARNING(MENU_WARN_INFO,
+-                         "Confirm uses full-res brightness with Thumbnail source.");
++                         "Confirm uses 1/4-scale luma with Thumbnail source.");
+ }
+ 
+ static struct menu_entry bolt_det_menu[] = {
+@@ -129,8 +129,16 @@ static struct menu_entry bolt_det_menu[] = {
+                 .priv = &bolt_det_confirm,
+                 .max = 1,
+                 .choices = CHOICES("OFF", "ON"),
+-                .help = "Full-res verify flagged frames.",
+-                .help2 = "Slower: full-decodes candidate JPEGs/previews.",
++                .help = "1/4-scale verify flagged frames.",
++                .help2 = "Slower: decodes candidates at 1/4 scale.",
++            },
++            {
++                .name = "Strong skip",
++                .priv = &bolt_det_strong_skip,
++                .max = 1,
++                .choices = CHOICES("OFF", "ON"),
++                .help = "Accept saturated clusters without confirmation.",
++                .help2 = "Faster; may increase false positives.",
+             },
+             {
+                 .name = "Sensitivity",

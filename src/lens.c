@@ -411,9 +411,16 @@ char* lens_format_shutter_reciprocal(int shutter_reciprocal_x1000, int digits)
         }
         else
         {
-            /* todo: compute how many digits should be after the decimal point? */
-            shutter_rounded = (shutter_rounded + 5) / 10;
-            snprintf(shutter, sizeof(shutter), SYM_1_SLASH"%s%d.%02d", FMT_FIXEDPOINT2(shutter_rounded));
+            /* print only the decimals that carry information: integral
+             * reciprocals (1/30) have none, and this branch works in
+             * hundredths after the division below */
+            int value = (shutter_rounded + 5) / 10;
+            if (value % 100 == 0)
+                snprintf(shutter, sizeof(shutter), SYM_1_SLASH"%d", value / 100);
+            else if (value % 10 == 0)
+                snprintf(shutter, sizeof(shutter), SYM_1_SLASH"%d.%d", value / 100, (value / 10) % 10);
+            else
+                snprintf(shutter, sizeof(shutter), SYM_1_SLASH"%s%d.%02d", FMT_FIXEDPOINT2(value));
         }
     }
     else if (shutter_reciprocal_x1000 > 3000)
@@ -601,7 +608,22 @@ lens_focus(
             if (wait)
             {
                 lv_focus_done = 0;
-                
+
+                #ifdef CONFIG_450D
+                /* The 450D does not deliver PROP_LV_FOCUS_DONE reliably for
+                 * remote lens-drive commands, and the generic property path
+                 * is intentionally disabled.  Send the LV lens-drive command
+                 * directly and use an open-loop settle delay instead. */
+                ML_TRACE(2, "[ML] 450D lens_focus cmd=%d step=%d/%d fd=%d",
+                         focus_cmd, i + 1, num_steps, lens_info.focus_dist);
+                prop_request_change_lens_drive_450d(focus_cmd);
+                msleep(MAX(50, extra_delay));
+                ML_TRACE(2, "[ML] 450D lens_focus after fd=%d",
+                         lens_info.focus_dist);
+                info_led_off();
+                if (lv_focus_error)
+                    break;
+                #else
                 /* request and wait for confirmation */
                 info_led_on();
                 prop_request_change_wait(PROP_LV_LENS_DRIVE_REMOTE, &focus_cmd, 4, 1000);
@@ -614,9 +636,16 @@ lens_focus(
                 {
                     msleep(extra_delay);
                 }
+                #endif
             }
             else
             {
+                #ifdef CONFIG_450D
+                prop_request_change_lens_drive_450d(focus_cmd);
+                msleep(MAX(10, extra_delay));
+                if (lv_focus_error)
+                    break;
+                #else
                 /* keep sending focus commands, but not more than 3
                  * from the last PROP_LV_FOCUS_DONE event
                  * this fixes some crashes that appear to be caused
@@ -634,6 +663,7 @@ lens_focus(
 
                 /* open-loop delay, without waiting for confirmation; at least 10ms */
                 msleep(MAX(10, extra_delay));
+                #endif
             }
         }
     }
@@ -649,19 +679,41 @@ lens_focus(
     return lv_focus_error ? 0 : 1;
 }
 
+/* defined here because lens_wait_readytotakepic() reports it when it times out */
+static int max_job_state = 0;
+
 void lens_wait_readytotakepic(int wait)
 {
+    uint32_t t0 = get_ms_clock_value();
     int i;
-    for (i = 0; i < wait * 20; i++)
+    int limit = wait * 20;
+    int cleaning = 0;
+    int bulb_wait = 0;
+    for (i = 0; i < limit; i++)
     {
         if (ml_shutdown_requested) return;
-        if (sensor_cleaning) { msleep(50); continue; }
-        if (shooting_mode == SHOOTMODE_M && lens_info.raw_shutter == 0) { msleep(50); continue; }
+        if (sensor_cleaning) { cleaning++; msleep(50); continue; }
+        if (shooting_mode == SHOOTMODE_M && lens_info.raw_shutter == 0) { bulb_wait++; msleep(50); continue; }
         if (job_state_ready_to_take_pic() && burst_count > 0 && ((icu_uilock & 0xFF) == 0)) break;
         msleep(50);
         if (NOT_RECORDING) info_led_on();
     }
     if (NOT_RECORDING) info_led_off();
+
+    uint32_t dt = get_ms_clock_value() - t0;
+    if (i >= limit)
+    {
+        /* This is the 64-second stall that can make intervalometer shots look
+         * like they never happen.  Report which condition was false. */
+        ML_TRACE(2, "[ML] lens_wait TIMEOUT wait=%ds js=%d maxjs=%d ready=%d burst=%d uil=%x lv=%d mode=%d cleaning=%d bulbw=%d",
+                 wait, lens_info.job_state, max_job_state, job_state_ready_to_take_pic(),
+                 burst_count, icu_uilock, lv, CURRENT_GUI_MODE, cleaning, bulb_wait);
+    }
+    else if (dt > 500)
+    {
+        ML_TRACE(3, "[ML] lens_wait slow %dms js=%d burst=%d uil=%x",
+                 (int)dt, lens_info.job_state, burst_count, icu_uilock);
+    }
 }
 
 static int mirror_locked = 0;
@@ -801,7 +853,16 @@ lens_take_picture(
     int should_af
 )
 {
-    if (ml_taking_pic) return -1;
+    uint32_t t0 = get_ms_clock_value();
+    int fn0 = get_shooting_card()->file_number;
+    ML_TRACE(2, "[ML] lens_take_picture enter wait=%d af=%d ml_taking=%d fn=%d js=%d burst=%d uil=%x lv=%d mode=%d drive=%d",
+             wait, should_af, ml_taking_pic, fn0, lens_info.job_state, burst_count,
+             icu_uilock, lv, CURRENT_GUI_MODE, drive_mode);
+    if (ml_taking_pic)
+    {
+        ML_TRACE(1, "[ML] lens_take_picture: ml_taking_pic already set, skipping");
+        return -1;
+    }
     ml_taking_pic = 1;
 
     if (should_af != AF_DONT_CHANGE) lens_setup_af(should_af);
@@ -816,6 +877,7 @@ lens_take_picture(
     goto end;
 #else
     int took_pic = mlu_lock_mirror_if_needed();
+    ML_TRACE(3, "[ML] lens_take_picture: mlu=%d took_pic=%d lv=%d", get_mlu(), took_pic, lv);
     if (took_pic) goto end;
 #endif
     
@@ -839,7 +901,9 @@ lens_take_picture(
     #elif defined(CONFIG_5DC)
     call("rssRelease");
     #elif defined(CONFIG_40D) || defined(CONFIG_450D)
+    ML_TRACE(2, "[ML] lens_take_picture: FA_Release fn_before=%d js=%d", get_shooting_card()->file_number, lens_info.job_state);
     call("FA_Release");
+    ML_TRACE(2, "[ML] lens_take_picture: FA_Release returned fn=%d js=%d", get_shooting_card()->file_number, lens_info.job_state);
     #else
     call("Release");
     #endif
@@ -860,6 +924,8 @@ end:
         //~ give_semaphore(lens_sem);
         if (should_af != AF_DONT_CHANGE) lens_cleanup_af();
         ml_taking_pic = 0;
+        ML_TRACE(2, "[ML] lens_take_picture exit (nowait) fn=%d t=%dms",
+                 get_shooting_card()->file_number, (int)(get_ms_clock_value() - t0));
         return 0;
     }
     else
@@ -873,6 +939,9 @@ end:
         //~ give_semaphore(lens_sem);
         if (should_af != AF_DONT_CHANGE) lens_cleanup_af();
         ml_taking_pic = 0;
+        ML_TRACE(2, "[ML] lens_take_picture exit fn=%d (was %d) js=%d t=%dms",
+                 get_shooting_card()->file_number, fn0, lens_info.job_state,
+                 (int)(get_ms_clock_value() - t0));
         return lens_info.job_state;
     }
 }
@@ -1155,6 +1224,19 @@ static void lensinfo_set_shutter(int raw)
     update_stuff();
 }
 
+/* Used by the ML menu when Canon refuses an exposure change while its
+ * piggybacked menu dialog is open: show the requested value now, and
+ * apply the real property when the menu closes. */
+void lensinfo_preview_iso(int raw)
+{
+    lensinfo_set_iso(raw);
+}
+
+void lensinfo_preview_shutter(int raw)
+{
+    lensinfo_set_shutter(raw);
+}
+
 static void lensinfo_set_aperture(int raw)
 {
     if (raw)
@@ -1171,6 +1253,13 @@ static void lensinfo_set_aperture(int raw)
     //~ BMP_LOCK( lens_info.aperture = (int)roundf(10.0 * sqrtf(powf(2.0, (raw-8.0)/8.0))); )
     update_stuff();
 }
+
+#ifdef CONFIG_450D
+void lensinfo_preview_aperture(int raw)
+{
+    lensinfo_set_aperture(raw);
+}
+#endif
 
 extern int bv_auto;
 
@@ -1336,8 +1425,9 @@ PROP_HANDLER( PROP_SHUTTER_AUTO )
     
     if (!CONTROL_BV)
     {
-        /* expo override turned off? */
-        /* todo: double-check if it's still needed */
+        /* Av/P/auto: PROP_SHUTTER is not updated, so mirror the automatic
+         * value here.  The >3 threshold ignores Canon's 1/2- and 1/3-stop
+         * rounding jitter. */
         if (ABS(buf[0] - lens_info.raw_shutter) > 3) 
             lensinfo_set_shutter(buf[0]);
     }
@@ -1425,9 +1515,56 @@ int lens_get_##param() \
 
 PROP_INT(PROP_WB_KELVIN_PH, wb_kelvin_ph);
 
+#ifdef CONFIG_450D
+/* 450D WB menu values: Auto 0, Daylight 1, Cloudy 2, Tungsten 3,
+ * White fluorescent 4, Flash 5, Custom 6, Shade 8.  7 is undefined and
+ * 9 is Kelvin, which the camera accepts at the property layer but does not
+ * expose in its WB menu (it breaks the WB button). */
+static int wb_mode_is_valid_450d(int mode)
+{
+    switch (mode)
+    {
+        case WB_AUTO:
+        case WB_SUNNY:
+        case WB_CLOUDY:
+        case WB_TUNGSTEN:
+        case WB_FLUORESCENT:
+        case WB_FLASH:
+        case WB_CUSTOM:
+        case WB_SHADE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+#endif
+
+void
+lens_set_wb_mode(int mode)
+{
+#ifdef CONFIG_450D
+    if (!wb_mode_is_valid_450d(mode))
+        mode = WB_CUSTOM;
+
+    int v = mode;
+    prop_request_change_450d(PROP_WB_MODE_LV, &v, 4);
+    prop_request_change_450d(PROP_WB_MODE_PH, &v, 4);
+#else
+    prop_request_change(PROP_WB_MODE_LV, &mode, 4);
+    prop_request_change(PROP_WB_MODE_PH, &mode, 4);
+#endif
+    msleep(20);
+}
+
 void
 lens_set_kelvin(int k)
 {
+#ifdef CONFIG_450D
+    /* The 450D has no Kelvin WB mode.  Select Custom instead; the camera's
+     * own white-object measurement fills the custom slot. */
+    (void)k;
+    lens_set_wb_mode(WB_CUSTOM);
+#else
     k = COERCE(k, KELVIN_MIN, KELVIN_MAX);
     int mode = WB_KELVIN;
 
@@ -1446,6 +1583,7 @@ lens_set_kelvin(int k)
     prop_request_change(PROP_WB_MODE_PH, &mode, 4);
     prop_request_change(PROP_WB_KELVIN_PH, &k, 4);
     msleep(20);
+#endif
 }
 
 void
@@ -1577,12 +1715,18 @@ PROP_HANDLER( PROP_LV_LENS )
  * 
  */
 
-static int max_job_state = 0;
+/* max_job_state is defined above lens_wait_readytotakepic() */
 
 int job_state_ready_to_take_pic()
 {
     if (max_job_state == 0) return 1;
     return (int)lens_info.job_state < max_job_state;
+}
+
+PROP_HANDLER( PROP_REMOTE_RELEASE )
+{
+    ML_TRACE(2, "[ML] prop remote release = %d (js=%d fn=%d)",
+             *(int*)buf, lens_info.job_state, get_shooting_card()->file_number);
 }
 
 PROP_HANDLER( PROP_LAST_JOB_STATE )
@@ -1592,6 +1736,8 @@ PROP_HANDLER( PROP_LAST_JOB_STATE )
     
     if (max_job_state == 0 && state != 0)
         max_job_state = state;
+
+    ML_TRACE(3, "[ML] job_state=%d maxjs=%d", state, max_job_state);
     
     if (max_job_state && (int)state == max_job_state)
     {
@@ -1611,10 +1757,18 @@ PROP_HANDLER(PROP_STROBO_AECOMP)
     lens_info.flash_ae = (int8_t) buf[0];
 }
 
+#ifdef CONFIG_450D
+static int prop_change_flash_ae_450d(int fae);
+#endif
+
 int lens_set_flash_ae(int fae)
 {
     fae = round_flash_expo_comp(fae);
+#ifdef CONFIG_450D
+    prop_change_flash_ae_450d(fae);
+#else
     prop_request_change_wait(PROP_STROBO_AECOMP, &fae, 4, 100);
+#endif
     return lens_info.flash_ae == fae;
 }
 
@@ -1686,9 +1840,15 @@ INIT_FUNC( "lens", lens_init );
 // picture style, contrast...
 // -------------------------------------------
 
+int picstyle_raw_len = 4;
+
 PROP_HANDLER(PROP_PICTURE_STYLE)
 {
-    const uint32_t raw = *(uint32_t *) buf;
+    uint32_t raw;
+    if (len >= 4) { raw = *(uint32_t *) buf; picstyle_raw_len = 4; }
+    else if (len >= 1) { raw = *(uint8_t *) buf; picstyle_raw_len = 1; }
+    else return;
+
     lens_info.raw_picstyle = raw;
     lens_info.picstyle = get_prop_picstyle_index(raw);
 }
@@ -1702,6 +1862,7 @@ int \
 lens_get_##param() \
 { \
     int i = lens_info.picstyle; \
+    if (i < 0 || i > NUM_PICSTYLES) i = 0; \
     if (!i) return -10; \
     return picstyle_settings[i].param; \
 } \
@@ -1710,7 +1871,9 @@ lens_get_##param() \
 int \
 lens_get_from_other_picstyle_##param(int picstyle_index) \
 { \
-    return picstyle_settings[picstyle_index].param; \
+    int i = picstyle_index; \
+    if (i < 0 || i > NUM_PICSTYLES) i = 0; \
+    return picstyle_settings[i].param; \
 } \
 
 // set contrast/saturation/etc in the current picture style (change is permanent!)
@@ -1720,7 +1883,7 @@ lens_set_##param(int value) \
 { \
     if (value < lo || value > hi) return; \
     int i = lens_info.picstyle; \
-    if (!i) return; \
+    if (i <= 0 || i > NUM_PICSTYLES) return; \
     picstyle_settings[i].param = value; \
     prop_request_change(PROP_PICSTYLE_SETTINGS(i), &picstyle_settings[i], 24); \
 } \
@@ -1759,6 +1922,10 @@ void SW2(int v, int wait)
 
 /** exposure primitives (the "clean" way, via properties) */
 
+#ifdef CONFIG_450D
+static int prop_change_aperture_450d(unsigned aperture);
+#endif
+
 static int prop_set_rawaperture(unsigned aperture)
 {
     // Canon likes only numbers in 1/3 or 1/2-stop increments
@@ -1771,7 +1938,11 @@ static int prop_set_rawaperture(unsigned aperture)
 
     lens_wait_readytotakepic(64);
     aperture = COERCE(aperture, lens_info.raw_aperture_min, lens_info.raw_aperture_max);
+#ifdef CONFIG_450D
+    prop_change_aperture_450d(aperture);
+#else
     prop_request_change_wait(PROP_APERTURE, &aperture, 4, 200);
+#endif
     return lens_info.raw_aperture == aperture;
 }
 
@@ -1799,6 +1970,490 @@ static int prop_set_rawaperture_approx(unsigned new_av)
     return 0;
 }
 
+#ifdef CONFIG_450D
+/* Canon 450D Tv list, 1/4000 ... 30" (1/3-stop steps).  The raw spacing is
+ * not uniform (e.g. 1/80=106, 1/60=104, 13"=26, 25"=18), so use an explicit
+ * table instead of a modulo rule. */
+static const uint8_t canon_450d_shutter_raw[] = {
+    152, 149, 146, 144, 141, 138, 136, 133, 130, 128,
+    125, 122, 120, 117, 114, 112, 109, 106, 104, 101,
+     98,  96,  93,  90,  88,  85,  82,  80,  77,  74,
+     72,  69,  66,  64,  61,  58,  56,  53,  50,  48,
+     45,  42,  40,  37,  34,  32,  29,  26,  24,  21,
+     18,  16
+};
+
+int is_450d_known_shutter(int raw)
+{
+    for (unsigned i = 0; i < COUNT(canon_450d_shutter_raw); i++)
+        if (canon_450d_shutter_raw[i] == raw)
+            return 1;
+    return 0;
+}
+
+int round_450d_shutter(int raw)
+{
+    if (raw <= canon_450d_shutter_raw[COUNT(canon_450d_shutter_raw) - 1])
+        return canon_450d_shutter_raw[COUNT(canon_450d_shutter_raw) - 1];
+    if (raw >= canon_450d_shutter_raw[0])
+        return canon_450d_shutter_raw[0];
+
+    int best = canon_450d_shutter_raw[0];
+    int bestd = ABS(best - raw);
+    for (unsigned i = 1; i < COUNT(canon_450d_shutter_raw); i++)
+    {
+        int d = ABS((int)canon_450d_shutter_raw[i] - raw);
+        if (d < bestd)
+        {
+            best = canon_450d_shutter_raw[i];
+            bestd = d;
+        }
+    }
+    return best;
+}
+
+/* Canon 450D ISO list.  The GUI's IsoDataToString switch table at
+ * 0xFF8D35CC (ROM1) lists these 1/3-stop raw values.  ISO 50 (64) and
+ * ISO 3200 (112) are present in that table but are not accepted as manual
+ * ISO by the 450D MPU; both writes read back as 0 (Auto). */
+static const uint8_t canon_450d_iso_raw[] = {
+    72, 75, 77, 80, 83, 85, 88, 91, 93, 96, 99, 101, 104
+};
+
+int lens_450d_iso_raw_count(void)
+{
+    return COUNT(canon_450d_iso_raw);
+}
+
+int lens_450d_iso_raw_at(int index)
+{
+    if (index < 0 || index >= COUNT(canon_450d_iso_raw))
+        return -1;
+    return canon_450d_iso_raw[index];
+}
+
+int is_450d_known_iso(int raw)
+{
+    for (unsigned i = 0; i < COUNT(canon_450d_iso_raw); i++)
+        if (canon_450d_iso_raw[i] == raw)
+            return 1;
+    return 0;
+}
+
+int round_450d_iso(int raw)
+{
+    if (raw <= canon_450d_iso_raw[0])
+        return canon_450d_iso_raw[0];
+    if (raw >= canon_450d_iso_raw[COUNT(canon_450d_iso_raw) - 1])
+        return canon_450d_iso_raw[COUNT(canon_450d_iso_raw) - 1];
+
+    int best = canon_450d_iso_raw[0];
+    int bestd = ABS(best - raw);
+    for (unsigned i = 1; i < COUNT(canon_450d_iso_raw); i++)
+    {
+        int d = ABS((int)canon_450d_iso_raw[i] - raw);
+        if (d < bestd)
+        {
+            best = canon_450d_iso_raw[i];
+            bestd = d;
+        }
+    }
+    return best;
+}
+
+int is_450d_iso_value(int iso)
+{
+    for (unsigned i = 0; i < COUNT(canon_450d_iso_raw); i++)
+        if (raw2iso(canon_450d_iso_raw[i]) == iso)
+            return 1;
+    return 0;
+}
+
+/* Display ISO -> raw ISO.  Picks the nearest entry in the 450D accepted list
+ * using the core raw->display mapping.  ISO 50/3200 are not in the list. */
+int lens_iso_value_to_raw(int iso)
+{
+    if (iso <= 0)
+        return 0;       /* Auto */
+
+    int best = canon_450d_iso_raw[0];
+    int bestd = 100000;
+    for (unsigned i = 0; i < COUNT(canon_450d_iso_raw); i++)
+    {
+        int v = raw2iso(canon_450d_iso_raw[i]);
+        int d = v - iso;
+        if (d < 0)
+            d = -d;
+        if (d < bestd)
+        {
+            bestd = d;
+            best = canon_450d_iso_raw[i];
+        }
+    }
+    return best;
+}
+
+extern void _prop_request_change(unsigned property, const void *addr,
+                                 unsigned len);
+extern int prop_get_value(unsigned property, void **addr, size_t *len);
+
+#ifdef CONFIG_450D
+/* Read the selected raw ISO directly from PROP_ISO.  lens_info.raw_iso is not
+ * reliable in LiveView: the PROP_ISO handler only mirrors it when CONTROL_BV
+ * is clear, and Canon's LV AE often owns that field.
+ * Returns the raw ISO, 0 for Auto ISO, or -1 if the property is unreadable. */
+int lens_get_raw_iso_450d(void)
+{
+    void *p = 0;
+    size_t len = 0;
+    uint32_t v = 0;
+
+    if (prop_get_value(PROP_ISO, &p, &len) == 0 && p && len >= 1 && len <= 4)
+    {
+        memcpy(&v, p, len);
+        return (int)v;
+    }
+
+    /* property read failed: use the cached fixed/override value, if any */
+    return lens_info.raw_iso ? (int)lens_info.raw_iso : -1;
+}
+#endif
+
+static int prop_change_shutter_450d(unsigned shutter)
+{
+    _prop_request_change(PROP_SHUTTER, &shutter, 4);
+
+    for (int i = 0; i < 30; i++)
+    {
+        if (lens_info.raw_shutter == shutter)
+            return 1;
+        msleep(10);
+    }
+
+    return lens_info.raw_shutter == shutter;
+}
+
+#ifdef CONFIG_450D
+int lens_set_bulb_shutter_450d(void)
+{
+    lens_wait_readytotakepic(64);
+
+    int shutter = SHUTTER_BULB;
+    prop_change_shutter_450d(shutter);
+    return lens_info.raw_shutter == SHUTTER_BULB;
+}
+
+void lens_bulb_start_450d(void)
+{
+    uint32_t v = 1;
+    _prop_request_change(PROP_REMOTE_BULB_RELEASE_START, &v, 4);
+}
+
+void lens_bulb_end_450d(void)
+{
+    uint32_t v = 1;
+    _prop_request_change(PROP_REMOTE_BULB_RELEASE_END, &v, 4);
+}
+
+int lens_bulb_time_450d(void)
+{
+    void *p = 0;
+    size_t len = 0;
+
+    if (prop_get_value(0x80030025, &p, &len) != 0 || !p || len == 0 || len > 4)
+        return -1;
+
+    uint32_t v = 0;
+    memcpy(&v, p, len);
+    return (int)v;
+}
+#endif
+
+static int prop_change_iso_450d(unsigned iso)
+{
+    _prop_request_change(PROP_ISO, &iso, 4);
+
+    for (int i = 0; i < 30; i++)
+    {
+        if (lens_info.raw_iso == iso)
+            return 1;
+        msleep(10);
+    }
+
+    return lens_info.raw_iso == iso;
+}
+
+static int prop_change_aperture_450d(unsigned aperture)
+{
+    _prop_request_change(PROP_APERTURE, &aperture, 4);
+
+    for (int i = 0; i < 50; i++)
+    {
+        if (lens_info.raw_aperture == aperture)
+            return 1;
+        msleep(10);
+    }
+
+    return lens_info.raw_aperture == aperture;
+}
+
+static int prop_change_ae_450d(int ae)
+{
+    _prop_request_change(PROP_AE, &ae, 4);
+
+    for (int i = 0; i < 30; i++)
+    {
+        if (lens_info.ae == ae)
+            return 1;
+        msleep(10);
+    }
+
+    return lens_info.ae == ae;
+}
+
+static int prop_change_flash_ae_450d(int fae)
+{
+    _prop_request_change(PROP_STROBO_AECOMP, &fae, 4);
+
+    for (int i = 0; i < 30; i++)
+    {
+        if (lens_info.flash_ae == fae)
+            return 1;
+        msleep(10);
+    }
+
+    return lens_info.flash_ae == fae;
+}
+
+/* PROP_PICTURE_STYLE is a runtime 0x8000xxxx property (the one Canon's menu
+ * shows).  The old code used prop_request_change(), which is compiled out on
+ * this port, so the write never reached Canon. */
+int lens_set_rawpicstyle(unsigned raw)
+{
+    void *p = 0;
+    size_t len = 0;
+    size_t wlen = 4;
+
+    if (prop_get_value(PROP_PICTURE_STYLE, &p, &len) == 0 && len >= 1 && len <= 4)
+        wlen = len;
+
+    if (!prop_request_change_450d(PROP_PICTURE_STYLE, &raw, wlen))
+        return 0;
+
+    for (int i = 0; i < 40; i++)
+    {
+        if (lens_info.raw_picstyle == (raw & 0xFF))
+            return 1;
+        msleep(10);
+    }
+
+    return lens_info.raw_picstyle == (raw & 0xFF);
+}
+
+/* Read/write one of the three quality properties by index (0=2f, 1=30,
+ * 2=31).  Used by tl_video to save and restore the user's original values. */
+int lens_get_quality_prop_450d(int index, uint32_t *raw, size_t *len)
+{
+    static const unsigned props[3] =
+    {
+        PROP_PIC_QUALITY, PROP_PIC_QUALITY2, PROP_PIC_QUALITY3
+    };
+
+    if (index < 0 || index > 2 || !raw || !len)
+        return 0;
+
+    void *p = 0;
+    size_t l = 0;
+    if (prop_get_value(props[index], &p, &l) != 0 || !p || l < 1 || l > 4)
+        return 0;
+
+    uint32_t v = 0;
+    memcpy(&v, p, l);
+    *raw = v;
+    *len = l;
+    return 1;
+}
+
+int lens_set_quality_prop_450d(int index, uint32_t raw)
+{
+    static const unsigned props[3] =
+    {
+        PROP_PIC_QUALITY, PROP_PIC_QUALITY2, PROP_PIC_QUALITY3
+    };
+
+    if (index < 0 || index > 2)
+        return 0;
+
+    void *p = 0;
+    size_t len = 0;
+    if (prop_get_value(props[index], &p, &len) != 0 || !p || len < 1 || len > 4)
+        return 0;
+
+    if (!prop_request_change_450d(props[index], &raw, len))
+        return 0;
+
+    for (int i = 0; i < 40; i++)
+    {
+        void *q = 0;
+        size_t qlen = 0;
+
+        if (prop_get_value(props[index], &q, &qlen) == 0 &&
+            q && qlen >= 1 && qlen <= 4)
+        {
+            uint32_t v = 0;
+            memcpy(&v, q, qlen);
+            if (v == raw)
+                return 1;
+        }
+        msleep(10);
+    }
+
+    return 0;
+}
+
+/* Picture quality on the 450D is split across three runtime properties
+ * (0x8000002f/30/31).  Writing only PROP_PIC_QUALITY changes its readback but
+ * does not change the real capture; all three must be written. */
+int lens_set_rawpicquality(unsigned raw)
+{
+    static const unsigned props[3] =
+    {
+        PROP_PIC_QUALITY, PROP_PIC_QUALITY2, PROP_PIC_QUALITY3
+    };
+
+    int wrote[3] = { 0, 0, 0 };
+    int sent = 0;
+
+    for (int i = 0; i < 3; i++)
+    {
+        void *p = 0;
+        size_t len = 0;
+        size_t wlen = 4;
+
+        if (prop_get_value(props[i], &p, &len) != 0 || !p || len < 1 || len > 4)
+            continue;
+
+        wlen = len;
+
+        if (!prop_request_change_450d(props[i], &raw, wlen))
+            continue;
+
+        wrote[i] = 1;
+        sent++;
+    }
+
+    if (!sent)
+        return 0;
+
+    for (int i = 0; i < 3; i++)
+    {
+        if (!wrote[i])
+            continue;
+
+        int ok = 0;
+        for (int j = 0; j < 40; j++)
+        {
+            void *p = 0;
+            size_t len = 0;
+
+            if (prop_get_value(props[i], &p, &len) == 0 &&
+                p && len >= 1 && len <= 4)
+            {
+                uint32_t v = 0;
+                memcpy(&v, p, len);
+                if (v == raw)
+                {
+                    ok = 1;
+                    break;
+                }
+            }
+            msleep(10);
+        }
+
+        if (!ok)
+            return 0;
+    }
+
+    return 1;
+}
+
+/* Change only the JPEG size field (bits 8-11) in all three quality
+ * properties.  Other bits, including RAW/RAW+JPEG flags, are preserved.
+ * size: 0 = L, 1 = M, 2 = S. */
+int lens_set_jpeg_size_450d(int size)
+{
+    static const unsigned props[3] =
+    {
+        PROP_PIC_QUALITY, PROP_PIC_QUALITY2, PROP_PIC_QUALITY3
+    };
+
+    if (size < 0 || size > 2)
+        return 0;
+
+    int wrote[3] = { 0, 0, 0 };
+    uint32_t targets[3] = { 0, 0, 0 };
+    int sent = 0;
+
+    for (int i = 0; i < 3; i++)
+    {
+        void *p = 0;
+        size_t len = 0;
+
+        if (prop_get_value(props[i], &p, &len) != 0 || !p || len < 1 || len > 4)
+            continue;
+
+        uint32_t v = 0;
+        memcpy(&v, p, len);
+
+        uint32_t jpegtype = (v >> 24) & 0xF;
+        if (jpegtype != 2 && jpegtype != 3)
+            continue;   /* RAW only: there is no JPEG size to set */
+
+        uint32_t target = (v & ~0xF00u) | ((uint32_t)size << 8);
+        if (!prop_request_change_450d(props[i], &target, len))
+            continue;
+
+        wrote[i] = 1;
+        targets[i] = target;
+        sent++;
+    }
+
+    if (!sent)
+        return 0;
+
+    for (int i = 0; i < 3; i++)
+    {
+        if (!wrote[i])
+            continue;
+
+        int ok = 0;
+        for (int j = 0; j < 40; j++)
+        {
+            void *p = 0;
+            size_t len = 0;
+
+            if (prop_get_value(props[i], &p, &len) == 0 &&
+                p && len >= 1 && len <= 4)
+            {
+                uint32_t v = 0;
+                memcpy(&v, p, len);
+                if (v == targets[i])
+                {
+                    ok = 1;
+                    break;
+                }
+            }
+            msleep(10);
+        }
+
+        if (!ok)
+            return 0;
+    }
+
+    return 1;
+}
+#endif
+
 static int prop_set_rawshutter(unsigned shutter)
 {
     // Canon likes numbers in 1/3 or 1/2-stop increments
@@ -1811,18 +2466,32 @@ static int prop_set_rawshutter(unsigned shutter)
     
     if (shutter < 16) return 0;
     if (shutter > FASTEST_SHUTTER_SPEED_RAW) return 0;
-    
+
+#ifdef CONFIG_450D
+    shutter = round_450d_shutter(shutter);
+#endif
+
     lens_wait_readytotakepic(64);
 
     int s0 = shutter;
+#ifdef CONFIG_450D
+    prop_change_shutter_450d(shutter);
+#else
     prop_request_change_wait( PROP_SHUTTER, &shutter, 4, 100);
+#endif
     
     if (lens_info.raw_shutter != s0 && !(CONTROL_BV && lv))
     {
         /* no confirmation? try set shutter 2 stops away from final value, and back */
         int sx = shutter > 128 ? shutter - 16 : shutter + 16;
+#ifdef CONFIG_450D
+        sx = round_450d_shutter(sx);
+        prop_change_shutter_450d(sx);
+        prop_change_shutter_450d(shutter);
+#else
         prop_request_change_wait( PROP_SHUTTER, &sx, 4, 100);
         prop_request_change_wait( PROP_SHUTTER, &shutter, 4, 100);
+#endif
     }
     
     return lens_info.raw_shutter == s0;
@@ -1832,6 +2501,10 @@ static int prop_set_rawshutter_approx(unsigned shutter)
 {
     lens_wait_readytotakepic(64);
     shutter = COERCE(shutter, 16, FASTEST_SHUTTER_SPEED_RAW); // 30s ... 1/8000 or 1/4000
+
+#ifdef CONFIG_450D
+    shutter = round_450d_shutter(shutter);
+#endif
     
     /* Some cameras accept any shutter speeds in 1/8 EV increments (in the valid range),
      * while others only accepts the following values modulo 8: 0,3,4,5.
@@ -1839,7 +2512,11 @@ static int prop_set_rawshutter_approx(unsigned shutter)
      * 
      * Let's first see what Canon firmware gives us.
      */
+#ifdef CONFIG_450D
+    prop_change_shutter_450d(shutter);
+#else
     prop_request_change_wait( PROP_SHUTTER, &shutter, 4, 100);
+#endif
     int delta = (int)lens_info.raw_shutter - (int)shutter;
     
     if (ABS(delta) == 2)
@@ -1847,7 +2524,12 @@ static int prop_set_rawshutter_approx(unsigned shutter)
         /* if we get a rounding error of 2, try altering the shutter speed by one;
          * it will most likely get it right this time */
         shutter -= SGN(delta);
+#ifdef CONFIG_450D
+        shutter = round_450d_shutter(shutter);
+        prop_change_shutter_450d(shutter);
+#else
         prop_request_change_wait( PROP_SHUTTER, &shutter, 4, 100);
+#endif
         delta = (int)lens_info.raw_shutter - (int)shutter;
     }
     
@@ -1857,13 +2539,44 @@ static int prop_set_rawshutter_approx(unsigned shutter)
 static int prop_set_rawiso(unsigned iso)
 {
     lens_wait_readytotakepic(64);
+#ifdef CONFIG_450D
+    /* The 450D MPU accepts only the Canon 1/3-stop list from 100 to 1600.
+     * Snap anything else to the nearest valid value; never send 50/3200
+     * because those fall back to Auto (0). */
+    if (iso)
+        iso = round_450d_iso(iso);
+    prop_change_iso_450d(iso);
+#else
     if (iso) iso = COERCE(iso, MIN_ISO, MAX_ISO); // ISO 100-25600
     prop_request_change_wait( PROP_ISO, &iso, 4, 100);
+#endif
     return lens_info.raw_iso == iso;
 }
 
 static int prop_set_rawiso_approx(unsigned iso)
 {
+#ifdef CONFIG_450D
+    if (!iso)
+        return prop_set_rawiso(0);
+
+    /* first try the nearest valid 450D value */
+    int target = round_450d_iso(iso);
+    if (prop_set_rawiso(target))
+        return 1;
+
+    /* then try nearby raw values; prop_set_rawiso() rounds them to the
+     * Canon 1/3-stop table. */
+    for (int d = 1; d < 4; d++)
+    {
+        if (prop_set_rawiso(target + d))
+            return 1;
+
+        if (prop_set_rawiso(target - d))
+            return 1;
+    }
+
+    return 0;
+#else
     /* first try to set it exactly */
     if (prop_set_rawiso(iso))
         return 1;
@@ -1882,6 +2595,7 @@ static int prop_set_rawiso_approx(unsigned iso)
     }
     
     return 0;
+#endif
 }
 
 /** Exposure primitives (the "dirty" way, via BV control, bypasses protections) */
@@ -2136,7 +2850,11 @@ int lens_set_rawshutter( int shutter )
 int lens_set_ae( int ae )
 {
     ae = round_expo_comp(ae);
+#ifdef CONFIG_450D
+    prop_change_ae_450d(ae);
+#else
     prop_request_change_wait( PROP_AE, &ae, 4, 100);
+#endif
     return lens_info.ae == ae;
 }
 
@@ -2151,14 +2869,22 @@ void lens_set_drivemode( int dm )
 
 void lens_set_wbs_gm(int value)
 {
-    value = COERCE(value, -9, 9);
+    value = COERCE(value, WB_SHIFT_MIN, WB_SHIFT_MAX);
+#ifdef CONFIG_450D
+    prop_request_change_450d(PROP_WBS_GM, &value, 4);
+#else
     prop_request_change(PROP_WBS_GM, &value, 4);
+#endif
 }
 
 void lens_set_wbs_ba(int value)
 {
-    value = COERCE(value, -9, 9);
+    value = COERCE(value, WB_SHIFT_MIN, WB_SHIFT_MAX);
+#ifdef CONFIG_450D
+    prop_request_change_450d(PROP_WBS_BA, &value, 4);
+#else
     prop_request_change(PROP_WBS_BA, &value, 4);
+#endif
 }
 
 // Functions to change camera settings during bracketing
@@ -2212,8 +2938,10 @@ int hdr_set_rawiso(int iso)
 /* returns 0 on failure, -1 if it reached exposure limits, 1 otherwise */
 int hdr_set_rawshutter(int shutter)
 {
-    /* fixme: check why 13 and not 16 */
-    int in_range = shutter < FASTEST_SHUTTER_SPEED_RAW && shutter > 13;
+    /* SHUTTER_30s is the slowest value in the Canon Tv tables; slower
+     * requests are clamped by prop_set_rawshutter_approx(), so report them
+     * as an exposure limit instead of claiming success. */
+    int in_range = shutter < FASTEST_SHUTTER_SPEED_RAW && shutter >= SHUTTER_30s;
     int ok = hdr_set_something((int(*)(int))prop_set_rawshutter_approx, shutter);
     return ok ? (in_range ? 1 : -1) : 0;
 }

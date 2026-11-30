@@ -1,0 +1,19 @@
+PST1
+name=CineStill 800T
+code=800T
+curve=8,66,128,196,255
+gains=258,252,276
+saturation=285
+vibrance=38
+split_balance=128
+split_shadow=-6,-2,10
+split_highlight=8,4,-6
+sharpness=2
+sharp_threshold=4
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0
+wb_mode=9
+wb_kelvin=3200
+wb_gm=0
+wb_ba=0

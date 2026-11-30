@@ -222,20 +222,28 @@ int ml_unregister_cbr(const char* event, cbr_func cbr) {
     struct cbr_node * current = record->first;
     struct cbr_node * prev = NULL;
     while(current != NULL) {
+        struct cbr_node * next = current->next;
         if(current->cbr == cbr) {
             if(prev == NULL)
             {
-                record->first = current->next;
-                //TODO: Possibile optimization: remove record if current->next is NULL
+                record->first = next;
             } else {
-                prev->next = current->next;
+                prev->next = next;
             }
             current->cbr = NULL;
             current->next = NULL;
             count++;
+        } else {
+            prev = current;
         }
-        prev = current;
-        current = current->next;
+        current = next;
+    }
+
+    /* Release the record so the slot can be reused; an empty record left
+     * behind would keep matching find_record() forever. */
+    if (record->first == NULL)
+    {
+        record->name[0] = '\0';
     }
     retval = 0;
 end:

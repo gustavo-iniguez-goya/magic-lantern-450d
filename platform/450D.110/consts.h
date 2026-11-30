@@ -5,6 +5,13 @@
 #define CARD_DRIVE "B:/"
 #define CARD_LED_ADDRESS 0xC02200E0 // http://magiclantern.wikia.com/wiki/Led_addresses
 
+/* Largest TCC relocate block that still leaves shoot_malloc room for boot-time
+ * temp buffers.  Measured (PITFALLS 15.8a): 11 modules / 1,365,296 B booted and
+ * completed every config load; 12 modules / 1,417,040 B stalled on the second.
+ * Used by the Modules menu to refuse enabling a module that would exceed it;
+ * "module.max_kb" overrides it at runtime, 0 disables the check. */
+#define MODULE_RELOCATE_MAX_KB 1350
+
 #define LEDBLUE     *(volatile int*)0xC02200E8
 #define LEDRED      *(volatile int*)0xC02200E0
 #define LEDON   0x46
@@ -90,13 +97,18 @@
 // Next, in SetGUIRequestMode, look at what code calls NotifyGUIEvent(7, something)
 // #define GUIMODE_ML_MENU (RECORDING ? 0 : lv ? 49 : 2)
 // #define GUIMODE_ML_MENU (RECORDING ? 0 : lv ? 28 : 2)
+// Mode 2 is ignored while LiveView is running, so keep the LV-specific
+// Canon menu mode.  The ML menu pauses LV first so Canon stops refreshing.
 #define GUIMODE_ML_MENU (lv ? 28 : 2)
-// outside LiveView, Canon menu is a good choice
+// (mode 0 hides the ML menu completely on this port; keep 2)
 
 
     // position for displaying clock outside LV
     #define DISPLAY_CLOCK_POS_X 435
     #define DISPLAY_CLOCK_POS_Y 452
+
+    // 20 px readable font for the intervalometer bottom strip (term20)
+    #define FONT_SMALL_MED FONT_MONO_20
 
     #define MENU_DISP_ISO_POS_X 500
     #define MENU_DISP_ISO_POS_Y 27

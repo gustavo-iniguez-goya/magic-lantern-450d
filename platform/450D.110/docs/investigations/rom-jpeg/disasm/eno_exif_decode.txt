@@ -1,0 +1,84 @@
+
+/home/$HOME/work/ROM1.BIN:     file format binary
+
+
+Disassembly of section .data:
+
+ffbac31c <.data+0x3ac31c>:
+ffbac31c:	e92d40f0 	push	{r4, r5, r6, r7, lr}
+ffbac320:	e1a07001 	mov	r7, r1
+ffbac324:	e24dd030 	sub	sp, sp, #48	; 0x30
+ffbac328:	eb000358 	bl	0xffbad090
+ffbac32c:	e2504000 	subs	r4, r0, #0
+ffbac330:	03a00127 	moveq	r0, #-1073741815	; 0xc0000009
+ffbac334:	0a000042 	beq	0xffbac444
+ffbac338:	e28d100c 	add	r1, sp, #12
+ffbac33c:	e28d2008 	add	r2, sp, #8
+ffbac340:	eb0002e2 	bl	0xffbaced0
+ffbac344:	e3500000 	cmp	r0, #0
+ffbac348:	1a00003d 	bne	0xffbac444
+ffbac34c:	e1a00004 	mov	r0, r4
+ffbac350:	e28d1004 	add	r1, sp, #4
+ffbac354:	eb000301 	bl	0xffbacf60
+ffbac358:	e3500000 	cmp	r0, #0
+ffbac35c:	1a000038 	bne	0xffbac444
+ffbac360:	e1a00004 	mov	r0, r4
+ffbac364:	e1a0100d 	mov	r1, sp
+ffbac368:	eb000316 	bl	0xffbacfc8
+ffbac36c:	e3500000 	cmp	r0, #0
+ffbac370:	1a000033 	bne	0xffbac444
+ffbac374:	e3570000 	cmp	r7, #0
+ffbac378:	0a00000b 	beq	0xffbac3ac
+ffbac37c:	e59d600c 	ldr	r6, [sp, #12]
+ffbac380:	e35600a0 	cmp	r6, #160	; 0xa0
+ffbac384:	1a000008 	bne	0xffbac3ac
+ffbac388:	e59d5008 	ldr	r5, [sp, #8]
+ffbac38c:	e3550078 	cmp	r5, #120	; 0x78
+ffbac390:	1a000005 	bne	0xffbac3ac
+ffbac394:	e59dc004 	ldr	ip, [sp, #4]
+ffbac398:	e35c0003 	cmp	ip, #3
+ffbac39c:	1a000002 	bne	0xffbac3ac
+ffbac3a0:	e59de000 	ldr	lr, [sp]
+ffbac3a4:	e35e0008 	cmp	lr, #8
+ffbac3a8:	0a000002 	beq	0xffbac3b8
+ffbac3ac:	e3a00f42 	mov	r0, #264	; 0x108
+ffbac3b0:	e2800107 	add	r0, r0, #-1073741823	; 0xc0000001
+ffbac3b4:	ea000022 	b	0xffbac444
+ffbac3b8:	e1a0218c 	lsl	r2, ip, #3
+ffbac3bc:	e3a03e1e 	mov	r3, #480	; 0x1e0
+ffbac3c0:	e1a00004 	mov	r0, r4
+ffbac3c4:	e28d1010 	add	r1, sp, #16
+ffbac3c8:	e58d5014 	str	r5, [sp, #20]
+ffbac3cc:	e58d6010 	str	r6, [sp, #16]
+ffbac3d0:	e58de024 	str	lr, [sp, #36]	; 0x24
+ffbac3d4:	e58d201c 	str	r2, [sp, #28]
+ffbac3d8:	e58d3018 	str	r3, [sp, #24]
+ffbac3dc:	e58d7028 	str	r7, [sp, #40]	; 0x28
+ffbac3e0:	e58dc020 	str	ip, [sp, #32]
+ffbac3e4:	eb000134 	bl	0xffbac8bc
+ffbac3e8:	e2505000 	subs	r5, r0, #0
+ffbac3ec:	1a000014 	bne	0xffbac444
+ffbac3f0:	e59d100c 	ldr	r1, [sp, #12]
+ffbac3f4:	e59d3008 	ldr	r3, [sp, #8]
+ffbac3f8:	e0000193 	mul	r0, r3, r1
+ffbac3fc:	e59d2004 	ldr	r2, [sp, #4]
+ffbac400:	e00e0092 	mul	lr, r2, r0
+ffbac404:	e155000e 	cmp	r5, lr
+ffbac408:	e1a0c005 	mov	ip, r5
+ffbac40c:	aa00000b 	bge	0xffbac440
+ffbac410:	e3a04002 	mov	r4, #2
+ffbac414:	e59d2028 	ldr	r2, [sp, #40]	; 0x28
+ffbac418:	e082300c 	add	r3, r2, ip
+ffbac41c:	e7d31004 	ldrb	r1, [r3, r4]
+ffbac420:	e7d2000c 	ldrb	r0, [r2, ip]
+ffbac424:	e7c2100c 	strb	r1, [r2, ip]
+ffbac428:	e59d3028 	ldr	r3, [sp, #40]	; 0x28
+ffbac42c:	e083300c 	add	r3, r3, ip
+ffbac430:	e28cc003 	add	ip, ip, #3
+ffbac434:	e15c000e 	cmp	ip, lr
+ffbac438:	e7c30004 	strb	r0, [r3, r4]
+ffbac43c:	bafffff4 	blt	0xffbac414
+ffbac440:	e1a00005 	mov	r0, r5
+ffbac444:	e28dd030 	add	sp, sp, #48	; 0x30
+ffbac448:	e8bd80f0 	pop	{r4, r5, r6, r7, pc}
+ffbac44c:	e1a0f00e 	mov	pc, lr

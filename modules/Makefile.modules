@@ -8,6 +8,10 @@ include $(TOP_DIR)/Makefile.setup
 PLATFORM_INC=$(TOP_DIR)/platform/450D.110
 CFLAGS += -DMODULE -DMODULE_NAME=$(MODULE_NAME) -DCONFIG_MAGICLANTERN $(MODULE_CFLAGS) -I.
 
+ifeq ($(ML_JPEG_DECODER),rom)
+CFLAGS += -DFEATURE_ROM_JPEG_DECODER
+endif
+
 MODULE_SRC    = $(MODULE_NAME).c
 MODULE_OUTPUT = $(MODULE_NAME).mo
 MODULE_SYM    = $(MODULE_NAME).sym
@@ -15,6 +19,19 @@ MODULE_DEP    = $(MODULE_NAME).dep
 MODULE_DEPS   = $(MODULE_NAME).d
 
 MODULE_STRINGS   = module_strings.h
+
+# Mode-dependent compile: record ML_JPEG_DECODER so switching it recompiles
+# objects instead of linking stale ones (e.g. rom objects into a pico build).
+JPEG_DECODER_STAMP = jpegdec.stamp
+
+$(JPEG_DECODER_STAMP): FORCE
+	@[ -f $@ ] && [ "$$(cat $@)" = "$(ML_JPEG_DECODER)" ] || echo "$(ML_JPEG_DECODER)" > $@
+
+$(MODULE_OBJS): $(JPEG_DECODER_STAMP)
+
+# Prefer Markdown documentation when present; keep README.rst support for
+# existing modules.
+README_SRC = $(if $(wildcard README.md),README.md,$(if $(wildcard README.rst),README.rst,README.rst))
 
 HGDIFF_OBJS = hgdiff.tmp
 
@@ -35,9 +52,9 @@ delete_if_failed:
 -include $(MODULE_DEPS)
 
 clean::
-	$(call rm_files, $(MODULE_OBJS) $(MODULE_OUTPUT) $(MODULE_SYM) $(MODULE_DEP) $(MODULE_STRINGS) $(HGDIFF_OBJS) *.o *.d *.dep *.sym hgstamp)
+	$(call rm_files, $(MODULE_OBJS) $(MODULE_OUTPUT) $(MODULE_SYM) $(MODULE_DEP) $(MODULE_STRINGS) $(HGDIFF_OBJS) $(JPEG_DECODER_STAMP) *.o *.d *.dep *.sym hgstamp)
 
-module_strings.h: README.rst hgstamp
+module_strings.h: $(README_SRC) hgstamp
 	$(call build,README, $(PYTHON) ../readme2modulestrings.py > $@)
 
 README.rst:

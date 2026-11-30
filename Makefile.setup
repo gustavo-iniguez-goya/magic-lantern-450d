@@ -64,6 +64,7 @@ CFLAGS +=\
 	-ffast-math \
 	-fsingle-precision-constant \
 	-fno-builtin-printf \
+	-fcommon \
 	-std=gnu99 \
 	-Winline \
 	-I$(PLATFORM_INC) \

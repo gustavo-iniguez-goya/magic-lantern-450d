@@ -256,6 +256,9 @@
 
 #define PROP_WBS_GM 0x80000010 // signed 8-bit, len=4
 #define PROP_WBS_BA 0x80000011 // idem
+#define WB_SHIFT_MIN (-9)
+#define WB_SHIFT_MAX (9)
+#define WB_SHIFT_COUNT (WB_SHIFT_MAX - WB_SHIFT_MIN + 1)
 
 #define PROP_CUSTOM_WB 0x2020000 // len=52, contains multipliers at 0x20 [B?], 0x24 [G], 0x26 [R?] as int16, 1024=1
 #define PROP_METERING_MODE      0x80000002
@@ -561,6 +564,19 @@ prop_register_slave(
 
 // prop
 void prop_request_change( unsigned property, const void* addr, size_t len );
+
+#ifdef CONFIG_450D
+/* Narrow 450D exception: the LiveView lens-drive property is a transient
+ * lens command, not a persistent camera setting.  The generic
+ * prop_request_change() remains disabled on this port. */
+void prop_request_change_lens_drive_450d(int value);
+
+/* Direct write for reviewed 450D code.  Refuses a len mismatch when Canon
+ * has already reported the property length.  Do not use it for persistent
+ * 0x020xxxxx settings.  Returns 1 when the request was handed to Canon. */
+int prop_request_change_450d(unsigned property, const void *addr, size_t len);
+#endif
+
 /** Get the current value of a property.
  *
  * int* data = 0;

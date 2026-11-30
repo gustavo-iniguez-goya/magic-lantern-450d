@@ -13,4 +13,12 @@ ML_PICSTYLE_AUTO = n
 ML_SRC_EXTRA_OBJS = \
 	init.o \
 	dummy.o \
-	dm-spy.o
+	dm-spy.o \
+	fio-names.o \
+	interval_bar.o \
+	jpeg-rom.o
+
+# Optional native JPEG decoder (ML_JPEG_DECODER=rom).
+ifeq ($(ML_JPEG_DECODER),rom)
+ML_SRC_EXTRA_OBJS += jpeg-rom-decode.o
+endif

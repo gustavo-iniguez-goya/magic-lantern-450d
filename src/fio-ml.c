@@ -416,6 +416,8 @@ int FIO_RenameFile(char* src, char* dst)
 {
     // FIO_RenameFile not known, or doesn't work
     // emulate it by copy + erase (poor man's rename :P )
+    // 450D: CONFIG_FIO_RENAMEFILE_WORKS is not defined; this path is slower
+    // and writes the card twice, but is correct.
     return FIO_MoveFile(src, dst);
 }
 #endif
@@ -465,6 +467,14 @@ FILE* _FIO_CreateFile(const char* filename );
 /* this one returns 0 on error, just like in plain C */
 static FILE* _FIO_CreateFileEx(const char* name)
 {
+#ifdef CONFIG_FIO_PATH_LIMITS_450D
+    if (!fio_path_is_valid(name))
+    {
+        DryosDebugMsg(0, 3, "[FIO] 450D path limit (20 per component, 254 total): %s", name);
+        return 0;
+    }
+#endif
+
     // first assume the path is alright
     _FIO_RemoveFile(name);
     FILE* f = _FIO_CreateFile(name);
@@ -517,6 +527,46 @@ FILE* FIO_CreateFileOrAppend(const char* name)
         FIO_SeekSkipFile(f,0,SEEK_END);
     }
     return f;
+}
+
+/* rewrite a small existing file in place */
+int FIO_RewriteFile(const char* name, const void* data, uint32_t size)
+{
+    FILE* f = FIO_OpenFile(name, O_RDWR);
+    if (f)
+    {
+        int64_t end = FIO_SeekSkipFile(f, 0, SEEK_END);
+        uint32_t old_size = (end > 0) ? (uint32_t) end : 0;
+
+        int ok = 0;
+        if (end >= 0 && FIO_SeekSkipFile(f, 0, SEEK_SET) >= 0 &&
+            FIO_WriteFile(f, data, size) == (int) size)
+        {
+            ok = 1;
+            if (size < old_size)
+            {
+                char pad[64];
+                memset(pad, '\n', sizeof(pad));
+                uint32_t left = old_size - size;
+                while (left)
+                {
+                    uint32_t n = MIN(left, sizeof(pad));
+                    if (FIO_WriteFile(f, pad, n) != (int) n) { ok = 0; break; }
+                    left -= n;
+                }
+            }
+        }
+
+        FIO_CloseFile(f);
+        if (ok) return size;
+    }
+
+    /* fallback: delete + create (slower, but always correct) */
+    f = FIO_CreateFile(name);
+    if (!f) return -1;
+    int w = FIO_WriteFile(f, data, size);
+    FIO_CloseFile(f);
+    return w;
 }
 
 int FIO_CopyFile(char *src,char *dst)
@@ -621,6 +671,77 @@ void dump_seg(void* start, uint32_t size, char* filename)
     DEBUG();
 }
 
+/*
+ * Safe dump for arbitrary RAM/flash buffers.
+ *
+ * FIO_WriteFile() gives the buffer to the card/DMA layer, which does not cope
+ * with a raw cacheable RAM pointer (it produced a zero-byte file for the RAM
+ * dump).  Copy through a DMA-capable bounce buffer in small pieces, clean the
+ * cache before each write, and check the result.
+ *
+ * The chunk size deliberately matches the TCM dump (4 KB fio_malloc buffer),
+ * which is known to work on this port.
+ *
+ * Returns 0 on success, nonzero on failure.
+ */
+static int dump_buf_dma_ex(const void* data, uint32_t size, const char* filename, int quiet)
+{
+    /* make sure we replace any old/partial file left by an earlier attempt */
+    FIO_RemoveFile((char*) filename);
+
+    FILE* f = FIO_CreateFile((char*) filename);
+    if (!f) return -1;
+
+    static uint8_t static_bounce[0x1000];
+    const uint32_t chunk = 0x1000;
+
+    void* bounce = fio_malloc(chunk);
+    int bounce_is_static = 0;
+    if (!bounce)
+    {
+        bounce = static_bounce;
+        bounce_is_static = 1;
+    }
+
+    int err = 0;
+    uint32_t done = 0;
+    while (done < size)
+    {
+        uint32_t n = size - done;
+        if (n > chunk) n = chunk;
+
+        memcpy(bounce, (const uint8_t*) data + done, n);
+        clean_d_cache();
+
+        if (FIO_WriteFile(f, bounce, n) != (int) n)
+        {
+            err = -1;
+            break;
+        }
+        done += n;
+
+        if (!quiet && ((done % (1024 * 1024)) == 0 || done == size))
+        {
+            bmp_printf(FONT_MED, 0, 80, "%s %d%%", filename,
+                       (int) ((done * 100ull) / size));
+        }
+    }
+
+    FIO_CloseFile(f);
+    if (!bounce_is_static) fio_free(bounce);
+    return err;
+}
+
+int dump_buf_dma(const void* data, uint32_t size, const char* filename)
+{
+    return dump_buf_dma_ex(data, size, filename, 0);
+}
+
+int dump_buf_dma_quiet(const void* data, uint32_t size, const char* filename)
+{
+    return dump_buf_dma_ex(data, size, filename, 1);
+}
+
 void dump_big_seg(int k, char* filename)
 {
     DEBUG();
@@ -664,7 +785,24 @@ uint8_t* read_entire_file(const char * filename, int* buf_size)
 
     DEBUG("File '%s' size %d bytes", filename, size);
 
-    uint8_t * buf = fio_malloc( size + 1);
+    /* FIO/DMA can write a whole sector past the data (a 24-byte file overflowed
+     * a 24-byte allocation once), so always leave a full sector of slack.
+     *
+     * Size tiers matter on this port because they select the allocator:
+     *   < 4 KB   -> AllocateMemory.  This keeps boot-time reads (module configs,
+     *               help pages, fonts) out of the shoot pool, which on a large
+     *               module set is already filled by the TCC relocate block.
+     *               4 KB is still >= 8 sectors, so the DMA overrun is safe.
+     *   4-64 KB  -> 64 KB minimum so the block reaches shoot_malloc (medium
+     *               files do not fit the tight AllocateMemory pool).
+     *   >= 64 KB -> exact size. */
+    uint32_t alloc = size + 512;
+    if (alloc < 4096)
+        alloc = 4096;
+    else if (alloc < 64 * 1024)
+        alloc = 64 * 1024;
+
+    uint8_t * buf = fio_malloc(alloc);
     if( !buf )
     {
         DebugMsg( DM_MAGIC, 3, "%s: fio_malloc failed", filename );

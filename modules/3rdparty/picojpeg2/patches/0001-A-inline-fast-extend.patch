@@ -1,0 +1,41 @@
+diff --git a/modules/3rdparty/picojpeg2/picojpeg.c b/modules/3rdparty/picojpeg2/picojpeg.c
+index 8f43670..dbc2d27 100644
+--- a/modules/3rdparty/picojpeg2/picojpeg.c
++++ b/modules/3rdparty/picojpeg2/picojpeg.c
+@@ -11,8 +11,10 @@
+ // with special case code to ensure the sign bit is replicated.
+ #define PJPG_RIGHT_SHIFT_IS_ALWAYS_UNSIGNED 0
+ 
+-// Define PJPG_INLINE to "inline" if your C compiler supports explicit inlining
+-#define PJPG_INLINE
++// Define PJPG_INLINE to "inline" if your C compiler supports explicit inlining.
++// This port uses GCC: force the tiny hot helpers inline, but leave the larger
++// functions (especially huffDecode) out of line to limit code growth.
++#define PJPG_INLINE __attribute__((always_inline)) inline
+ //------------------------------------------------------------------------------
+ typedef unsigned char   uint8;
+ typedef unsigned short  uint16;
+@@ -279,7 +281,7 @@ static PJPG_INLINE uint8 getOctet(uint8 FFCheck)
+    return c;
+ }
+ //------------------------------------------------------------------------------
+-static uint16 getBits(uint8 numBits, uint8 FFCheck)
++static PJPG_INLINE uint16 getBits(uint8 numBits, uint8 FFCheck)
+ {
+    uint8 origBits = numBits;
+    uint16 ret = gBitBuf;
+@@ -395,10 +397,12 @@ static int16 getExtendOffset(uint8 i)
+ //------------------------------------------------------------------------------
+ static PJPG_INLINE int16 huffExtend(uint16 x, uint8 s)
+ {
+-   return ((x < getExtendTest(s)) ? ((int16)x + getExtendOffset(s)) : (int16)x);
++   if (!s)
++      return (int16)x;
++   return (x < (1u << (s - 1))) ? (int16)(x - ((1u << s) - 1)) : (int16)x;
+ }
+ //------------------------------------------------------------------------------
+-static PJPG_INLINE uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pHuffVal)
++static uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pHuffVal)
+ {
+    uint8 i = 0;
+    uint8 j;

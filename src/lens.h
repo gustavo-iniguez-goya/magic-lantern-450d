@@ -254,6 +254,7 @@ char* lens_format_aperture(int av);
 #define KELVIN_MIN 1500
 #define KELVIN_MAX 15000
 #define KELVIN_STEP 100
+void lens_set_wb_mode(int mode);
 void lens_set_kelvin(int k);
 void lens_set_kelvin_value_only(int k);
 void lens_set_custom_wb_gains(int gain_R, int gain_G, int gain_B);
@@ -317,6 +318,7 @@ int shutter_ms_to_raw(int shutter_ms);
 int shutterf_to_raw(float shutterf);
 float raw2shutterf(int raw_shutter);
 int raw2iso(int raw_iso);
+int lens_iso_value_to_raw(int iso);
 int shutterf_to_raw_noflicker(float shutterf);
 
 int raw2index_iso(int raw_iso);
@@ -329,6 +331,34 @@ int round_flash_expo_comp(int ae);
 int round_aperture(int av);
 int round_shutter(int tv, int slowest_shutter);
 int expo_value_rounding_ok(int raw, int is_aperture);
+
+/* Direct runtime writes for picture style and JPEG quality (450D). */
+int lens_set_rawpicstyle(unsigned raw);
+int lens_set_rawpicquality(unsigned raw);
+int lens_set_jpeg_size_450d(int size);
+int lens_get_quality_prop_450d(int index, uint32_t *raw, size_t *len);
+int lens_set_quality_prop_450d(int index, uint32_t raw);
+
+#ifdef CONFIG_450D
+/* Canon 450D's 1/3-stop Tv list (1/4000 ... 30"). */
+int is_450d_known_shutter(int raw);
+int round_450d_shutter(int raw);
+/* Canon 450D's 1/3-stop ISO list (ISO 100 ... 1600). */
+int is_450d_known_iso(int raw);
+int round_450d_iso(int raw);
+int is_450d_iso_value(int iso);
+/* Direct PROP_ISO read; 0 for Auto, -1 if unreadable. */
+int lens_get_raw_iso_450d(void);
+/* The raw codes behind that list, in ascending order (13 entries). */
+int lens_450d_iso_raw_count(void);
+int lens_450d_iso_raw_at(int index);
+void lensinfo_preview_aperture(int raw);
+/* Remote bulb control: PROP_REMOTE_BULB_RELEASE_START/END and 0x80030025. */
+int lens_set_bulb_shutter_450d(void);
+void lens_bulb_start_450d(void);
+void lens_bulb_end_450d(void);
+int lens_bulb_time_450d(void);
+#endif
 
 #define SWAP_ENDIAN(x) (((x)>>24) | (((x)<<8) & 0x00FF0000) | (((x)>>8) & 0x0000FF00) | ((x)<<24))
 
@@ -527,5 +557,9 @@ void set_htp(int value);
 /* camera ready to take a picture or change shooting settings? */
 int job_state_ready_to_take_pic();
 void lens_wait_readytotakepic();
+
+/* preview an exposure value in ML's model without changing Canon's property */
+void lensinfo_preview_iso(int raw);
+void lensinfo_preview_shutter(int raw);
 
 #endif /* _lens_h_ */

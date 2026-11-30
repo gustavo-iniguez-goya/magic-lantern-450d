@@ -1,0 +1,720 @@
+ROM JPEG probe
+==============
+
+:Author: Magic Lantern 450D port
+:License: GPL
+:Summary: Probe the 450D ROM JPEG pipeline, with a guarded embedded-JPEG decode test.
+
+Investigation tool for the JPEG pipeline in the 450D 1.1.0 ROM.  The safe
+actions read the Canon ImagePlayDriver state, call one pure ROM helper, and
+validate a synthetic DirectPrint `A` struct.  Hidden actions capture playback
+jobs, decode embedded 160x120/320x240 images through the IMPD queue, and
+compare the ROM engine with picojpeg on a real `ROMTEST.JPG`.
+
+The queue + PackMemory hardware decode is validated and fast.  One-shot file
+decode is validated on the 450D at 640x480, 1280x960 and 1920x1080 full scale,
+a real 4.4 MB 4272x2848 file at scale 4 and scale 2, and 12 MP at scale 4/2.
+Every run returned `result=0`, completed release mode 4, produced a full Y
+plane, and restored `mfree`/`afree` and the ImagePlayer state to the job-start
+baseline.  Trash was pressed after every run, and a card-door power cycle after
+the real 4.4 MB scale-2 decode recovered cleanly.  The old
+menu/Trash freeze was caused by the JPEG copy into Canon low memory; the
+default is now a direct PackMemory source.  The shared picojpeg2 decoder
+remains the production path until this is integrated into other modules; do
+not interleave hardware and picojpeg decodes.
+
+The reverse direction is also validated: a type-7 ImagePlayer job reaches the
+ROM's JpCore hardware JPEG encoder.  The 160x120 ROM decode -> encode roundtrip
+produced a valid 4,122-byte JPEG in 43 ms and matched the original image.
+See
+[`../../investigations/rom-jpeg/ROM_ENCODE.md`](../../investigations/rom-jpeg/ROM_ENCODE.md).
+
+Results are written to `A:/ROMJPEG.LOG` or `B:/ROMJPEG.LOG` (whichever card is
+present) and to the ML console buffer.
+
+Menu: **Debug -> ROM JPEG probe**
+
+The full playback-pipeline reverse-engineering record, including the job
+sequence, request layout, corrected decode block and captured type-8 info
+structs, is in [`PLAYBACK_PIPELINE.md`](PLAYBACK_PIPELINE.md).
+
+This module is for the ROM-JPEG feasibility work only.  Do not ship it.
+
+## Native decoder build
+
+The shared production decoder lives in
+`platform/450D.110/jpeg-rom-decode.c` with the API in
+`src/jpeg-rom-decode.h`.  It is compiled only when the core and modules are
+built with:
+
+```sh
+make clean
+make 450D ML_JPEG_DECODER=rom
+make -C modules clean
+make -C modules ML_JPEG_DECODER=rom
+```
+
+`ML_JPEG_DECODER=picojpeg` (default) leaves the code out and keeps the
+current picojpeg-only behavior.  Native and picojpeg core/module sets are not
+interchangeable.  The API enforces one backend per boot; switching requires a
+reboot.
+
+The burst action calls `jpeg_rom_decode_file()` repeatedly with no menu or
+Trash between jobs.  It is the validation path for Stacker/Cinemagraph-style
+loops.  Config:
+
+```text
+romjpeg.burst_runs=8
+romjpeg.burst_scale=0       # 0=auto, or 1/2/4/8
+romjpeg.burst_max_kb=4096
+romjpeg.burst_gap_ms=0
+```
+
+After every job it logs `mfree/afree` and checks `[0x4E98]`/`[0x4EBC]`.
+An error or nonzero state means stop; a timeout/release failure is not
+retryable until reboot.
+
+The API returns packed 12bpp YUV compatible with `yuv12.h` and
+`jpeg_rom_encode_yuv()`.  `jpeg_rom_image_extract_y()` and
+`jpeg_rom_image_to_rgb()` are provided for luma/RGB consumers.
+
+## Hidden actions
+
+These actions are hidden by default:
+
+* `Decode 160x120 queue` — needs `romjpeg.decode_unsafe=1`
+* `Decode 320x240 queue` — needs `romjpeg.decode_unsafe=1`
+* `Decode ROMTEST.JPG queue` — needs `romjpeg.decode_unsafe=1`
+* `Decode ROMTEST.JPG burst` — native build only; needs
+  `romjpeg.decode_unsafe=1` and `ML_JPEG_DECODER=rom`
+* `Load ROMTEST.JPG` / `Decode loaded JPEG` — need `romjpeg.decode_unsafe=1`
+* `Compare picojpeg ROMTEST.JPG` — needs `romjpeg.decode_unsafe=1`
+* `Decode 160x120 worker (HANG)` — needs `romjpeg.decode_unsafe=1`
+* `Encode 160x120 queue` — needs `romjpeg.encode=1`
+* `Roundtrip decode -> encode` — needs `romjpeg.encode=1`
+* `Encode RGB 160/320/640` — needs `romjpeg.encode=1`
+* `Encode 32bpp layouts` — needs `romjpeg.encode=1`
+* `Test +0x34 sweep` — needs `romjpeg.encode=1`
+* `Convert RGB->YUV benchmark` — needs `romjpeg.encode=1`
+* `Test L YUV buffer` — needs `romjpeg.encode=1`
+* `Decode 160x120 EnoJPEG4` — needs `romjpeg.eno=1`
+* `Decode 160x120 picojpeg` — needs `romjpeg.eno=1`
+
+Y/YUV binary dumps are off by default.  Set `romjpeg.dump=1` to write
+`ROMJPEG*.Y` and `ROMJPEG*.YUV`; the log's Y stats and samples are always
+emitted.
+* `Acquire/release driver` — needs `romjpeg.resource=1`
+* `Install capture hook`, `Dump captured blocks`, `Remove capture hook` —
+  need `romjpeg.capture=1`
+
+The decode action is **known to hard-hang the camera** with the current job
+block.  It is disabled unless `romjpeg.decode_unsafe=1` is set explicitly.
+Do not enable it on a camera you are not prepared to power-cycle.
+
+## Decode test (romjpeg.decode_unsafe=1)
+
+Two hidden actions test the embedded 160x120 baseline JPEG
+(`rj_test_jpeg.h`, generated by
+`investigations/rom-jpeg/make_test_jpeg.py`):
+
+* **Decode 160x120 queue** — posts a type-1 job to the IMPD queue with the
+  corrected `0x44` block.  It acquires the Dp resource, posts, and waits for
+  the request callback.
+* **Decode 160x120 worker (HANG)** — calls the type-1 worker at `0xFFC47214`
+  directly with a local request.  This bypasses the queue, the type-8
+  analysis, and the task dispatcher.  It hung twice; do not run it.
+
+Both actions use the corrected block:
+
+```text
++0x00 JPEG input address        +0x14 YUV output address
++0x04 JPEG input size           +0x18 output stride
++0x08/+0x0C source width/height +0x1C/+0x20 x/y
++0x24/+0x28 output width/height
++0x2C/+0x30 Pfil1/PreRes        +0x34..+0x40 xxa/xxb/xya/xyb
+```
+
+The worker action is the Phase 1 experiment.  It needs
+`IMPD_InitializeImagePlayDriver` (`0xFFC49C24`) for the completion semaphore
+at `0x30098`, but it does not acquire the Dp driver handle.  It prints the
+return value, callback count/status, the first/middle/last Y bytes, the U/V
+heads, and a Y-plane min/max/mean summary.
+
+The first direct-worker run hung at `step: calling worker ffc47214` and never
+returned.  The likely cause was that the JPEG input was in `fio_malloc`
+(`0x17...`) and the output in `AllocateMemory` (`0x00...`), the reverse of
+playback.  Both actions now use the playback layout: input low, output high.
+If the worker still hangs, run **Decode 160x120 queue** (queue path) first; it
+runs the same worker inside the IMPD task, which is the intended context.
+
+Both actions allocate the JPEG input with Canon `AllocateMemory`
+(`0xFFD16D74`, low `0x00...`) and the YUV output with `fio_malloc`
+(`0x17...`), matching the playback layout.  Both clean the D-cache before
+and after the call.
+
+Run one action, send `ROMJPEG.LOG`, and reboot.  A `worker ret=... calls=...`
+line with `calls > 0` and a non-zero Y plane means the decode ran; a
+`calls=0` line means the worker did not reach completion.  The output is
+expected to be YUV, not RGB; the first `width*height` bytes are the Y plane
+if the format is planar 4:2:0.
+
+The queue action now logs an end-to-end line:
+
+```text
+oneshot timing: action=... menu=... file=... enter=... setup=...
+                engine=... teardn=... settle=... decode=... ms
+```
+
+`action` is task entry to task return, including the 2 s menu settle, the
+`rj_enter()` GUI wait, the decode and the final 1 s settle.  `decode` is
+`setup + engine + teardn` and is the comparable codec number.  **Compare
+picojpeg ROMTEST.JPG** logs `pico timing: action/menu/file/luma/rgb`.
+
+### Full-scale file decode
+
+**Decode ROMTEST.JPG queue** and **Load/Decode loaded JPEG** accept a card
+file up to 8 MB with dimensions up to 8192 and any scale the output memory
+allows.  Two configs control it:
+
+```text
+romjpeg.decode_scale     0 = auto (default), 1/2/4/8 = forced
+romjpeg.decode_max_kb    output allocation cap, default 4096 (clamped 256..16384)
+romjpeg.jpeg_lowmem      0 = use the file buffer directly (default)
+                         1 = copy the JPEG into Canon low memory (legacy)
+romjpeg.memlog           1 = log mfree/afree/amax and ImagePlayer state
+                         (default 1 for this probe)
+romjpeg.settle_ms        delay before the task exits, default 1000 (0..5000)
+```
+
+The JPEG source is used directly through `Dp_CreatePackMemory`; there is no
+Canon `AllocateMemory` copy by default.  That copy was the cause of the
+`jpg=00000000` failures: the Canon low-memory pool is only about 0.6-0.7 MB
+after module relocation.  `jpeg_lowmem=1` keeps the old copy for comparison.
+
+File reads use `size + 1 KB + 32` bytes, align the JPEG start to 32 bytes and
+fill the extra space with `0xA5`.  PITFALLS 15.2b requires sector slack; the log
+reports how many slack bytes FIO touched, e.g. `slack=0/1024`.  In the
+2026-11 full-scale tests the count was 0 for 9 KB, 30 KB, 49 KB, 252 KB and
+4.4 MB files, so the overrun did not reproduce here; the slack is retained as
+defensive code.  The raw pointer is kept for `fio_free()`.  This applies to
+the one-shot, Load, pico and benchmark file readers.
+
+`memlog=1` adds `mem` and `state` lines around each job.  `state` reports
+`0x4E98/0x4E9C/0x4EAC/0x4EBC`, the IMPD queue/task globals, `0x305A0` and
+`0xDB08`.  Do **not** take/give the ROM semaphores at `0x4EAC` or `0x30098`
+from a module task: both are ROM objects, not module-created semaphores, and
+doing so hung the task in testing.
+
+`0` picks the largest output that fits `decode_max_kb`, starting at scale 1.
+It only considers scales whose output width and height are even, because the
+packed 4:2:0 stride is `width*3/2`; a forced scale with an odd output axis
+aborts before the engine.  (Source dimensions must already be multiples of 8.)
+`1` forces full scale; if the allocation exceeds the cap the action aborts
+before touching the engine and logs the needed bytes, the cap and the scale
+hint.  The allocation is the packed 4:2:0 frame plus the Y plane plus 4 KB:
+
+| Source | Scale | Output | Allocation |
+|---|---:|---:|---:|
+| 640x480 | 1 | 640x480 | ~772 KB |
+| 1280x960 | 1 | 1280x960 | ~3.1 MB |
+| 1920x1080 | 1 | 1920x1080 | ~5.2 MB |
+| 12 MP (4272x2848) | 4 | 1068x712 | ~1.9 MB |
+| 12 MP | 2 | 2136x1424 | ~7.6 MB |
+| 12 MP | 1 | 4272x2848 | ~29 MB (infeasible) |
+
+Full-scale 640x480 and 1280x960 fit the default 4 MB cap.  Full-scale
+1920x1080 needs about 6 MB.  Full-scale 12 MP is not feasible; use auto
+(scale 4) or force scale 2 with `decode_max_kb=8192` if the source allocation
+and 7.6 MB output fit.  The file buffer is kept alive through the decode and
+passed to PackMemory directly, so a large file only needs its one FIO
+allocation; it no longer needs a second Canon low-memory copy.
+
+Both actions log the source size, dimensions, chosen forced/auto scale, max
+cap and output dimensions:
+
+```text
+file: A:/ROMTEST.JPG size=... dims=1280x960 scale=1 out=1280x960 max_kb=4096
+```
+
+Start with 640x480 full scale, then 1280x960.  Do not attempt full-scale
+12 MP: the output alone is ~29 MB.  A forced scale that does not fit aborts
+cleanly; auto scale falls back to 2, 4 or 8.
+
+## Hardware vs picojpeg benchmark (romjpeg.bench=1)
+
+Hidden action **Benchmark HW vs picojpeg** decodes the same
+`ROMTEST.JPG` five times through the no-hook type-1 queue and five times
+with picojpeg2 (full luma and RGB).  It reports separate
+
+- `setup` (allocations, driver, PackMemory, request),
+- `engine` (`PostMessageQueue` to callback),
+- `teardown` (PackMemory delete, frees, Y extraction),
+- `total`,
+
+as min/median/mean in microseconds, plus the picojpeg luma/RGB times and the
+hardware/picojpeg ratio.  The harness logs the hook state at the start and
+warns if any capture hook is installed.
+
+The benchmark is full-scale only (`scale=1`) and refuses images whose hardware
+output would exceed 4 MB.  The one-shot file actions use `romjpeg.decode_scale`
+and `romjpeg.decode_max_kb` instead and support auto-reduction for larger
+sources.  Use a 320x240 file first; 640x480 full scale is the first larger
+test.  No card logging occurs inside the timed regions.  The benchmark uses
+the same output placement as the one-shot decode (`align32(out_raw)`, tail
+canary only); the earlier 32-byte shift was benchmark-only and has been
+removed.
+
+**The benchmark interleaves hardware and picojpeg and is diagnostic only.**
+Do not treat it as the stability test.  Measured separately:
+
+- hardware-only one-shot: eight consecutive 320x240 decodes stable;
+- picojpeg-only: stable;
+- hardware and picojpeg interleaved: crashed after about four hardware calls.
+
+The picojpeg action allocates/frees low-memory buffers between hardware
+decodes; use separate sessions for the two decoders.
+
+Measured on 320x240:
+
+```text
+hardware engine: 4-12 ms
+picojpeg luma:   122-152 ms
+picojpeg RGB:    195-210 ms
+```
+
+The one-shot action's `action` is about 8 s because of the 2 s menu settle,
+the 2 s `rj_enter()` GUI wait, card logging/Y extraction and the final 1 s
+settle.  `decode` (2.7-3.5 s) is still mostly logging/setup/teardown; the
+engine is the 4-12 ms number.
+
+Diagnostic controls:
+
+- `romjpeg.bench_runs` - 1..5, default 5.
+- `romjpeg.bench_gap_ms` - delay between runs, default **1000 ms**.  The
+  supported usage is one decode per photo; the benchmark is not a
+  back-to-back stress test.  Set 0 only for a diagnostic tight loop.
+- `romjpeg.bench_hw` - run the hardware decode, default 1.
+- `romjpeg.bench_pico` - run picojpeg, default 1.
+- `romjpeg.bench_card_log` - write `ROMJPEG.LOG`, default 1; 0 uses the
+  console only.
+- `romjpeg.bench_settle_ms` - final settle before the benchmark task exits,
+  default 1000 ms.  The benchmark previously returned immediately after the
+  last run, while the one-shot decode waits 1 s; the final settle avoids
+  crashing on the menu/task transition.  A per-run line also prints
+  `relmode=` so the effective release mode is visible.
+- `romjpeg.release_mode` - release path after a successful decode:
+  `0` off, `1` call Canon's playback release path `0xFFC55A28` only,
+  `2` call `0xFFC55A28` then post a type-10 copy, `3` post the type-10 copy
+  only, `4` re-post the **original** request as type 10 and let the handler
+  free it.  **Default 4.**  Type 10 is a request-free notification: the
+  handler does not call the request callback, so success is `post=0` and
+  `q=0`, not a callback.  Mode 4 fixes the 0x80-byte request leak seen as
+  `dm=-140` per decode; after the type-10 handler frees the request the log
+  shows `dm=+140`.  It applies to both the benchmark and the one-shot decode
+  actions.  `romjpeg.release_after=1` is accepted as an alias for mode 4.
+  Mode 1 is diagnostic only and crashed before the decode in testing; do
+  not use it.
+
+On any nonzero decode status the benchmark **leaks** the JPEG/output buffers
+and the PackMemory suite and stops; it does not free memory that the engine
+may still be using.  A reboot is required after such a failure.  It also
+checks canaries at both ends of the output allocation and leaks on corruption.
+See `work/romjpeg-bench/README.txt` for the test bundle and procedure.
+
+## Encode probe (romjpeg.encode=1)
+
+This tests the ROM's hardware JPEG encoder through the ImagePlayer type-7
+queue job.  The production implementation now lives in ML core
+(`src/jpeg-rom.h`, `platform/450D.110/jpeg-rom.c`, guarded by
+`FEATURE_ROM_JPEG_ENCODER`); this module is only a probe.  The static map and
+block layout are in
+[`../../investigations/rom-jpeg/ROM_ENCODE.md`](../../investigations/rom-jpeg/ROM_ENCODE.md).
+The type-7 job and the packed-input layout are validated on hardware; the
+160x120 decode -> encode roundtrip matches the source image.  It remains
+hidden because a bad type-7 job can hang the shared JpCore/IMPD engine.
+
+```text
+romjpeg.encode=1
+romjpeg.encode_input=0      # block +0x00: 0=12bpp, 1=16bpp, 2=32bpp
+romjpeg.encode_max=131072   # block +0x30
+romjpeg.verify=0            # 1 = picojpeg verification (off by default)
+```
+
+**The probe forces `+0x00 = 0`** because both the synthetic frame and the ROM
+decoder output are 12bpp packed.  `input=1` expects 16bpp data and scrambles a
+12bpp buffer.  The old `romjpeg.encode_fmt` key controlled `+0x34`, which is
+not the input mode.
+
+Reboot, then run **Debug -> ROM JPEG probe -> Encode 160x120 queue**,
+**Roundtrip decode -> encode**, **Encode RGB 160/320/640**, **Encode 32bpp layouts**, or
+**Test +0x34 sweep**.  The first builds a synthetic packed-YUV frame; the
+second decodes the embedded JPEG with the ROM decoder and feeds its YUV output
+straight back; the third runs the core RGB->YUV helper at 160x120, 320x240
+and 640x480; the fourth tries YUV/RGB byte orders with `+0x00 = 2`
+(4 bytes/pixel) and writes `RJ32_*.JPG`; the last encodes 12bpp input with
+`+0x34 = 0/1/2` and writes `RJ34_*.JPG` so the SOF sampling can be compared.
+All write their JPGs immediately; picojpeg verification is optional and runs
+after the JPG is saved.  **Convert RGB->YUV benchmark** is CPU-only: it times
+the converter at 160x120, 320x240 and 640x480 (min of three) without picojpeg,
+the encoder or card I/O.  **Test L YUV buffer** allocates the 36 MB RGB and
+18 MB YUV12 sizes, then encodes a 4272x2848 neutral-gray YUV buffer and writes
+`ROMJPEG_L_YUV.JPG`.
+
+## EnoJPEG4 software decoder (romjpeg.eno=1)
+
+This action tests Canon's EnoJPEG4 memory-buffer decoder.  It is pure software:
+no IMPD queue, no DMA, no playback state, and no low-memory/cache constraints.
+The static API is documented in
+`../../investigations/rom-jpeg/eno-jpeg4.md`.
+
+Enable it with:
+
+```text
+romjpeg.eno=1
+```
+
+Reboot, then run **Debug -> ROM JPEG probe -> Decode 160x120 EnoJPEG4**.
+
+The action:
+
+1. `jpgROpenMemory` (`0xFFBCB50C`) on the embedded 160x120 JPEG;
+2. `jpgRGetSize` (`0xFFBCD898`) and `jpgRGetNComp` (`0xFFBCD960`);
+3. `jpgRDecode` (`0xFFBCB940`) into a `fio_malloc` buffer;
+4. dumps dimensions, return codes, decode time, pixel stats and five sample
+   points;
+5. `jpgRClose` (`0xFFBCD694`).
+
+The test image has a grayscale ramp in the left half and four colour
+quadrants in the right half.  The five samples are:
+
+```text
+(10,10)    grayscale ramp
+(100,20)   red quadrant
+(140,20)   green quadrant
+(100,100)  blue quadrant
+(140,100)  white quadrant
+```
+
+If the codec's native order is BGR, the red sample is `B=0 G=0 R=255` and the
+blue sample is `B=255 G=0 R=0`.  If it is RGB, those two are reversed.  The
+probe also prints a luma value using `(77*R + 150*G + 29*B) >> 8`, matching the
+conversion used by `stacker` and `pano`.
+
+The action runs the full decode first (`scale=3`), then 1/2, 1/4 and 1/8
+(`scale=2,1,0`).  If a scaled decode fails or hangs, the full result is
+already in the log.
+
+First hardware result (full decode): the pixel order is **BGR**, confirmed by
+the colour quadrants:
+
+```text
+p (10,10):   B=32  G=32  R=32   luma=32
+p (100,20):  B=0   G=0   R=254  luma=76
+p (140,20):  B=1   G=255 R=0    luma=149
+p (100,100): B=254 G=0   R=0    luma=28
+p (140,100): B=255 G=255 R=255  luma=255
+```
+
+All four scales returned 0 on hardware: 95 ms (160×120), 22 ms (80×60),
+17 ms (40×30), 9 ms (20×15).
+
+For `stacker`/`pano` this means: BGR→RGB is a byte swap, and BGR→luma is the
+weighted sum printed in the log.
+
+### picojpeg reference (same `romjpeg.eno=1`)
+
+The action **Decode 160x120 picojpeg** decodes the same embedded JPEG with the
+shared `picojpeg2` in two modes and times each:
+
+```text
+picojpeg rgb:  ...  (full RGB, 3 bytes/pixel)
+picojpeg luma: ...  (pjpeg_set_luma_only(1), 1 byte/pixel)
+```
+
+Run it after the EnoJPEG4 action and compare:
+
+- EnoJPEG4 full = 160×120 BGR, 95 ms.
+- picojpeg RGB = 160×120 RGB, time from the log.
+- picojpeg luma = 160×120 luma, time from the log.
+
+This is the baseline that decides whether EnoJPEG4 is worth integrating for
+`stacker` (RGB) and `pano` (luma).
+
+Expected log:
+
+```text
+=== EnoJPEG4 160x120 test ===
+scale=3 open: ret=00000000 ctx=...
+scale=3 size: ret=00000000 w=160 h=120 ncomp_ret=00000000 ncomp=3
+scale=3 decode: ret=00000000 N ms, 57600 bytes, 160x120
+scale=3 pixels: nonzero=.../57600 min=0 max=255 mean=...
+p (20,15): ...        (grayscale)
+p (100,30): ...       (red)
+p (140,30): ...       (green)
+p (100,90): ...       (blue)
+p (140,90): ...       (white)
+scale=2 ... 80x60
+scale=1 ... 40x30
+scale=0 ... 20x15
+```
+
+The sample coordinates in the scaled passes are computed from the scaled
+dimensions, so they land in the same quadrants.
+
+`ret=0xC0000002` on decode means EOI was reached; treat it as success if the
+pixels are plausible.  This is the first caller of the pixel-decode half in
+this firmware, so a crash is possible on unusual JPEGs.  Start with the
+embedded baseline image and power-cycle after any hang.
+
+## Playback capture (romjpeg.capture=1)
+
+This patches the first instruction of `IMPD_ExecuteJpegDecoding`
+(`0xFFC4A628`) with a branch to a cache-patched ROM trampoline at
+`0xFFEC0000`.  The trampoline jumps to `rj_impd_hook` in this module, which
+copies the 0x44-byte parameter block and then executes the original
+instruction.  It captures Canon's **playback job** (JPEG from the card or a
+CR2 preview), not sensor data.
+
+Procedure:
+
+1. Set `romjpeg.capture=1` in `ML/SETTINGS/romjpeg.cfg`, reboot.
+2. In shooting mode: **Debug -> ROM JPEG probe -> Install capture hook**.
+3. Exit ML, enter Canon playback, display one JPEG, wait for it to render.
+4. Return to ML and run **Dump captured blocks**.  The log contains
+   `capture N: handle=... params=... caller=...` and the 17 block words.
+5. Reboot (or run **Remove capture hook**) when done.
+
+The second set of actions — **Install post capture hook**, **Dump post
+captures**, **Remove post capture hook** — patches `PostMessageQueue`
+(`0xFFCFE4C4`) and records every IMPD request sent to queue `0x30094`: job
+type (1 decode, 8 analysis, etc.), tag and the 0x44-byte block.  Use this when
+the decode block alone is not enough; it shows the analysis/setup jobs the
+playback path sends before the decode.
+
+Warnings:
+
+- This patches Canon playback code.  The hook executes the original
+  instruction and should be transparent, but use a spare camera if possible.
+- Do not unload the module while the hook is installed; the trampoline points
+  into module `.text`.
+- A reboot clears all cache patches.
+
+Create `ML/SETTINGS/romjpeg.cfg` on the card with:
+
+```text
+romjpeg.decode_unsafe=0
+romjpeg.capture=1
+romjpeg.resource=0
+```
+
+Reload the module (or reboot).  The decode action appears in the probe
+submenu.  Set it back to 0 when you are done.
+
+The decode actions use an embedded baseline JPEG (`rj_test_jpeg.h`, generated
+by `investigations/rom-jpeg/make_test_jpeg.py`) and a 256 KiB output buffer.
+The queue action calls `Dp_CheckJpegInfo`, enqueues the 0x44-byte job directly,
+and waits up to 3 s for its own callback flag.  The worker action calls
+`0xFFC47214` directly and waits inside the worker (5 s).
+
+Run **Debug -> ROM JPEG probe -> Decode 160x120 queue** and send back
+`ROMJPEG.LOG`.  Each line is written immediately, so if the camera hangs the
+last line on the card is the step that hung.  The SD LED may blink while the
+lines are written; that is expected.  If it stays unresponsive for ~30 s, pull
+the battery and copy the log.  The useful lines are:
+
+```text
+Dp_CheckJpegInfo(1, A) = 0x00000000
+IMPD init flag=1 task=... sem=...
+step: buffers jpg=00... out=17...
+step: buffers jpg=00... out=17...
+step: wrapping JPEG in PackMemory
+pack: before [0x4EBC]=00000000
+pack: create ret=0 suite=...
+step: building block
+queue=... type=4 count=0 max=16
+step: malloc IMPD request
+request=...
+step: posting IMPD queue
+post=0 wait=0 called=1 result=3, ... ms
+queue count 0 -> 0, IMPD state=...
+Y stats: nonzero=.../19200 min=... max=... mean=...
+Y[0..31]: ...
+U[0..15]: ...
+V[0..15]: ...
+step: deleting PackMemory
+pack after delete: [0x4EBC]=00000000
+```
+
+`wait=0 called=1 result=3` with a non-zero Y plane means the IMPD task
+completed the decode.  `wait=1 called=0` means the callback never fired; the
+job is stuck in the task.  `q=0` in the status line means the task consumed
+the message.  On a timeout the request, buffers and PackMemory suite are
+intentionally left allocated; reboot before another attempt.
+
+The block `+0x00` is a **PackMemory suite handle**, not the raw JPEG address.
+The worker's `IsSuiteSignature`/`IsChunkSignature` accessors
+(`0xFFD03548`/`0xFFD031B4`) resolve it to the JPEG data pointer.
+`Dp_CreatePackMemory` (`0xFFAA2E48`) wraps the raw buffer and stores the suite
+at `[0x4EBC]`; `Dp_DeletePackMemory` (`0xFFAA3000`) frees it.  This was the
+missing piece in the earlier queue and worker failures.
+
+The worker action is now labelled **Decode 160x120 worker (HANG)** and should
+not be selected; it still passes a raw JPEG pointer instead of a suite.
+
+### 320x240 scaling test
+
+The action **Decode 320x240 queue** uses a generated 320x240 JPEG
+(`rj_test_jpeg_320.h`, 3512 bytes) with the same ramp/quadrant pattern.  It
+writes `ROMJPEG320.Y` and `ROMJPEG320.YUV` and logs the same `post_to_cb`
+timing.  Compare it with the 160x120 result (17 ms) to see how the hardware
+decode scales.  Result: **7 ms** post-to-callback, Y-plane MAD 0.175/max 1.
+`Dp_CheckJpegInfo` is skipped for 320x240 because slot 1 accepts only exactly
+160x120 and slot 0 requires width ≥640.
+
+### Real JPEG test (ROMTEST.JPG)
+
+Copy a small baseline JPEG to `A:/ROMTEST.JPG` (or `B:/ROMTEST.JPG`) and run
+**Decode ROMTEST.JPG queue**.  The action:
+
+1. waits for the menu→shooting transition;
+2. reads the file with FIO;
+3. parses SOF0/SOF1 for width/height (progressive SOF2 is rejected);
+4. skips `Dp_CheckJpegInfo` and runs the normal PackMemory + queue decode;
+5. writes `ROMJPEGfile.Y` and `ROMJPEGfile.YUV`.
+
+Keep the image aligned.  The probe auto-scales or takes a forced scale:
+
+- source dimensions must be **multiples of 8**, at most 8192;
+- the file must be at most 8 MB;
+- `romjpeg.decode_scale` is `0` (auto, default), or forced `1/2/4/8`;
+- `romjpeg.decode_max_kb` caps the output allocation (default 4096,
+  clamped 256..16384);
+- auto picks the largest scale whose packed output fits the cap, and only
+  picks scales with even output width and height;
+- with the default 4 MB cap: 640x480 stays full scale (772 KB),
+  1280x960 stays full scale (3.1 MB), 1920x1080 needs a ~6 MB cap, and
+  12 MP auto-reduces to scale 4 (1068x712, ~1.9 MB);
+- baseline JPEG only; progressive `SOF2` is rejected.
+
+The chosen `scale` is written to the block as `Pfil1 = PreRes = scale`.  The
+log shows `size=... dims=... scale=N out=WxH max_kb=N`, and the Y/YUV dumps
+use the scaled dimensions.  A forced scale that exceeds the cap aborts before
+the engine and logs the needed bytes.  If the engine returns a non-zero result
+(for example `r=11`), the probe logs `decode failed result=...; not dumping`,
+frees the suite/buffers, and asks for a reboot.  Power-cycle after a failed job
+before the next attempt; the failed job can leave the engine state dirty, and
+the card LED may stay active until the camera is power-cycled.
+
+The probe waits 1 second after the last card write before the task exits.
+After the action, wait a few seconds before switching the camera off.  If the
+SD LED stays on after power-off, remove the battery for a few seconds; the
+probe's FIO/decode activity can leave the card driver powered on this port.
+
+Expected lines:
+
+```text
+=== decode ROMTEST.JPG queue ===
+file: B:/ROMTEST.JPG size=... dims=640x480 scale=1 out=640x480 max_kb=4096
+...
+post=0 wait=0 called=1 result=0, total=... ms, post_to_cb=... ms
+format: packed 4:2:0 ...
+```
+
+Historical measurement (before full-scale support): a real 640×480 4:2:0
+baseline JPEG at scale 2 produced a full 320×240 Y plane in **98 ms**
+(`result=0`, `nonzero=76800/76800`).  Full-scale 640×480 is Test A in
+`work/romjpeg-bench/README.txt`.
+
+### picojpeg comparison
+
+Run **Compare picojpeg ROMTEST.JPG** on the same file.  It decodes:
+
+- full 640×480 luma (`pjpeg_set_luma_only(1)`)
+- full 640×480 RGB
+
+and logs the time, dimensions and samples.  The luma buffer is 307 KiB and
+the RGB buffer is 922 KiB, both allocated with Canon `AllocateMemory`; if the
+RGB allocation fails, the luma result is still logged.
+
+Expected lines:
+
+```text
+=== picojpeg ROMTEST.JPG comparison ===
+file: B:/ROMTEST.JPG size=... dims=640x480
+picojpeg luma: ret=0 ... ms, 640x480
+Y stats: ...
+picojpeg rgb: ret=0 ... ms, 640x480
+p (40,30): R=... G=... B=...
+```
+
+Compare these with the hardware action's 640×480 scale-2 result (320×240,
+**98 ms** on a real 4:2:0 file).  Measured picojpeg on that file: full luma =
+**655 ms**, full RGB (strip writes) = **977 ms**.  The hardware engine is
+~6.7× faster for luma and ~10× for RGB, and its luma samples match picojpeg
+at half coordinates.
+
+### File-backed stability
+
+The hardware decoder is validated for the one-shot file path on the 450D.
+It is still a probe and is not yet integrated into production modules.
+Measured variants:
+
+| Variant | Result |
+|---|---|
+| Embedded JPEG in module memory | stable |
+| Direct `fio_malloc` buffer wrapped by PackMemory | **validated**; full-scale matrix below, Trash after every run, no leaks |
+| Canon `AllocateMemory` copy, fio kept alive | legacy `jpeg_lowmem=1`; large/repeated decodes fail `jpg=00000000` and caused the menu/Trash freeze |
+| `FIO_ReadFile` into Canon `AllocateMemory` low memory | Canon `Err99` when decode starts |
+| `fio_malloc`, copy to Canon, free fio before decode | Canon `Err99` immediately after the free |
+
+Validated one-shot matrix (2026-11):
+
+| Source | Scale | Output | Runs | Engine |
+|---|---:|---:|---:|---:|
+| 640x480 | 1 | 772 KB | 3 | 6-89 ms |
+| 1280x960 | 1 | 3.1 MB | 5 | 15-103 ms |
+| 1920x1080 | 1 | 5.2 MB | 2 | 48-91 ms |
+| real 4.4 MB, 4272x2848 | 4 | 1.9 MB | 3 | 191-194 ms |
+| real 4.4 MB, 4272x2848 | 2 | 7.6 MB | 2 | 182-196 ms |
+| 12 MP synthetic | 4 | 1.9 MB | 8 | 120-126 ms |
+| 12 MP synthetic | 2 | 7.6 MB | 2 | 120-123 ms |
+| 12 MP, forced full | 1 | ~29 MB | — | clean abort |
+
+Every run returned `result=0`, completed release mode 4, produced a full Y
+plane, and returned `mfree`, `afree` and the ImagePlayer state exactly to the
+`mem job start`/`state job start` baseline.  Trash was pressed after every
+run.  A card-door power cycle after the real 4.4 MB scale-2 decode recovered
+cleanly; the camera powered back on and the modules loaded.  The old card-door
+auto-off left the SD LED on; that has not
+reproduced since the direct-source change.  Repeat the card-door test before
+relying on it in production.
+
+The earlier menu/Trash freeze was caused by the copy into Canon
+`AllocateMemory`: the repeated large allocations fragmented/exhausted the
+~0.6-0.7 MB low-memory pool.  `romjpeg.jpeg_lowmem=0` (default) passes the
+file buffer directly to `PackMemory` and removes the copy.  The file buffer
+must stay alive until `Dp_DeletePackMemory()` has run; do not free it before
+the job, which causes Canon `Err99`.
+
+The 2026-11 diagnostics also added `take_semaphore()` probes for `0x4EAC` and
+`0x30098`.  Those are ROM/VxWorks semaphore objects, not module-created
+semaphores; the probe hung the module task after `state after job`, left
+`rj_busy` set and made every later action log `busy`.  The probes are removed.
+Read the pointer values in the `state` lines only.  The FIO slack check
+reported `slack=0/1024` for 9 KB through 4.4 MB; the 1 KB slack is retained as
+defensive code per PITFALLS 15.2b but was not the Trash trigger.
+
+**Load ROMTEST.JPG** keeps its fio buffer across menu actions; `fio_malloc` is
+temporary memory, so run **Decode loaded JPEG** immediately and use the
+one-shot action for longer sessions.
+
+Conclusion: the hardware one-shot path is validated for the sizes above and
+is much faster than picojpeg.  Keep picojpeg2 as the production fallback until
+the decoder is integrated into stacker/pano and the card-door test is repeated.
+Do not mix picojpeg and hardware decodes in one session.
+
+If opening the Debug tab freezes, remove this `.mo` and retry.  The module
+does nothing until a probe action is selected; it only adds the submenu at
+load.  `work/log000.log` shows Canon's first `ExternalError 99` in **playback**
+(`RequestDecodeJpeg`, `DrawImageToVram`) before any probe action, so rule out
+the camera/card state first.

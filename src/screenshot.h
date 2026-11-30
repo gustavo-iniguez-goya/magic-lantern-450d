@@ -10,8 +10,10 @@
  * - a plain file name, including the PPM extension
  * - a file pattern containing a %d or similar (e.g. "screen%02d.png")
  *
- * also_yuv: if true, also save the LiveView overlay wherever the BMP is transparent.
- * 
+ * mode is a bitwise OR of SCREENSHOT_BMP and SCREENSHOT_YUV.  YUV is only
+ * merged where the BMP overlay is transparent, and only while LiveView is
+ * active (the LiveView buffer is not the playback surface).
+ *
  * returns 1 on success, 0 on failure.
  */
 int take_screenshot( char* filename, uint32_t mode );

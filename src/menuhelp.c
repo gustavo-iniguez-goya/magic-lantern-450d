@@ -166,7 +166,7 @@ void menu_help_go_to_page(int page)
 
 void str_make_lowercase(char* s)
 {
-    while (*s) { *s = tolower(*s); s++; }
+    while (*s) { *s = tolower((unsigned char)*s); s++; }
 }
 
 void menu_help_go_to_label(void* label, int delta)
@@ -181,7 +181,7 @@ void menu_help_go_to_label(void* label, int delta)
     // trim spaces
     char label_adj[100];
     snprintf(label_adj, sizeof(label_adj), "%s", label);
-    while (label_adj[strlen(label_adj)-1] == ' ')
+    while (label_adj[0] && label_adj[strlen(label_adj)-1] == ' ')
     {
         label_adj[strlen(label_adj)-1] = '\0';
     }

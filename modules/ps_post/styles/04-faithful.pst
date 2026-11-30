@@ -1,0 +1,15 @@
+PST1
+name=Faithful
+code=FAIT
+curve=0,64,128,192,255
+gains=256,256,256
+saturation=256
+vibrance=0
+split_balance=128
+split_shadow=0,0,0
+split_highlight=0,0,0
+sharpness=0
+sharp_threshold=0
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0

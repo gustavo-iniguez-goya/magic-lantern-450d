@@ -4,6 +4,7 @@
 #include "dryos.h"
 #include "menu.h"
 #include "gui.h"
+#include "console.h"
 #include "property.h"
 #include "config.h"
 #include "zebra.h"
@@ -33,14 +34,26 @@ static int console_buffer_index = 0;
 
 int console_visible = 0;
 
+/* Full-console cache (photo-mode window recipe).  The console text is rendered
+ * into the idle buffer and snapshotted here, then copied to the visible buffer
+ * every 20 ms so Canon's repaints cannot erase it.  The console task owns the
+ * cache; console_hide() only asks it to free. */
+static uint8_t *console_cache = NULL;
+static int console_cache_valid = 0;
+static int console_rendering_to_cache = 0;
+static volatile int console_cache_free_requested = 0;
+static volatile int console_generation = 0;
+
 void console_show()
 {
     console_visible = 1;
+    console_cache_free_requested = 0;
     redraw();
 }
 void console_hide()
 {
     console_visible = 0;
+    console_cache_free_requested = 1;
     msleep(100);
     canon_gui_enable_front_buffer(1);
 }
@@ -59,14 +72,6 @@ console_toggle_menu( void * priv, int delta )
 }
 
 #ifdef CONSOLE_DEBUG
-static void
-console_test( void * priv )
-{
-    console_visible = 1;
-    printf("Hello World!\n");
-    printf("The quick brown fox jumps over the lazy dog. Computer programs expand so as to fill the core available. El trabajo y la economia son la mejor loteria. \n");
-}
-
 static struct menu_entry script_menu[] = {
     {
         .name       = "Debug Console",
@@ -83,6 +88,7 @@ void console_clear()
     int i;
     for (i = 0; i < BUFSIZE; i++)
         console_buffer[i] = ' ';
+    console_generation++;
 }
 
 static void console_init()
@@ -102,7 +108,15 @@ void console_puts(const char* str) // don't DebugMsg from here!
     #endif
 
     #ifdef CONSOLE_DEBUG
-    bmp_printf(FONT_MED, 0, 0, "%s ", str);
+    /* Draw the one-line status only when the console is actually enabled.
+     * Unconditional bmp_printf() here installs the ML palette while modules
+     * load, which makes Canon's widgets cycle colours. */
+    /* The full console has its own cached page; redrawing this one-line
+     * status directly into the visible buffer on every printf() makes it
+     * blink between the 20 ms cache paints.  Keep it for the tiny console
+     * (Canon menu open, direct draw) only. */
+    if (console_visible && !console_cache_valid)
+        bmp_printf(FONT_MED, 0, 0, "%s ", str);
 
     FILE* f = FIO_CreateFileOrAppend("ML/LOGS/console.log");
     if (f)
@@ -160,9 +174,10 @@ void console_puts(const char* str) // don't DebugMsg from here!
     }
     
     console_buffer_index = MOD(console_buffer_index, BUFSIZE);
+    console_generation++;
 }
 
-static void console_draw(int tiny)
+static void console_draw_body(int tiny)
 {
     int cbpos0 = MOD((console_buffer_index / CONSOLE_W) * CONSOLE_W  + CONSOLE_W, BUFSIZE);
     
@@ -227,22 +242,24 @@ static void console_draw(int tiny)
     int h = fontspec_font(fnt)->height * (CONSOLE_H - skipped_lines);
 
     /* did the console shrink? if so, redraw Canon GUI around it */
-    static int prev_w = 0;
-    static int prev_h = 0;
-    if (w < prev_w || h < prev_h)
+    if (!console_rendering_to_cache)
     {
-        canon_gui_enable_front_buffer(1); // force a redraw
+        static int prev_w = 0;
+        static int prev_h = 0;
+        if (w < prev_w || h < prev_h)
+        {
+            canon_gui_enable_front_buffer(1); // force a redraw
+            prev_w = w;
+            prev_h = h;
+            //return; // better luck next time :)
+        }
+        else if (!tiny)
+        {
+            canon_gui_disable_front_buffer();
+        }
         prev_w = w;
         prev_h = h;
-        //return; // better luck next time :)
     }
-    else if (!tiny)
-    {
-        /* fixme: prevent Canon code from drawing over the console (ugly) */
-        canon_gui_disable_front_buffer();
-    }
-    prev_w = w;
-    prev_h = h;
 
     /* display each line */
     int found_cursor = 0;
@@ -276,9 +293,82 @@ static void console_draw(int tiny)
 
 }
 
+/* ------------------------------------------------------------------ */
+/* full-console cache                                                  */
+/* ------------------------------------------------------------------ */
+
+static int console_cache_ready(void)
+{
+    if (console_cache) return 1;
+    if (GetFreeMemForMalloc() < (int)BMP_VRAM_SIZE + 0x10000)
+        return 0;
+    console_cache = malloc(BMP_VRAM_SIZE);
+    return console_cache != NULL;
+}
+
+/* Photo-mode window recipe: no LiveView, playback, Canon menu or nested
+ * idle-buffer render. */
+static int console_cache_allowed(void)
+{
+    return !lv && !PLAY_OR_QR_MODE && DISPLAY_IS_ON &&
+           !gui_menu_shown() && !bmp_is_drawing_to_idle();
+}
+
+/* Paint the cached page into the current visible buffer.  Re-read
+ * bmp_vram_real() every time; the 450D can swap it. */
+static void console_paint(void)
+{
+    if (!console_visible) return;
+    if (!console_cache || !console_cache_valid) return;
+    if (!console_cache_allowed()) return;
+
+    uint8_t *real = bmp_vram_real();
+    if (!real) return;
+
+    canon_gui_disable_front_buffer();
+    BMP_LOCK(
+        memcpy(BMP_VRAM_START(real), console_cache, BMP_VRAM_SIZE);
+    )
+    set_ml_palette();
+    canon_gui_disable_front_buffer();
+}
+
+/* Render the full console into the idle buffer and snapshot it.  Returns 1 if
+ * the cache was used, 0 for the old direct path (tiny console, playback,
+ * LiveView, or allocation failure). */
+static int console_draw(int tiny)
+{
+    if (!tiny && console_cache_allowed() && console_cache_ready())
+    {
+        bmp_draw_to_idle(1);
+        uint8_t *vram = bmp_vram();
+        if (vram)
+        {
+            console_rendering_to_cache = 1;
+            BMP_LOCK(
+                bmp_fill(COLOR_BLACK, 0, 0, BMP_SCREEN_WIDTH, BMP_SCREEN_HEIGHT);
+                console_draw_body(tiny);
+                memcpy(console_cache, vram, BMP_VRAM_SIZE);
+            )
+            console_rendering_to_cache = 0;
+            bmp_draw_to_idle(0);
+            console_cache_valid = 1;
+            return 1;
+        }
+        bmp_draw_to_idle(0);
+    }
+
+    if (!tiny)
+        console_cache_valid = 0;
+    console_draw_body(tiny);
+    return 0;
+}
+
 void console_draw_from_menu()
 {
-    if (console_visible)
+    /* Do not enter the body while the console task is rendering into the
+     * shared idle buffer. */
+    if (console_visible && !console_rendering_to_cache)
         console_draw(1);
 }
 
@@ -286,29 +376,85 @@ static void
 console_task( void* unused )
 {
     console_init();
-    #ifdef CONSOLE_DEBUG
-    console_show();
-    #endif
-    int dirty = 0;
+    /* Do not force the console on at boot.  The Debug Console toggle and the
+     * module "Show console" option decide whether it is visible. */
+    int full_active = 0;
+    uint32_t last_render = 0;
+    uint32_t last_paint = 0;
+    uint32_t last_palette = 0;
+    int last_generation = -1;
+
     TASK_LOOP
     {
-        // show the console only when there are no Canon dialogs on the screen
-        if (console_visible && (display_idle() || is_pure_play_photo_or_movie_mode()))
+        /* The console task owns the cache; free it here, never while painting. */
+        if (!console_visible && console_cache_free_requested)
         {
-            if (dirty) console_draw(0);
-            dirty = 1;
-        }
-        else if (dirty)
-        {
-            canon_gui_enable_front_buffer(1);
-            dirty = 0;
-        }
-        else if (console_visible && !gui_menu_shown())
-        {
-            console_draw(1);
+            free(console_cache);
+            console_cache = NULL;
+            console_cache_valid = 0;
+            console_cache_free_requested = 0;
         }
 
-        msleep(200);
+        int full_ok = console_visible && console_cache_allowed() && display_idle();
+
+        if (full_ok)
+        {
+            uint32_t now = get_ms_clock_value();
+
+            /* Render into the idle buffer when the text changed (at most every
+             * 100 ms); paint the cache every 20 ms so Canon's own blits cannot
+             * erase it.  Photo-mode window recipe: PHOTO_MODE_WINDOWS.md. */
+            if (!full_active || !console_cache_valid ||
+                ((console_generation != last_generation) &&
+                 (uint32_t)(now - last_render) >= 100))
+            {
+                full_active = console_draw(0);
+                last_render = now;
+                last_generation = console_generation;
+            }
+
+            if (full_active && (uint32_t)(now - last_paint) >= 20)
+            {
+                console_paint();
+                last_paint = now;
+            }
+
+            if (full_active && (uint32_t)(now - last_palette) >= 1000)
+            {
+                set_ml_palette();
+                last_palette = now;
+            }
+        }
+        else
+        {
+            if (full_active)
+            {
+                full_active = 0;
+                console_cache_valid = 0;
+                canon_gui_enable_front_buffer(1);
+
+                /* The cache is only useful while the full console is active.
+                 * Return its 86 KB block as soon as a Canon menu, LV or
+                 * playback takes over; the menu backup, screenshot and config
+                 * paths need the same screen-sized block. */
+                if (console_cache)
+                {
+                    free(console_cache);
+                    console_cache = NULL;
+                }
+                console_cache_free_requested = 0;
+            }
+
+            /* Playback keeps the old direct full-page draw; Canon dialogs and
+             * the menu use the 3-line console. */
+            if (console_visible && DISPLAY_IS_ON &&
+                (display_idle() || is_pure_play_photo_or_movie_mode()))
+                console_draw(0);
+            else if (console_visible && DISPLAY_IS_ON && !gui_menu_shown())
+                console_draw(1);
+        }
+
+        msleep(full_active ? 20 : 200);
     }
 }
 

@@ -286,11 +286,32 @@ dialog_label_item(
 
 
 /** Top level dialog handler (gui_task) */
+
+/* The handler offset differs between ports.  On the 450D, the RAM dump shows
+ * a DIALOG object at gui_task_list.current->priv whose +0x7C points to
+ * ShootOlcApp_handler; ML's generic 0x60 offset is wrong there. */
+#ifdef CONFIG_450D
+#define DIALOG_HANDLER_OFFSET 0x7C
+#else
+#define DIALOG_HANDLER_OFFSET 0x60
+#endif
+
+static inline dialog_handler_t dialog_get_handler(struct dialog* d)
+{
+    return *(dialog_handler_t*)((uintptr_t)d + DIALOG_HANDLER_OFFSET);
+}
+
+static inline void dialog_set_handler(struct dialog* d, dialog_handler_t h)
+{
+    *(dialog_handler_t*)((uintptr_t)d + DIALOG_HANDLER_OFFSET) = h;
+}
 extern void
 dialog_handler( void );
 
 /* returns Canon's dialog handler used right now */
 void* get_current_dialog_handler();
+/* returns Canon's current dialog object (for temporarily replacing handler) */
+struct dialog* get_current_dialog();
 
 /* Canon stub */
 void dialog_redraw(struct dialog * dialog);

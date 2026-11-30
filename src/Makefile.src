@@ -116,6 +116,9 @@ ML_SRC_OBJS = \
 	posix.o \
 	util.o \
 	imath.o \
+	exif-thumb.o \
+	boot-log.o \
+	statusbar.o \
 	electronic_level.o \
 	cfn.o \
 	gui.o \
@@ -146,6 +149,7 @@ ML_SRC_OBJS = \
 	greenscreen.o \
 	fps-engio.o \
 	shoot.o \
+	interval.o \
 	hdr.o \
 	lv-img-engio.o \
 	state-object.o \
@@ -173,6 +177,7 @@ ML_SRC_OBJS = \
 	edmac-memcpy.o \
 	patch.o \
 	asm.o \
+	yuv12.o \
 
 
 ML_OBJS-y += $(ML_SRC_OBJS)

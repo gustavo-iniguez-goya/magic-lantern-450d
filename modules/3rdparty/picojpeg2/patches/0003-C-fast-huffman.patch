@@ -1,0 +1,261 @@
+diff --git a/modules/3rdparty/picojpeg2/picojpeg.c b/modules/3rdparty/picojpeg2/picojpeg.c
+index 55e7db2..2e1e3c2 100644
+--- a/modules/3rdparty/picojpeg2/picojpeg.c
++++ b/modules/3rdparty/picojpeg2/picojpeg.c
+@@ -20,6 +20,7 @@ typedef unsigned char   uint8;
+ typedef unsigned short  uint16;
+ typedef signed char     int8;
+ typedef signed short    int16;
++typedef unsigned int    uint32;
+ //------------------------------------------------------------------------------
+ #if PJPG_RIGHT_SHIFT_IS_ALWAYS_UNSIGNED
+ static int16 replicateSignBit16(int8 n)
+@@ -70,6 +71,12 @@ static PJPG_INLINE long arithmeticRightShift8L(long x)
+ // to quickly detect bogus files.
+ #define PJPG_MAX_WIDTH 16384
+ #define PJPG_MAX_HEIGHT 16384
++
++// Fast Huffman decode table.  9 leading bits cover the vast majority of
++// baseline JPEG Huffman codes; longer codes fall back to the bit-at-a-time
++// path.  Four tables * 512 entries * 2 bytes = 4 KB of BSS.
++#define PJPG_FAST_BITS 9
++#define PJPG_FAST_SIZE (1 << PJPG_FAST_BITS)
+ #define PJPG_MAXCOMPSINSCAN 3
+ //------------------------------------------------------------------------------
+ typedef enum
+@@ -160,6 +167,8 @@ typedef struct HuffTableT
+    uint16 mMinCode[16];
+    uint16 mMaxCode[16];
+    uint8 mValPtr[16];
++   // 0 = miss (use slow path); else (code length << 8) | decoded value.
++   uint16 mFast[PJPG_FAST_SIZE];
+ } HuffTable;
+ 
+ // DC - 192
+@@ -188,6 +197,12 @@ static uint8 gInBufLeft;
+ 
+ static uint16 gBitBuf;
+ static uint8 gBitsLeft;
++
++// Separate 32-bit entropy reservoir.  The 16-bit gBitBuf/gBitsLeft pair is
++// kept for marker/header parsing (getBits1); the entropy decoder uses this
++// wider reservoir to peek up to PJPG_FAST_BITS at once.
++static uint32 gEntBits;
++static uint8 gEntBitsLeft;
+ //------------------------------------------------------------------------------
+ static uint16 gImageXSize;
+ static uint16 gImageYSize;
+@@ -230,7 +245,7 @@ static void fillInBuf(void)
+    unsigned char status;
+ 
+    // Reserve a few bytes at the beginning of the buffer for putting back ("stuffing") chars.
+-   gInBufOfs = 4;
++   gInBufOfs = 8;
+    gInBufLeft = 0;
+ 
+    status = (*g_pNeedBytesCallback)(gInBuf + gInBufOfs, PJPG_MAX_IN_BUF_SIZE - gInBufOfs, &gInBufLeft, g_pCallback_data);
+@@ -282,6 +297,51 @@ static PJPG_INLINE uint8 getOctet(uint8 FFCheck)
+ 
+    return c;
+ }
++//------------------------------------------------------------------------------
++static void entReset(void)
++{
++   gEntBits = 0;
++   gEntBitsLeft = 0;
++}
++
++static PJPG_INLINE void entFill(void)
++{
++   while (gEntBitsLeft <= 24)
++   {
++      gEntBits = (gEntBits << 8) | getOctet(1);
++      gEntBitsLeft = (uint8)(gEntBitsLeft + 8);
++   }
++}
++
++static PJPG_INLINE uint32 entPeek(uint8 n)
++{
++   if (gEntBitsLeft < n)
++      entFill();
++   return (gEntBits >> (gEntBitsLeft - n)) & ((1u << n) - 1);
++}
++
++static PJPG_INLINE void entSkip(uint8 n)
++{
++   gEntBitsLeft = (uint8)(gEntBitsLeft - n);
++}
++
++// At a restart marker the stream is byte aligned.  Push whole unread bytes
++// back into the input buffer so processRestart() can find the marker; the
++// remaining partial byte is pad data and is discarded.
++static void entFlushToInput(void)
++{
++   uint8 partial = (uint8)(gEntBitsLeft & 7);
++   uint8 nbytes = (uint8)((gEntBitsLeft - partial) >> 3);
++   uint8 i;
++
++   (void)partial;
++   for (i = 0; i < nbytes; i++)
++      stuffChar((uint8)(gEntBits >> (8 * i)));
++
++   gEntBits = 0;
++   gEntBitsLeft = 0;
++}
++
+ //------------------------------------------------------------------------------
+ static PJPG_INLINE uint16 getBits(uint8 numBits, uint8 FFCheck)
+ {
+@@ -327,26 +387,16 @@ static PJPG_INLINE uint16 getBits1(uint8 numBits)
+ //------------------------------------------------------------------------------
+ static PJPG_INLINE uint16 getBits2(uint8 numBits)
+ {
+-   return getBits(numBits, 1);
++   uint32 v = entPeek(numBits);
++   entSkip(numBits);
++   return (uint16)v;
+ }
+ //------------------------------------------------------------------------------
+ static PJPG_INLINE uint8 getBit(void)
+ {
+-   uint8 ret = 0;
+-   if (gBitBuf & 0x8000) 
+-      ret = 1;
+-   
+-   if (!gBitsLeft)
+-   {
+-      gBitBuf |= getOctet(1);
+-
+-      gBitsLeft += 8;
+-   }
+-   
+-   gBitsLeft--;
+-   gBitBuf <<= 1;
+-   
+-   return ret;
++   uint8 v = (uint8)entPeek(1);
++   entSkip(1);
++   return v;
+ }
+ //------------------------------------------------------------------------------
+ static uint16 getExtendTest(uint8 i)
+@@ -408,7 +458,17 @@ static uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pHuffVal)
+ {
+    uint8 i = 0;
+    uint8 j;
+-   uint16 code = getBit();
++   uint16 code;
++
++   uint16 fast = pHuffTable->mFast[entPeek(PJPG_FAST_BITS)];
++   uint8 fastLen = (uint8)(fast >> 8);
++   if (fastLen)
++   {
++      entSkip(fastLen);
++      return (uint8)fast;
++   }
++
++   code = getBit();
+ 
+    // This func only reads a bit at a time, which on modern CPU's is not terribly efficient.
+    // But on microcontrollers without strong integer shifting support this seems like a 
+@@ -435,7 +495,7 @@ static uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pHuffVal)
+    return pHuffVal[j];
+ }
+ //------------------------------------------------------------------------------
+-static void huffCreate(const uint8* pBits, HuffTable* pHuffTable)
++static void huffCreate(const uint8* pBits, HuffTable* pHuffTable, const uint8* pHuffVal)
+ {
+    uint8 i = 0;
+    uint8 j = 0;
+@@ -469,6 +529,39 @@ static void huffCreate(const uint8* pBits, HuffTable* pHuffTable)
+       if (i > 15)
+          break;
+    }
++
++   // Build the fast lookup table.  Codes longer than PJPG_FAST_BITS are left
++   // as zero and decoded by the bit-at-a-time fallback in huffDecode().
++   for (uint16 fi = 0; fi < PJPG_FAST_SIZE; fi++)
++      pHuffTable->mFast[fi] = 0;
++
++   for (i = 0; i < 16; i++)
++   {
++      uint8 num = pBits[i];
++      uint8 len = (uint8)(i + 1);
++      uint8 vp;
++
++      if (!num || (len > PJPG_FAST_BITS))
++         continue;
++
++      uint8 shift = (uint8)(PJPG_FAST_BITS - len);
++      uint16 start = (uint16)(pHuffTable->mMinCode[i] << shift);
++      uint16 count = (uint16)(1U << shift);
++      vp = pHuffTable->mValPtr[i];
++
++      for (uint16 jj = 0; jj < num; jj++)
++      {
++         uint16 entry = (uint16)(((uint16)len << 8) | pHuffVal[vp + jj]);
++         uint16 idx = (uint16)(start + ((uint16)jj << shift));
++         uint16 k;
++
++         if ((uint32)idx + count > PJPG_FAST_SIZE)
++            continue;
++
++         for (k = 0; k < count; k++)
++            pHuffTable->mFast[idx + k] = entry;
++      }
++   }
+ }
+ //------------------------------------------------------------------------------
+ static HuffTable* getHuffTable(uint8 index)
+@@ -554,7 +647,7 @@ static uint8 readDHTMarker(void)
+ 
+       left = (uint16)(left - totalRead);
+ 
+-      huffCreate(bits, pHuffTable);
++      huffCreate(bits, pHuffTable, pHuffVal);
+    }
+       
+    return 0;
+@@ -965,6 +1058,7 @@ static uint8 init(void)
+    gInBufLeft = 0;
+    gBitBuf = 0;
+    gBitsLeft = 8;
++   entReset();
+ 
+    getBits1(8);
+    getBits1(8);
+@@ -984,8 +1078,8 @@ static void fixInBuffer(void)
+    stuffChar((uint8)(gBitBuf >> 8));
+    
+    gBitsLeft = 8;
+-   getBits2(8);
+-   getBits2(8);
++   entReset();
++   entFill();
+ }
+ //------------------------------------------------------------------------------
+ // Restart interval processing.
+@@ -996,6 +1090,8 @@ static uint8 processRestart(void)
+    uint16 i;
+    uint8 c = 0;
+ 
++   entFlushToInput();
++
+    for (i = 1536; i > 0; i--)
+       if (getChar() == 0xFF)
+          break;
+@@ -1023,11 +1119,11 @@ static uint8 processRestart(void)
+ 
+    gNextRestartNum = (gNextRestartNum + 1) & 7;
+ 
+-   // Get the bit buffer going again
++   // Get the entropy reservoir going again
+ 
+    gBitsLeft = 8;
+-   getBits2(8);
+-   getBits2(8);
++   entReset();
++   entFill();
+    
+    return 0;
+ }

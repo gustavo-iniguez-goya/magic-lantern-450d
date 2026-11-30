@@ -1,0 +1,75 @@
+
+/home/$HOME/work/ROM1.BIN:     file format binary
+
+
+Disassembly of section .data:
+
+ffa77890 <.data+0x277890>:
+ffa77890:	e92d4070 	push	{r4, r5, r6, lr}
+ffa77894:	e1a04000 	mov	r4, r0
+ffa77898:	e1a05001 	mov	r5, r1
+ffa7789c:	e1a03005 	mov	r3, r5
+ffa778a0:	e59f00dc 	ldr	r0, [pc, #220]	; 0xffa77984
+ffa778a4:	e3a01001 	mov	r1, #1
+ffa778a8:	e1a02004 	mov	r2, r4
+ffa778ac:	ebffaad9 	bl	0xffa62418
+ffa778b0:	e3550000 	cmp	r5, #0
+ffa778b4:	13a03000 	movne	r3, #0
+ffa778b8:	03a03001 	moveq	r3, #1
+ffa778bc:	e3540000 	cmp	r4, #0
+ffa778c0:	03833001 	orreq	r3, r3, #1
+ffa778c4:	e3530000 	cmp	r3, #0
+ffa778c8:	e3a06000 	mov	r6, #0
+ffa778cc:	0a000004 	beq	0xffa778e4
+ffa778d0:	e59f00b0 	ldr	r0, [pc, #176]	; 0xffa77988
+ffa778d4:	e3a01006 	mov	r1, #6
+ffa778d8:	ebffaa76 	bl	0xffa622b8
+ffa778dc:	e1a00006 	mov	r0, r6
+ffa778e0:	e8bd8070 	pop	{r4, r5, r6, pc}
+ffa778e4:	e1a01005 	mov	r1, r5
+ffa778e8:	e1540001 	cmp	r4, r1
+ffa778ec:	0a000006 	beq	0xffa7790c
+ffa778f0:	e1a00004 	mov	r0, r4
+ffa778f4:	e1500001 	cmp	r0, r1
+ffa778f8:	80610000 	rsbhi	r0, r1, r0
+ffa778fc:	90601001 	rsbls	r1, r0, r1
+ffa77900:	e1500001 	cmp	r0, r1
+ffa77904:	1afffffa 	bne	0xffa778f4
+ffa77908:	e1a04000 	mov	r4, r0
+ffa7790c:	e59f0078 	ldr	r0, [pc, #120]	; 0xffa7798c
+ffa77910:	e3a01001 	mov	r1, #1
+ffa77914:	e1a02004 	mov	r2, r4
+ffa77918:	ebffaa91 	bl	0xffa62364
+ffa7791c:	e35400ff 	cmp	r4, #255	; 0xff
+ffa77920:	9a000010 	bls	0xffa77968
+ffa77924:	e3a05002 	mov	r5, #2
+ffa77928:	ea000000 	b	0xffa77930
+ffa7792c:	e2855001 	add	r5, r5, #1
+ffa77930:	e35500ff 	cmp	r5, #255	; 0xff
+ffa77934:	e1a01005 	mov	r1, r5
+ffa77938:	e1a00004 	mov	r0, r4
+ffa7793c:	8a000006 	bhi	0xffa7795c
+ffa77940:	eb0ab45a 	bl	0xffd24ab0
+ffa77944:	e3500000 	cmp	r0, #0
+ffa77948:	1afffff7 	bne	0xffa7792c
+ffa7794c:	e1a00004 	mov	r0, r4
+ffa77950:	e1a01005 	mov	r1, r5
+ffa77954:	eb0ab42f 	bl	0xffd24a18
+ffa77958:	e1a04000 	mov	r4, r0
+ffa7795c:	e2855001 	add	r5, r5, #1
+ffa77960:	e35500ff 	cmp	r5, #255	; 0xff
+ffa77964:	9affffec 	bls	0xffa7791c
+ffa77968:	e1a06004 	mov	r6, r4
+ffa7796c:	e59f001c 	ldr	r0, [pc, #28]	; 0xffa77990
+ffa77970:	e3a01001 	mov	r1, #1
+ffa77974:	e1a02006 	mov	r2, r6
+ffa77978:	ebffaa79 	bl	0xffa62364
+ffa7797c:	e1a00006 	mov	r0, r6
+ffa77980:	e8bd8070 	pop	{r4, r5, r6, pc}
+ffa77984:	ffa77838 			; <UNDEFINED> instruction: 0xffa77838
+ffa77988:	ffa77868 			; <UNDEFINED> instruction: 0xffa77868
+ffa7798c:	ffa77870 			; <UNDEFINED> instruction: 0xffa77870
+ffa77990:	ffa77880 			; <UNDEFINED> instruction: 0xffa77880
+ffa77994:	e5d13000 	ldrb	r3, [r1]
+ffa77998:	e5803000 	str	r3, [r0]
+ffa7799c:	e1a0f00e 	mov	pc, lr

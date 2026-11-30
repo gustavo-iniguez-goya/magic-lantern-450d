@@ -58,9 +58,11 @@
 #include "tskmon.h"
 #include "module.h"
 
+extern int ml_taking_pic; /* defined in lens.c, used by the capture tracing */
+
 static CONFIG_INT( "shoot.num", pics_to_take_at_once, 0);
 static CONFIG_INT( "shoot.af",  shoot_use_af, 0 );
-static int snap_sim = 0;
+//static int snap_sim = 0;
 
 void move_lv_afframe(int dx, int dy);
 void display_trap_focus_info();
@@ -75,6 +77,25 @@ int take_fast_pictures( int number );
 #if  !defined(AUDIO_REM_SHOT_POS_X) && !defined(AUDIO_REM_SHOT_POS_Y)
     #define AUDIO_REM_SHOT_POS_X 20
     #define AUDIO_REM_SHOT_POS_Y 40
+#endif
+
+/*
+ * Canon stores Mirror lockup as custom function C.Fn-9 on the 450D
+ * (0 = Disable, 1 = Enable).  GetCFnData() is already stubbed for this
+ * camera, and it only reads the C.Fn byte, so detection is safe.
+ *
+ * We deliberately do NOT enable ML's own get_mlu()/set_mlu() here: on this
+ * port they are stubs, and the existing MLU release code has not been tested
+ * with the 450D.  This helper is used only to warn and to block ML-initiated
+ * captures while Canon's mirror lockup is active.
+ */
+#ifdef CONFIG_450D
+int mlu_is_enabled(void)
+{
+    return (GetCFnData(0, 9) & 0xFF) != 0;
+}
+#else
+int mlu_is_enabled(void) { return 0; }
 #endif
 
 int display_idle()
@@ -123,22 +144,6 @@ static CONFIG_INT("hdr.scripts", hdr_scripts, 0); //1 enfuse, 2 align+enfuse, 3 
 #ifdef CONFIG_BULB
 static int hdr_first_shot_bulb = 0;
 #endif
-
-static CONFIG_INT( "interval.enabled", interval_enabled, 0 );
-static CONFIG_INT( "interval.trigger", interval_trigger, 0 );
-static CONFIG_INT( "interval.time", interval_time, 10 );
-static CONFIG_INT( "interval.start.time", interval_start_time, 3 );
-static CONFIG_INT( "interval.stop.after", interval_stop_after, 0 );
-static CONFIG_INT( "interval.scripts", interval_scripts, 0); //1 bash, 2 ms-dos, 3 text
-//~ static CONFIG_INT( "interval.stop.after", interval_stop_after, 0 );
-
-#define INTERVAL_TRIGGER_LEAVE_MENU 0
-#define INTERVAL_TRIGGER_HALF_SHUTTER 1
-#define INTERVAL_TRIGGER_TAKE_PIC 2
-
-static int intervalometer_pictures_taken = 0;
-static int intervalometer_next_shot_time = 0;
-
 
 #define TRAP_NONE    0
 #define TRAP_ERR_CFN 1
@@ -204,8 +209,190 @@ static CONFIG_INT( "motion.position", motion_detect_position, 0);
 
 static CONFIG_INT("bulb.ramping.man.focus", bramp_manual_speed_focus_steps_per_shot, 0);
 
-static int intervalometer_running = 0;
-int is_intervalometer_running() { return intervalometer_running; }
+/* Exposure changes requested from the ML menu while Canon's piggybacked
+ * menu dialog is locking the properties.  Applied when the menu closes. */
+static int pending_iso = 0;
+static int pending_shutter = 0;
+static int pending_av = 0;
+
+void apply_pending_expo()
+{
+    int pi = pending_iso; pending_iso = 0;
+    int ps = pending_shutter; pending_shutter = 0;
+    int pa = pending_av; pending_av = 0;
+
+    /* Do NOT press the shutter or wait here: doing a half-shutter in the
+     * background can overlap with the user's own shutter press and crashed
+     * the camera.  Just write the properties; Canon's AE may or may not
+     * accept them, but this path is safe. */
+    if (pi)
+    {
+        int ok = lens_set_rawiso(pi);
+        int v = lens_info.raw_iso ? lens_info.raw_iso : pi;
+        prop_request_change(PROP_ISO_AUTO, &v, 4);
+        ML_TRACE(2, "[ML] apply pending iso %d ok=%d raw=%d disp=%d",
+                 pi, ok, lens_info.raw_iso, v);
+    }
+    if (ps)
+    {
+        int ok = lens_set_rawshutter(ps);
+        int v = lens_info.raw_shutter ? lens_info.raw_shutter : ps;
+        prop_request_change(PROP_SHUTTER_AUTO, &v, 4);
+        ML_TRACE(2, "[ML] apply pending shutter %d ok=%d raw=%d disp=%d",
+                 ps, ok, lens_info.raw_shutter, v);
+    }
+    if (pa)
+    {
+        int ok = lens_set_rawaperture(pa);
+        ML_TRACE(2, "[ML] apply pending av %d ok=%d raw=%d",
+                 pa, ok, lens_info.raw_aperture);
+    }
+}
+
+extern struct prop_picstyle_settings picstyle_settings[];
+extern int picstyle_raw_len;
+extern int prop_get_value(unsigned property, void** addr, size_t* len);
+
+static int picstyle_settings_changed = 0;
+static int picstyle_settings_index = 0;
+
+static int picstyle_apply_pending = 0;
+static int picstyle_apply_tries = 0;
+static int picstyle_apply_failed = 0;
+static int picstyle_apply_settings_failed = 0;
+static uint32_t picstyle_apply_next = 0;
+static int picstyle_apply_raw = 0;
+static int picstyle_apply_si = 0;
+static int picstyle_apply_settings = 0;
+
+/* Runtime picture-style property.  On the 450D the generic
+ * prop_request_change() wrapper is compiled out, so route these writes
+ * through the direct helper. */
+static void picstyle_send_raw(int raw, size_t len)
+{
+#ifdef CONFIG_450D
+    prop_request_change_450d(PROP_PICTURE_STYLE, &raw, len);
+#else
+    prop_request_change(PROP_PICTURE_STYLE, &raw, len);
+#endif
+}
+
+/* The 0x0206xxxx settings are persistent and remain read-only on the 450D. */
+static void picstyle_send_settings(int si)
+{
+    if (si <= 0 || si > NUM_PICSTYLES)
+        return;
+
+#ifndef CONFIG_450D
+    prop_request_change(PROP_PICSTYLE_SETTINGS(si), &picstyle_settings[si], 24);
+#endif
+}
+
+/*
+ * Canon locks the picture-style properties while its piggybacked menu dialog
+ * is open.  Queue the values; the shoot task applies them only when Canon is
+ * really idle, then reads them back to verify.
+ */
+void apply_pending_picstyle()
+{
+    picstyle_apply_pending = 1;
+    picstyle_apply_tries = 0;
+    picstyle_apply_failed = 0;
+    picstyle_apply_settings_failed = 0;
+    picstyle_apply_next = get_ms_clock_value() + 500;
+}
+
+static int picstyle_read_raw(void)
+{
+    void* data = 0;
+    size_t len = 0;
+    if (prop_get_value(PROP_PICTURE_STYLE, &data, &len) != 0 || !data) return -1;
+    if (len >= 4) return *(uint32_t*)data;
+    if (len >= 1) return *(uint8_t*)data;
+    return -1;
+}
+
+static void picstyle_apply_step(void)
+{
+    if (!picstyle_apply_pending) return;
+    uint32_t now = get_ms_clock_value();
+    if ((int32_t)(now - picstyle_apply_next) < 0) return;
+    if (gui_menu_shown() || !display_idle()) { picstyle_apply_next = now + 100; return; }
+
+    if (picstyle_apply_tries == 0)
+    {
+        picstyle_apply_raw = lens_info.raw_picstyle;
+        picstyle_apply_si = picstyle_settings_index;
+        picstyle_apply_settings = picstyle_settings_changed;
+        picstyle_settings_changed = 0;
+
+#ifdef CONFIG_450D
+        /* Custom settings stay preview-only on this port. */
+        picstyle_apply_settings_failed = picstyle_apply_settings;
+        picstyle_apply_settings = 0;
+#endif
+
+        ML_TRACE(1, "[ML] picstyle apply start raw=%x idx=%d len=%d",
+                 picstyle_apply_raw, lens_info.picstyle, picstyle_raw_len);
+
+        if (picstyle_apply_raw)
+            picstyle_send_raw(picstyle_apply_raw, picstyle_raw_len);
+
+        if (picstyle_apply_settings)
+            picstyle_send_settings(picstyle_apply_si);
+
+        picstyle_apply_tries = 1;
+        picstyle_apply_next = now + 400;
+        return;
+    }
+
+    int actual = picstyle_read_raw();
+
+    int settings_ok = 1;
+    if (picstyle_apply_settings && picstyle_apply_si > 0 && picstyle_apply_si <= NUM_PICSTYLES)
+    {
+        void* data = 0;
+        size_t len = 0;
+        if (prop_get_value(PROP_PICSTYLE_SETTINGS(picstyle_apply_si), &data, &len) != 0 ||
+            !data || len < 24 ||
+            memcmp(data, &picstyle_settings[picstyle_apply_si], 24) != 0)
+        {
+            settings_ok = 0;
+        }
+    }
+
+    int style_ok = (actual == picstyle_apply_raw);
+
+    if (style_ok && settings_ok)
+    {
+        ML_TRACE(1, "[ML] picstyle apply ok raw=%x settings=%d", actual, picstyle_apply_settings);
+        picstyle_apply_pending = 0;
+        return;
+    }
+
+    if (picstyle_apply_tries >= 3)
+    {
+        ML_TRACE(1, "[ML] picstyle apply FAILED wanted=%x actual=%x settings_ok=%d",
+                 picstyle_apply_raw, actual, settings_ok);
+        picstyle_apply_pending = 0;
+        picstyle_apply_failed = !style_ok;
+        picstyle_apply_settings_failed = !settings_ok;
+        if (!style_ok && actual >= 0)
+        {
+            lens_info.raw_picstyle = actual;
+            lens_info.picstyle = get_prop_picstyle_index(actual);
+        }
+        return;
+    }
+
+    picstyle_apply_tries++;
+    if (!style_ok)
+        picstyle_send_raw(picstyle_apply_raw, picstyle_raw_len);
+    if (!settings_ok)
+        picstyle_send_settings(picstyle_apply_si);
+    picstyle_apply_next = now + 400;
+}
+
 int motion_detect = 0; //int motion_detect_level = 8;
 #ifdef FEATURE_AUDIO_REMOTE_SHOT
 static int audio_release_running = 0;
@@ -213,24 +400,7 @@ static int audio_release_running = 0;
 
 #define TIME_MAX_VALUE 28800 //8 hours
 
-#ifdef FEATURE_INTERVALOMETER
-int get_interval_count()
-{
-    return intervalometer_pictures_taken;
-}
-
-int get_interval_time()
-{
-    return interval_time;
-}
-
-void set_interval_time(int seconds)
-{
-    interval_time = seconds;
-}
-#endif
-
-static const char* format_time_hours_minutes_seconds(int seconds)
+const char* format_time_hours_minutes_seconds(int seconds)
 {
     static char msg[50];
     
@@ -255,6 +425,8 @@ static const char* format_time_hours_minutes_seconds(int seconds)
     return msg;
 }
 
+static volatile int seconds_clock; /* defined below */
+
 int get_bulb_shutter_raw_equiv()
 {
     return shutterf_to_raw(bulb_duration);
@@ -271,7 +443,6 @@ int get_ms_clock_value() { seconds_clock_update(); return miliseconds_clock; }
 uint64_t get_us_clock_value() { seconds_clock_update(); return microseconds_clock; }
 
 int get_ms_clock_value_fast() { return miliseconds_clock; } // fast, but less accurate
-
 
 /**
  * useful for things that shouldn't be done more often than X ms
@@ -310,6 +481,16 @@ int should_run_polling_action(int period_ms, int* last_updated_time)
 
 static void do_this_every_second() // called every second
 {
+    /* low-frequency memory trace: a slow leak shows up here long before the
+     * camera actually runs out of memory */
+    static int memlog_counter = 0;
+    if (++memlog_counter >= 10)
+    {
+        memlog_counter = 0;
+        ML_TRACE(2, "[ML] mem: malloc_free=%d alloc_free=%d",
+                 GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
+    }
+
     #ifdef FEATURE_INTERVALOMETER
     if (intervalometer_running && lens_info.job_state == 0 && !gui_menu_shown() && !get_halfshutter_pressed())
         info_led_blink(1, 50, 0);
@@ -443,6 +624,13 @@ static MENU_UPDATE_FUNC(interval_timer_display)
     timelapse_calc_display(entry, info);
 }
 
+static MENU_UPDATE_FUNC(interval_margin_display)
+{
+    MENU_SET_ENABLED(interval_adaptive);
+    if (!interval_adaptive)
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Enable Adaptive interval first.");
+}
+
 static MENU_UPDATE_FUNC(interval_start_after_display)
 {
     MENU_SET_ICON(MNI_PERCENT, CURRENT_VALUE * 100 / TIME_MAX_VALUE);
@@ -483,6 +671,12 @@ static void(*auto_ettr_intervalometer_wait)(void) = MODULE_FUNCTION(auto_ettr_in
 
 static MENU_UPDATE_FUNC(intervalometer_display)
 {
+    /* Highest severity, and set first, so it wins over the flicker advice
+     * warnings below. */
+    if (!lv && mlu_is_enabled())
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING,
+            "Mirror lockup is ON (Canon C.Fn-9). Set it to 0:Disable.");
+
     if (CURRENT_VALUE)
     {
         int d = get_interval_time();
@@ -644,6 +838,36 @@ void get_afframe_sensor_res(int* W, int* H)
 {
     if (W) *W = afframe[0];
     if (H) *H = afframe[1];
+}
+
+/* AF frame rectangle in the 720x480 overlay coordinate system.
+ * Falls back to a centred 10% box before PROP_LV_AFFRAME has fired. */
+void get_afframe_rect(int* x, int* y, int* w, int* h)
+{
+    if (!x || !y || !w || !h)
+        return;
+
+    if (!afframe[0] || !afframe[1] || !afframe[4] || !afframe[5])
+    {
+        *x = 720/2 - 36;
+        *y = 480/2 - 24;
+        *w = 72;
+        *h = 48;
+        return;
+    }
+
+    int W = afframe[0];
+    int H = afframe[1];
+
+    *x = afframe[2] * 720 / W;
+    *y = afframe[3] * 480 / H;
+    *w = afframe[4] * 720 / W;
+    *h = afframe[5] * 480 / H;
+
+    if (*w < 8) *w = 8;
+    if (*h < 8) *h = 8;
+    *x = COERCE(*x, 0, 720 - *w);
+    *y = COERCE(*y, 0, 480 - *h);
 }
 
 
@@ -1453,7 +1677,11 @@ void ensure_photo_mode()
 static MENU_UPDATE_FUNC(iso_icon_update)
 {
     if (lens_info.iso)
+#ifdef CONFIG_450D
+        MENU_SET_ICON(MNI_PERCENT, COERCE((lens_info.raw_iso - 72) * 100 / (104 - 72), 0, 100));
+#else
         MENU_SET_ICON(MNI_PERCENT, (lens_info.raw_iso - codes_iso[1]) * 100 / (codes_iso[COUNT(codes_iso)-1] - codes_iso[1]));
+#endif
     else 
         MENU_SET_ICON(MNI_AUTO, 0);
 }
@@ -1500,7 +1728,7 @@ static MENU_UPDATE_FUNC(iso_display)
     }
     
     iso_icon_update(entry, info);
-    
+
     MENU_SET_SHORT_NAME(" "); // obvious from value
 }
 #endif
@@ -1545,15 +1773,25 @@ int is_lowgain_iso(int iso)
 
 int is_round_iso(int iso)
 {
+#ifdef CONFIG_450D
+    return is_450d_iso_value(iso) || iso == 0;
+#else
     return is_native_iso(iso) || is_lowgain_iso(iso) || iso == 0
         || iso == 6400 || iso == 12800 || iso == 25600;
+#endif
 }
 
+#ifndef CONFIG_450D
+static int expo_menu_readonly(void) { return 0; }
+#endif
+
 #ifdef FEATURE_EXPO_ISO
+#ifndef CONFIG_450D
 // fixme: these don't work well
 static void
 analog_iso_toggle( void * priv, int sign )
 {
+    if (expo_menu_readonly()) return;
     int r = lens_info.raw_iso;
     unsigned int a; int d;
     split_iso(r, &a, &d);
@@ -1564,6 +1802,7 @@ analog_iso_toggle( void * priv, int sign )
 static void
 digital_iso_toggle( void * priv, int sign )
 {
+    if (expo_menu_readonly()) return;
     int r = lens_info.raw_iso;
     unsigned int a; int d;
     split_iso(r, &a, &d);
@@ -1571,11 +1810,23 @@ digital_iso_toggle( void * priv, int sign )
     while (d > 8 && d < 16) d += sign;
     lens_set_rawiso(a + d);
 }
+#endif
 
 
 void
 iso_toggle( void * priv, int sign )
 {
+    ML_TRACE(3, "[ML] iso_toggle sign=%d raw=%d iso=%d auto=%d",
+             sign, lens_info.raw_iso, lens_info.iso, lens_info.iso_auto);
+#ifdef CONFIG_450D
+    /* Stop at the ends of the Canon 1/3-stop list instead of wrapping to
+     * Auto.  Auto (raw 0) can still step up to ISO 100. */
+    if (lens_info.raw_iso)
+    {
+        if (sign > 0 && lens_info.raw_iso >= 104) return;
+        if (sign < 0 && lens_info.raw_iso <= 72) return;
+    }
+#endif
     int (*iso_checker)(int) = is_round_iso;
     
     if (is_movie_mode())
@@ -1597,6 +1848,8 @@ iso_toggle( void * priv, int sign )
     int i = raw2index_iso(lens_info.raw_iso);
     int i0 = i;
     int k;
+    int target = 0;
+    int success = 0;
     for (k = 0; k < 10; k++)
     {
         i = MOD(i + sign, COUNT(codes_iso));
@@ -1609,10 +1862,31 @@ iso_toggle( void * priv, int sign )
         
         if (priv == (void*)-1 && i == 0)
             break; // no auto iso allowed from shortcuts
-        
-        // did Canon accept our ISO? stop here
-        if (lens_set_rawiso(codes_iso[i]) && lens_info.raw_iso == codes_iso[i])
+
+        if (priv != (void*)-1 && !target) target = codes_iso[i];
+
+        /* Canon locks the exposure properties while its piggybacked menu
+         * dialog is open.  Trying 10 candidates would take ~1.6 s; just
+         * preview this one and apply it from menu_close(). */
+        if (priv != (void*)-1 && gui_menu_shown() && !lv)
             break;
+
+        // did Canon accept our ISO? stop here
+        int ok = lens_set_rawiso(codes_iso[i]);
+        ML_TRACE(3, "[ML] iso_toggle try %d ok=%d raw=%d",
+                 codes_iso[i], ok, lens_info.raw_iso);
+        if (ok && lens_info.raw_iso == codes_iso[i])
+        {
+            success = 1;
+            break;
+        }
+    }
+
+    if (!success && target && gui_menu_shown())
+    {
+        pending_iso = target;
+        lensinfo_preview_iso(target);
+        ML_TRACE(2, "[ML] iso pending %d (applied on menu close)", target);
     }
 }
 
@@ -1673,11 +1947,21 @@ static MENU_UPDATE_FUNC(shutter_display)
 void
 shutter_toggle(void* priv, int sign)
 {
+#ifndef CONFIG_450D
+    if (expo_menu_readonly()) return;
+#endif
+    ML_TRACE(3, "[ML] shutter_toggle sign=%d raw=%d", sign, lens_info.raw_shutter);
     if (!lens_info.raw_shutter) return;
     int i = raw2index_shutter(lens_info.raw_shutter);
     int k;
+    int target = 0;
+    int success = 0;
     for (k = 0; k < 15; k++)
     {
+#ifdef CONFIG_450D
+        if (sign > 0 && codes_shutter[i] >= 152) break;
+        if (sign < 0 && codes_shutter[i] <= 16) break;
+#endif
         int new_i = i;
         new_i = MOD(new_i + sign, COUNT(codes_shutter));
 
@@ -1688,7 +1972,30 @@ shutter_toggle(void* priv, int sign)
         i = new_i;
         if (codes_shutter[i] == 0) continue;
         if (is_movie_mode() && codes_shutter[i] < SHUTTER_1_25) { k--; continue; }  /* there are many values to skip */
-        if (lens_set_rawshutter(codes_shutter[i])) break;
+#ifdef CONFIG_450D
+        if (!is_450d_known_shutter(codes_shutter[i])) continue;
+#endif
+
+        if (priv != (void*)-1 && !target) target = codes_shutter[i];
+
+        if (priv != (void*)-1 && gui_menu_shown() && !lv)
+            break;   // locked by Canon's menu; queue and apply on close
+
+        int ok = lens_set_rawshutter(codes_shutter[i]);
+        ML_TRACE(3, "[ML] shutter_toggle try %d ok=%d raw=%d",
+                 codes_shutter[i], ok, lens_info.raw_shutter);
+        if (ok)
+        {
+            success = 1;
+            break;
+        }
+    }
+
+    if (!success && target && gui_menu_shown())
+    {
+        pending_shutter = target;
+        lensinfo_preview_shutter(target);
+        ML_TRACE(2, "[ML] shutter pending %d (applied on menu close)", target);
     }
 }
 
@@ -1734,12 +2041,17 @@ static MENU_UPDATE_FUNC(aperture_display)
 void
 aperture_toggle( void* priv, int sign)
 {
+    ML_TRACE(3, "[ML] aperture_toggle sign=%d raw=%d", sign, lens_info.raw_aperture);
     if (!lens_info.name[0]) return; // only chipped lenses can change aperture
     if (!lens_info.raw_aperture) return;
     int amin = codes_aperture[1];
     int amax = codes_aperture[COUNT(codes_aperture)-1];
     
     int a = lens_info.raw_aperture;
+#ifdef CONFIG_450D
+    int target = 0;
+    int success = 0;
+#endif
 
     for (int k = 0; k < 4; k++)
     {
@@ -1759,8 +2071,33 @@ aperture_toggle( void* priv, int sign)
         }
         while (a < lens_info.raw_aperture_min || a > lens_info.raw_aperture_max);
 
-        if (lens_set_rawaperture(a)) break;
+#ifdef CONFIG_450D
+        if (round_aperture(a) == a && !target) target = a;
+
+        if (priv != (void*)-1 && gui_menu_shown() && !lv)
+        {
+            if (target) break;   // queue the first valid candidate
+            continue;            // keep looking for a valid candidate
+        }
+#endif
+
+        if (lens_set_rawaperture(a))
+        {
+#ifdef CONFIG_450D
+            success = 1;
+#endif
+            break;
+        }
     }
+
+#ifdef CONFIG_450D
+    if (!success && target && gui_menu_shown())
+    {
+        pending_av = target;
+        lensinfo_preview_aperture(target);
+        ML_TRACE(2, "[ML] av pending %d (applied on menu close)", target);
+    }
+#endif
 }
 
 #endif
@@ -1794,8 +2131,69 @@ void kelvin_toggle( void* priv, int sign )
     lens_set_kelvin(k);
 }
 
+/* WB mode in Canon menu order.  The property values are not sequential:
+ * Auto 0, Daylight 1, Shade 8, Cloudy 2, Tungsten 3, Fluor 4, Flash 5,
+ * Custom 6.  On the 450D there is no Kelvin mode; lens_set_wb_mode() maps
+ * Kelvin to Custom. */
+static const int wb_mode_values[] =
+{
+    WB_AUTO, WB_SUNNY, WB_SHADE, WB_CLOUDY, WB_TUNGSTEN,
+    WB_FLUORESCENT, WB_FLASH, WB_CUSTOM
+};
+static const char *wb_mode_names[] =
+{
+    "Auto", "Daylight", "Shade", "Cloudy", "Tungsten",
+    "Fluor.", "Flash", "Custom"
+};
+
+static int wb_mode_sel;
+
+static int wb_mode_index(int mode)
+{
+    for (unsigned i = 0; i < COUNT(wb_mode_values); i++)
+        if (wb_mode_values[i] == mode)
+            return (int)i;
+    return -1;
+}
+
+static MENU_UPDATE_FUNC(wb_mode_display)
+{
+    int i = wb_mode_index(lens_info.wb_mode);
+    if (i >= 0)
+    {
+        wb_mode_sel = i;
+        MENU_SET_VALUE("%s", wb_mode_names[i]);
+        MENU_SET_ICON(MNI_PERCENT, i * 100 / (COUNT(wb_mode_values) - 1));
+    }
+    else
+    {
+        wb_mode_sel = 0;
+        MENU_SET_VALUE("unknown");
+        MENU_SET_ICON(MNI_AUTO, 0);
+    }
+}
+
+static MENU_SELECT_FUNC(wb_mode_select)
+{
+    int *sel = priv;
+    int i = *sel;
+    i = MOD(i + delta, COUNT(wb_mode_values));
+    *sel = i;
+    lens_set_wb_mode(wb_mode_values[i]);
+}
+
+static MENU_SELECT_FUNC(wb_mode_toggle)
+{
+    int i = wb_mode_index(lens_info.wb_mode);
+    if (i < 0)
+        i = 0;
+    i = MOD(i + delta, COUNT(wb_mode_values));
+    lens_set_wb_mode(wb_mode_values[i]);
+}
+
 PROP_INT( PROP_WB_KELVIN_PH, wb_kelvin_ph );
 
+#ifndef CONFIG_450D
 static MENU_UPDATE_FUNC(kelvin_display)
 {
     if (lens_info.wb_mode == WB_KELVIN)
@@ -1825,10 +2223,15 @@ static MENU_UPDATE_FUNC(kelvin_display)
         MENU_SET_ICON(MNI_AUTO, 0);
     }
 }
+#endif
 
 static MENU_UPDATE_FUNC(kelvin_wbs_display)
 {
+#ifdef CONFIG_450D
+    wb_mode_display(entry, info);
+#else
     kelvin_display(entry, info);
+#endif
 
     if (lens_info.wbs_gm)
     {
@@ -1877,6 +2280,15 @@ static MENU_UPDATE_FUNC(wb_custom_gain_display)
         p==1 ? lens_info.WBGain_R :
         p==2 ? lens_info.WBGain_G :
                lens_info.WBGain_B ;
+
+    if (!raw_value)
+    {
+        /* The 450D may not expose custom WB gains; avoid division by zero. */
+        MENU_SET_VALUE("n/a");
+        MENU_SET_ICON(MNI_PERCENT_OFF, 0);
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Custom WB gains are not available on this camera.");
+        return;
+    }
 
     int multiplier = 1000 * 1024 / raw_value;
     MENU_SET_NAME(
@@ -1932,7 +2344,7 @@ static int crit_wbs_gm(int k)
 {
     if (!lv) return 0;
 
-    k = COERCE(k, -10, 10);
+    k = COERCE(k, WB_SHIFT_MIN - 1, WB_SHIFT_MAX + 1);
     lens_set_wbs_gm(k);
     msleep(750);
 
@@ -1969,8 +2381,8 @@ static void wbs_gm_auto_run()
     gui_stop_menu();
     int c0 = crit_wbs_gm(100); // test current value
     int i;
-    if (c0 > 0) i = bin_search(lens_info.wbs_gm, 10, crit_wbs_gm);
-    else i = bin_search(-9, lens_info.wbs_gm + 1, crit_wbs_gm);
+    if (c0 > 0) i = bin_search(lens_info.wbs_gm, WB_SHIFT_MAX + 1, crit_wbs_gm);
+    else i = bin_search(WB_SHIFT_MIN, lens_info.wbs_gm + 1, crit_wbs_gm);
     lens_set_wbs_gm(i);
     NotifyBoxHide();
     redraw();
@@ -1985,7 +2397,8 @@ static MENU_UPDATE_FUNC(wbs_gm_display)
         ABS(gm)
     );
     MENU_SET_ENABLED(gm);
-    if (gm) MENU_SET_ICON(MNI_PERCENT_ALLOW_OFF, (-gm+9) * 100 / 18);
+    if (gm) MENU_SET_ICON(MNI_PERCENT_ALLOW_OFF,
+                          (WB_SHIFT_MAX - gm) * 100 / (WB_SHIFT_COUNT - 1));
     else MENU_SET_ICON(MNI_PERCENT_OFF, 50);
 }
 
@@ -1993,9 +2406,8 @@ static void
 wbs_gm_toggle( void * priv, int sign )
 {
     int gm = lens_info.wbs_gm;
-    int newgm = MOD((gm + 9 - sign), 19) - 9;
-    newgm = newgm & 0xFF;
-    prop_request_change(PROP_WBS_GM, &newgm, 4);
+    int newgm = MOD((gm - WB_SHIFT_MIN - sign), WB_SHIFT_COUNT) + WB_SHIFT_MIN;
+    lens_set_wbs_gm(newgm);
 }
 
 
@@ -2008,7 +2420,8 @@ static MENU_UPDATE_FUNC(wbs_ba_display)
         ABS(ba)
     );
     MENU_SET_ENABLED(ba);
-    if (ba) MENU_SET_ICON(MNI_PERCENT_ALLOW_OFF, (ba+9) * 100 / 18);
+    if (ba) MENU_SET_ICON(MNI_PERCENT_ALLOW_OFF,
+                          (ba - WB_SHIFT_MIN) * 100 / (WB_SHIFT_COUNT - 1));
     else MENU_SET_ICON(MNI_PERCENT_OFF, 50);
 }
 
@@ -2016,9 +2429,8 @@ static void
 wbs_ba_toggle( void * priv, int sign )
 {
     int ba = lens_info.wbs_ba;
-    int newba = MOD((ba + 9 + sign), 19) - 9;
-    newba = newba & 0xFF;
-    prop_request_change(PROP_WBS_BA, &newba, 4);
+    int newba = MOD((ba - WB_SHIFT_MIN + sign), WB_SHIFT_COUNT) + WB_SHIFT_MIN;
+    lens_set_wbs_ba(newba);
 }
 
 #endif
@@ -2031,6 +2443,8 @@ contrast_toggle( void * priv, int sign )
     int c = lens_get_contrast();
     if (c < -4 || c > 4) return;
     int newc = MOD((c + 4 + sign), 9) - 4;
+    picstyle_settings_changed = 1;
+    picstyle_settings_index = lens_info.picstyle;
     lens_set_contrast(newc);
 }
 
@@ -2051,6 +2465,8 @@ sharpness_toggle( void * priv, int sign )
     int c = lens_get_sharpness();
     if (c < 0 || c > 7) return;
     int newc = MOD(c + sign, 8);
+    picstyle_settings_changed = 1;
+    picstyle_settings_index = lens_info.picstyle;
     lens_set_sharpness(newc);
 }
 
@@ -2070,6 +2486,8 @@ saturation_toggle( void * priv, int sign )
     int c = lens_get_saturation();
     if (c < -4 || c > 4) return;
     int newc = MOD((c + 4 + sign), 9) - 4;
+    picstyle_settings_changed = 1;
+    picstyle_settings_index = lens_info.picstyle;
     lens_set_saturation(newc);
 }
 
@@ -2094,6 +2512,8 @@ color_tone_toggle( void * priv, int sign )
     int c = lens_get_color_tone();
     if (c < -4 || c > 4) return;
     int newc = MOD((c + 4 + sign), 9) - 4;
+    picstyle_settings_changed = 1;
+    picstyle_settings_index = lens_info.picstyle;
     lens_set_color_tone(newc);
 }
 
@@ -2122,41 +2542,61 @@ static char user_picstyle_shortname_1[10] = "";
 static char user_picstyle_shortname_2[10] = "";
 static char user_picstyle_shortname_3[10] = "";
 
-static void copy_picstyle_name(char* fullname, char* shortname, char* name)
+static void copy_picstyle_name(char* fullname, char* shortname, const char* name, int maxlen)
 {
-    snprintf(fullname, 50, "%s", name);
-    // CineStyle => CineS
-    // Flaat_10p => Fl10p
-    // Flaat_2   => Flaa2
-    // Flaat03   => Fla03
-    
-    int L = strlen(name);
-    shortname[0] = name[0];
-    shortname[1] = name[1];
-    shortname[2] = name[2];
-    shortname[3] = name[3];
-    shortname[4] = name[4];
-    shortname[5] = '\0';
-    
-    if (isdigit(name[L-3]))
-        shortname[2] = name[L-3];
-    if (isdigit(name[L-3]) || isdigit(name[L-2]))
-        shortname[3] = name[L-2];
-    if (isdigit(name[L-3]) || isdigit(name[L-2]) || isdigit(name[L-1]))
-        shortname[4] = name[L-1];
+    /*
+     * PROP_PC_FLAVOR* may be absent on this port; the buffer can be shorter
+     * than the 4-byte header.  Never trust the string to be NUL-terminated
+     * or long enough for the 5-character short name.
+     */
+    int L = 0;
+    if (maxlen > 0)
+    {
+        if (maxlen > 80) maxlen = 80; /* property length can be bogus */
+        while (L < maxlen && name[L]) L++;
+    }
+
+    if (L > 0)
+    {
+        /* NOTE: this port's Canon vsnprintf does not implement the '*' precision,
+	 * so "%.*s" produces the literal ".*s".
+         * The buffer is only displayed when
+         * PROP_PICSTYLE_OF_USERDEFn < 0x80 (i.e.: when the user renames a Custom Profile),
+	 * otherwise the hardcoded "UserDefN" labels are used.
+	 * Never use this value for a filename; if that gate is ever removed, replace this with a bounded memcpy.
+	 * On some platforms such as te 450D, the Custom Profiles cannot be renamed.
+	 */
+        snprintf(fullname, 50, "%.*s", L, name);
+    }
+    else
+        fullname[0] = 0;
+
+    memset(shortname, 0, 10);
+    for (int i = 0; i < 5 && i < L; i++)
+        shortname[i] = name[i];
+
+    if (L >= 3)
+    {
+        if (isdigit(name[L-3]))
+            shortname[2] = name[L-3];
+        if (isdigit(name[L-3]) || isdigit(name[L-2]))
+            shortname[3] = name[L-2];
+        if (isdigit(name[L-3]) || isdigit(name[L-2]) || isdigit(name[L-1]))
+            shortname[4] = name[L-1];
+    }
 }
 
 PROP_HANDLER(PROP_PC_FLAVOR1_PARAM)
 {
-    copy_picstyle_name(user_picstyle_name_1, user_picstyle_shortname_1, (char*) buf + 4);
+    copy_picstyle_name(user_picstyle_name_1, user_picstyle_shortname_1, (char*) buf + 4, len > 4 ? (int)len - 4 : 0);
 }
 PROP_HANDLER(PROP_PC_FLAVOR2_PARAM)
 {
-    copy_picstyle_name(user_picstyle_name_2, user_picstyle_shortname_2, (char*) buf + 4);
+    copy_picstyle_name(user_picstyle_name_2, user_picstyle_shortname_2, (char*) buf + 4, len > 4 ? (int)len - 4 : 0);
 }
 PROP_HANDLER(PROP_PC_FLAVOR3_PARAM)
 {
-    copy_picstyle_name(user_picstyle_name_3, user_picstyle_shortname_3, (char*) buf + 4);
+    copy_picstyle_name(user_picstyle_name_3, user_picstyle_shortname_3, (char*) buf + 4, len > 4 ? (int)len - 4 : 0);
 }
 
 static PROP_INT(PROP_PICSTYLE_OF_USERDEF1, picstyle_of_user1);
@@ -2200,6 +2640,7 @@ static MENU_UPDATE_FUNC(picstyle_display)
     int i = picstyle_rec && RECORDING ? picstyle_before_rec : (int)lens_info.picstyle;
     
     MENU_SET_VALUE(
+        "%s",
         get_picstyle_name(get_prop_picstyle_from_index(i))
     );
 
@@ -2219,6 +2660,11 @@ static MENU_UPDATE_FUNC(picstyle_display)
             ABS(lens_get_from_other_picstyle_color_tone(i)) < 10 ? lens_get_from_other_picstyle_color_tone(i) : 0
         );
     
+    if (picstyle_apply_failed)
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Camera did not accept the picture style change; use Canon menu.");
+    else if (picstyle_apply_settings_failed)
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Style applied; custom settings need Canon's menu.");
+
     MENU_SET_ENABLED(1);
 }
 
@@ -2236,13 +2682,15 @@ static void
 picstyle_toggle(void* priv, int sign )
 {
     if (RECORDING) return;
-    int p = lens_info.picstyle;
-    p = MOD(p + sign - 1, NUM_PICSTYLES) + 1;
-    if (p)
-    {
-        p = get_prop_picstyle_from_index(p);
-        prop_request_change(PROP_PICTURE_STYLE, &p, 4);
-    }
+    int newp = MOD(lens_info.picstyle + sign - 1, NUM_PICSTYLES) + 1;
+    int raw = get_prop_picstyle_from_index(newp);
+
+    /* Move the pickbox immediately; Canon may ignore writes while its menu is open. */
+    lens_info.picstyle = newp;
+    lens_info.raw_picstyle = raw;
+
+    if (raw)
+        picstyle_send_raw(raw, 4);
 }
 
 #ifdef FEATURE_REC_PICSTYLE
@@ -2256,6 +2704,7 @@ static MENU_UPDATE_FUNC(picstyle_rec_sub_display)
     }
     
     MENU_SET_VALUE(
+        "%s",
         get_picstyle_name(get_prop_picstyle_from_index(picstyle_rec))
     );
     //~ MENU_SET_RINFO(
@@ -2288,7 +2737,7 @@ static void rec_picstyle_change(int rec)
             if (p)
             {
                 NotifyBox(2000, "Picture Style : %s", get_picstyle_name(p));
-                prop_request_change(PROP_PICTURE_STYLE, &p, 4);
+                picstyle_send_raw(p, 4);
             }
         }
         else if (prev == 2 && rec == 0) // recording => will stop
@@ -2297,7 +2746,7 @@ static void rec_picstyle_change(int rec)
             if (p)
             {
                 NotifyBox(2000, "Picture Style : %s", get_picstyle_name(p));
-                prop_request_change(PROP_PICTURE_STYLE, &p, 4);
+                picstyle_send_raw(p, 4);
             }
             picstyle_before_rec = 0;
         }
@@ -2776,11 +3225,18 @@ void ensure_bulb_mode()
         if (get_expsim() == 2) set_expsim(1);
         lens_set_rawaperture(a);
     #else
+        #ifdef CONFIG_450D
+        /* The 450D has no separate B dial mode: bulb is M + raw Tv 12.
+         * The generic prop_request_change() wrapper is disabled on this
+         * port, so use the direct helper. */
+        lens_set_bulb_shutter_450d();
+        #else
         if (shooting_mode != SHOOTMODE_M)
             set_shooting_mode(SHOOTMODE_M);
         int shutter = SHUTTER_BULB;
         prop_request_change( PROP_SHUTTER, &shutter, 4 );
         prop_request_change( PROP_SHUTTER_AUTO, &shutter, 4 );  /* todo: is this really needed? */
+        #endif
     #endif
     
     SetGUIRequestMode(0);
@@ -2822,9 +3278,16 @@ bulb_take_pic(int duration)
 
 
     //~ NotifyBox(2000,  "Bulb: %d ", duration); msleep(2000);
+#ifdef CONFIG_450D
+    duration = MAX(duration, BULB_MIN_EXPOSURE);
+#else
     duration = MAX(duration, BULB_MIN_EXPOSURE) + BULB_EXPOSURE_CORRECTION;
+#endif
     int s0r = lens_info.raw_shutter; // save settings (for restoring them back)
     int m0r = shooting_mode;
+    int fn0 = get_shooting_card()->file_number;
+    ML_TRACE(2, "[ML] bulb_take_pic duration=%dms drive=%d fn=%d js=%d burst=%d",
+             duration, drive_mode, fn0, lens_info.job_state, burst_count);
 
     ensure_bulb_mode();
     
@@ -2833,17 +3296,21 @@ bulb_take_pic(int duration)
     msleep(100);
     
     int d0 = -1;
-    int initial_delay = 300;
+    int initial_delay = 0;
     
     switch (drive_mode)
     {
         case DRIVE_SELFTIMER_2SEC:
-            duration += 2000;
             initial_delay = 2000;
+            #ifndef CONFIG_450D
+            duration += 2000;
+            #endif
             break;
         case DRIVE_SELFTIMER_REMOTE:
-            duration += 10000;
             initial_delay = 10000;
+            #ifndef CONFIG_450D
+            duration += 10000;
+            #endif
             break;
         default:
             d0 = set_drive_single();
@@ -2852,12 +3319,74 @@ bulb_take_pic(int duration)
     
     //~ NotifyBox(3000, "BulbStart (%d)", duration); msleep(1000);
     
+#ifdef CONFIG_450D
+    if (initial_delay)
+        msleep(initial_delay);
+
+    /* Close any stale remote-bulb start, then open the shutter. */
+    lens_bulb_end_450d();
+    msleep(50);
+#endif
+
+    int t_start;
+    int t_end;
+    int bulb_ok = 0;
+
+#ifdef CONFIG_450D
+    if (duration >= 1000)
+    {
+        lens_bulb_start_450d();
+
+        /* 0x80030025 becomes 1 one second after the shutter opens.  Wait
+         * for the stale value to clear first, then for the 0 -> 1 edge. */
+        int waited = 0;
+        int seen_zero = 0;
+        while (waited < 3000)
+        {
+            int bt = lens_bulb_time_450d();
+            if (bt == 0)
+                seen_zero = 1;
+            if (seen_zero && bt >= 1)
+            {
+                bulb_ok = 1;
+                break;
+            }
+            msleep(10);
+            waited += 10;
+        }
+
+        if (!bulb_ok)
+        {
+            ML_TRACE(1, "[ML] bulb_take_pic: bulb-time counter timeout");
+            lens_bulb_end_450d();
+            canceled = 1;
+        }
+        else
+        {
+            /* Back-date the open time by one second: the counter goes to 1
+             * one second after the shutter opened. */
+            t_start = get_ms_clock_value() - 1000;
+        }
+    }
+    else
+    {
+        lens_bulb_start_450d();
+        msleep(100);
+        t_start = get_ms_clock_value();
+        bulb_ok = 1;
+    }
+#else
     SW1(1,300);
-    
-    int t_start = get_ms_clock_value();
-    int t_end = t_start + duration;
+    t_start = get_ms_clock_value();
     SW2(1, initial_delay);
-    
+    bulb_ok = 1;
+#endif
+
+    if (!bulb_ok)
+        goto bulb_end;
+
+    t_end = t_start + duration;
+
 #ifdef FEATURE_BULB_TIMER_SHOW_PREVIOUS_PIC
     int display_forced_on = 0;
 #endif
@@ -2909,14 +3438,7 @@ bulb_take_pic(int duration)
                 #ifdef FEATURE_INTERVALOMETER
                 if(intervalometer_running)
                 {
-                    static char msg[60];
-                    snprintf(msg, sizeof(msg),
-                             " Intervalometer: %s  \n"
-                             " Pictures taken: %d  ",
-                             format_time_hours_minutes_seconds(intervalometer_next_shot_time - seconds_clock),
-                             intervalometer_pictures_taken);
-                    if (interval_stop_after) { STR_APPEND(msg, "/ %d", interval_stop_after); }
-                    bmp_printf(FONT_LARGE, 50, 310, msg);
+                    intervalometer_statusbar_step(1);
                 }
                 #endif
             }
@@ -2938,27 +3460,49 @@ bulb_take_pic(int duration)
         if (s % 60 == 1) { msleep(200); _card_led_on(); msleep(10); _card_led_off(); if (s/60) beep_times(s/60); }
         
         // exposure was canceled earlier by user
+        #ifndef CONFIG_450D
         if (job_state_ready_to_take_pic()) 
         {
             canceled = 1;
             beep();
             break;
         }
+        #endif
     }
     
+    #ifdef CONFIG_450D
+    while (get_ms_clock_value() < t_end)
+        msleep(MIN_MSLEEP);
+    #else
     while (get_ms_clock_value() < t_end && !job_state_ready_to_take_pic())
         msleep(MIN_MSLEEP);
+    #endif
     
+bulb_end:
     //~ NotifyBox(3000, "BulbEnd");
     
+#ifdef CONFIG_450D
+    lens_bulb_end_450d();
+#else
     SW2(0,0);
     SW1(0,0);
+#endif
     
+    ML_TRACE(2, "[ML] bulb_take_pic end sent fn=%d (was %d) js=%d canceled=%d",
+             get_shooting_card()->file_number, fn0, lens_info.job_state, canceled);
+
     lens_wait_readytotakepic(64);
     lens_cleanup_af();
     if (d0 >= 0) lens_set_drivemode(d0);
+#ifdef CONFIG_450D
+    if (s0r == SHUTTER_BULB)
+        lens_set_bulb_shutter_450d();
+    else if (s0r)
+        lens_set_rawshutter(s0r);
+#else
     prop_request_change( PROP_SHUTTER, &s0r, 4 );
     prop_request_change( PROP_SHUTTER_AUTO, &s0r, 4);
+#endif
     set_shooting_mode(m0r);
     msleep(200);
     
@@ -3157,7 +3701,10 @@ static MENU_UPDATE_FUNC(expo_lock_display)
             expo_lock_av ? "Av," : "",
             expo_lock_iso ? "ISO," : ""
         );
-        info->value[strlen(info->value)-1] = 0; // trim last comma
+        if (info->value[0])
+            info->value[strlen(info->value)-1] = 0; // trim last comma
+        else
+            MENU_SET_VALUE("OFF");
     }
 
     if (lens_info.name[0] && lens_info.raw_aperture && lens_info.raw_shutter && lens_info.raw_iso && !menu_active_but_hidden())
@@ -3533,6 +4080,20 @@ static struct menu_entry shoot_menus[] = {
                 .icon_type  = IT_PERCENT,
                 .unit       = UNIT_TIME,
                 .help = "Duration between two shots.",
+            },
+            {
+                .name = "Adaptive interval",
+                .priv       = &interval_adaptive,
+                .max        = 1,
+                .help = "Wait for the exposure/bracket to finish before the next shot.",
+            },
+            {
+                .name = "Adaptive margin",
+                .priv       = &interval_margin,
+                .max        = 30,
+                .update     = interval_margin_display,
+                .unit       = UNIT_TIME,
+                .help = "Extra seconds after the exposure/bracket ends.",
             },
             {
                 .name = "Start trigger",
@@ -4018,12 +4579,31 @@ static struct menu_entry expo_menus[] = {
     {
         .name = "White Balance",
         .update    = kelvin_wbs_display,
+#ifdef CONFIG_450D
+        .select     = wb_mode_toggle,
+#else
         .select     = kelvin_toggle,
-        .help  = "Adjust Kelvin white balance and GM/BA WBShift.",
+#endif
+        .help  = "Adjust white balance and GM/BA WBShift.",
+#ifdef CONFIG_450D
+        .help2 = "Advanced: WBShift and custom WB multipliers.",
+#else
         .help2 = "Advanced: WBShift, RGB multipliers, Push-button WB...",
+#endif
         .edit_mode = EM_MANY_VALUES_LV,
         .submenu_width = 700,
         .children =  (struct menu_entry[]) {
+            {
+                .name = "WB mode",
+                .priv = &wb_mode_sel,
+                .max = COUNT(wb_mode_values) - 1,
+                .choices = wb_mode_names,
+                .update = wb_mode_display,
+                .select = wb_mode_select,
+                .help = "Select Auto, Daylight, Shade, Cloudy, Tungsten, Fluor., Flash or Custom.",
+                .edit_mode = EM_MANY_VALUES_LV,
+            },
+#ifndef CONFIG_450D
             {
                 .name = "White Balance",
                 .update    = kelvin_display,
@@ -4031,12 +4611,13 @@ static struct menu_entry expo_menus[] = {
                 .help = "Adjust Kelvin white balance.",
                 .edit_mode = EM_MANY_VALUES_LV,
             },
+#endif
             {
                 .name = "WBShift G/M",
                 .update = wbs_gm_display, 
                 .select = wbs_gm_toggle,
-                .min = -9,
-                .max = 9,
+                .min = WB_SHIFT_MIN,
+                .max = WB_SHIFT_MAX,
                 .icon_type = IT_PERCENT_OFF,
                 .help = "Green-Magenta white balance shift, for fluorescent lights.",
                 .edit_mode = EM_MANY_VALUES_LV,
@@ -4045,8 +4626,8 @@ static struct menu_entry expo_menus[] = {
                 .name = "WBShift B/A",
                 .update = wbs_ba_display, 
                 .select = wbs_ba_toggle, 
-                .min = -9,
-                .max = 9,
+                .min = WB_SHIFT_MIN,
+                .max = WB_SHIFT_MAX,
                 .icon_type = IT_PERCENT_OFF,
                 .help = "Blue-Amber WBShift; 1 unit = 5 mireks on Kelvin axis.",
                 .edit_mode = EM_MANY_VALUES_LV,
@@ -4088,12 +4669,14 @@ static struct menu_entry expo_menus[] = {
                 .select = wbs_gm_auto,
                 .help = "LiveView: adjust Green-Magenta once for the current scene."
             },*/
+#ifndef CONFIG_450D
             {
                 .name = "Auto adjust Kelvin + G/M",
                 .select = kelvin_n_gm_auto,
                 .help = "LiveView: adjust Kelvin and G-M once (Push-button WB).",
                 .depends_on = DEP_LIVEVIEW,
             },
+#endif
             MENU_EOL
         },
     },
@@ -4120,6 +4703,7 @@ static struct menu_entry expo_menus[] = {
                 .edit_mode = EM_MANY_VALUES_LV,
                 .update = iso_icon_update,
             },
+            #ifndef CONFIG_450D
             {
                 .name = "Canon analog ISO",
                 .help = "Analog ISO component (ISO at which the sensor is driven).",
@@ -4140,6 +4724,7 @@ static struct menu_entry expo_menus[] = {
                 .depends_on = DEP_MANUAL_ISO,
                 .icon_type = IT_DICE_OFF,
             },
+            #endif
             #ifdef FEATURE_EXPO_ISO_DIGIC
             {
                 .name = "ML digital ISO",
@@ -4434,85 +5019,36 @@ void hdr_create_script(int f0, int focus_stack)
 }
 #endif // HDR/FST
 
-#ifdef FEATURE_INTERVALOMETER
-
-// create a post script for sorting intervalometer sequences,
-// starting from file number f0 till the current file_number
-void interval_create_script(int f0)
-{
-    if (!interval_scripts) return;
-    
-    int steps = MOD(get_shooting_card()->file_number - f0 + 1, 10000);
-    if (steps <= 1) return;
-    
-    char name[100];
-    if(interval_scripts == 1)
-    {
-        snprintf(name, sizeof(name), "%s/INTERVAL.sh", get_dcim_dir());
-    }
-    else if(interval_scripts == 2)
-    {
-        snprintf(name, sizeof(name), "%s/INTERVAL.bat", get_dcim_dir());
-    }
-    else if(interval_scripts == 3)
-    {
-        snprintf(name, sizeof(name), "%s/INTERVAL.txt", get_dcim_dir());
-    }
-    else
-    {
-        return;
-    }
-    
-    int append_header = !is_file(name);
-    FILE * f = FIO_CreateFileOrAppend(name);
-    
-    if (!f)
-    {
-        bmp_printf( FONT_LARGE, 30, 30, "FIO_CreateFileOrAppend: error for %s", name );
-        return;
-    }
-    
-    if (interval_scripts == 1)
-    {
-        if (append_header)
-        {
-            my_fprintf(f, "#!/bin/bash \n");
-        }
-        my_fprintf(f, "\nmkdir INT_%04d\n", f0);
-        for(int i = 0; i < steps; i++ )
-        {
-            my_fprintf(f, "mv %s%04d.* INT_%04d\n", get_file_prefix(), MOD(f0 + i, 10000), f0);
-        }
-    }
-    else if (interval_scripts == 2)
-    {
-        my_fprintf(f, "\nMD INT_%04d\n", f0);
-        for(int i = 0; i < steps; i++ )
-        {
-            my_fprintf(f, "MOVE %s%04d.* INT_%04d\n", get_file_prefix(), MOD(f0 + i, 10000), f0);
-        }
-    }
-    else if(interval_scripts == 3)
-    {
-        my_fprintf(f, "\n*** New Sequence ***\n");
-        for(int i = 0; i < steps; i++ )
-        {
-            my_fprintf(f, "%s%04d.*\n", get_file_prefix(), MOD(f0 + i, 10000));
-        }
-    }
-    
-    FIO_CloseFile(f);
-    NotifyBox(5000, "Saved %s", name);
-}
-#endif // FEATURE_INTERVALOMETER
-
 // normal pic, silent pic, bulb pic...
 // returns zero if successful, nonzero otherwise (user canceled, module error, etc)
 int take_a_pic(int should_af)
 {
+    uint32_t t0 = get_ms_clock_value();
+    int fn0 = get_shooting_card()->file_number;
+    int bulb = is_bulb_mode();
+    ML_TRACE(2, "[ML] take_a_pic enter af=%d lv=%d gui=%d mode=%d disp=%d fn=%d js=%d burst=%d uil=%x bulb=%d shutter=%d drive=%d ml_taking=%d",
+             should_af, lv, gui_state, CURRENT_GUI_MODE, DISPLAY_IS_ON, fn0,
+             lens_info.job_state, burst_count, icu_uilock, bulb,
+             lens_info.raw_shutter, drive_mode, ml_taking_pic);
+
+    /*
+     * Safety net for the intervalometer, HDR bracketing, trap focus, motion
+     * detect and every other ML-initiated capture path: do not release the
+     * shutter in photo mode while Canon C.Fn-9 (Mirror lockup) is enabled.
+     * The first release would only lock the mirror up, and the next one can
+     * crash the camera.
+     */
+    if (!lv && mlu_is_enabled())
+    {
+        ML_TRACE(1, "[ML] take_a_pic refused: Canon C.Fn-9 mirror lockup is ON");
+        beep();
+        return 1;
+    }
+
     int canceled = 0;
     #ifdef FEATURE_SNAP_SIM
     if (snap_sim) {
+        ML_TRACE(2, "[ML] take_a_pic: snap_sim");
         beep();
         _card_led_on();
         display_off();
@@ -4529,23 +5065,31 @@ int take_a_pic(int should_af)
     if ((cbr_result = module_exec_cbr(CBR_CUSTOM_PICTURE_TAKING)) == CBR_RET_CONTINUE)
     #endif
     {
-        if (is_bulb_mode())
+        if (bulb)
         {
             /* bulb mode? take a bulb exposure with bulb timer settings */
+            ML_TRACE(2, "[ML] take_a_pic: BULB path (%dms) after %dms", bulb_duration * 1000, (int)(get_ms_clock_value() - t0));
             canceled = bulb_take_pic(bulb_duration * 1000);
         }
         else
         {
+            ML_TRACE(2, "[ML] take_a_pic: normal lens_take_picture after %dms", (int)(get_ms_clock_value() - t0));
             lens_take_picture(64, should_af);
         }
     }
 #ifdef CONFIG_MODULES
     else
     {
+        ML_TRACE(2, "[ML] take_a_pic: module CBR handled it (%d)", cbr_result);
         return cbr_result != CBR_RET_STOP;
     }
 #endif
+    ML_TRACE(2, "[ML] take_a_pic: release returned in %dms fn=%d (was %d) js=%d",
+             (int)(get_ms_clock_value() - t0), get_shooting_card()->file_number, fn0, lens_info.job_state);
     lens_wait_readytotakepic(64);
+    ML_TRACE(2, "[ML] take_a_pic done %dms canceled=%d fn=%d (was %d)",
+             (int)(get_ms_clock_value() - t0), canceled,
+             get_shooting_card()->file_number, fn0);
     return canceled;
 }
 
@@ -4933,7 +5477,7 @@ static void hdr_take_pics(int steps, int step_size, int skip0)
         msleep(100);
     }
 
-    #ifdef CONFIG_BULB
+    #if defined(CONFIG_BULB) && defined(FEATURE_BULB_TIMER)
     // first exposure is bulb mode
     if(is_bulb_mode() && bulb_timer)
     {
@@ -5308,76 +5852,17 @@ void display_trap_focus_info()
 #endif
 }
 
-void intervalometer_stop()
-{
-#ifdef FEATURE_INTERVALOMETER
-    if (intervalometer_running)
-    {
-        intervalometer_running = 0;
-        NotifyBox(2000, "Intervalometer stopped.");
-        interval_create_script(MOD(get_shooting_card()->file_number - intervalometer_pictures_taken + 1, 10000));
-        //~ display_on();
-    }
-#endif
-}
-
-static void intervalometer_check_trigger()
-{
-    if (interval_enabled)
-    {
-        if (gui_menu_shown()) /* in ML menu */
-        {
-            /* if we use the Leave Menu option, just trigger it (will start running as soon as we are leaving the menu) */
-            /* if we use some other trigger, disable it and require a re-trigger (maybe we changed some setting) */
-            intervalometer_running = (interval_trigger == INTERVAL_TRIGGER_LEAVE_MENU);
-        }
-        else /* outside menu */
-        {
-            if (!intervalometer_running)
-            {
-                /* intervalometer expecting some kind of trigger? say so */
-                if (interval_trigger != INTERVAL_TRIGGER_LEAVE_MENU)
-                {
-                    bmp_printf(FONT_LARGE, 50, 310, 
-                        " Intervalometer: waiting for %s...\n",
-                            interval_trigger == INTERVAL_TRIGGER_HALF_SHUTTER ? "half-shutter" : "first picture"
-                    );
-                }
-                
-                if (interval_trigger == INTERVAL_TRIGGER_HALF_SHUTTER)
-                {
-                    /* trigger intervalometer start on half shutter */
-                    if (get_halfshutter_pressed())
-                    {
-                        /* require a somewhat long press to avoid trigger on menu close */
-                        msleep(500);
-                        if (get_halfshutter_pressed())
-                        {
-                            beep();
-                            redraw();
-                            intervalometer_running = 1;
-                            while (get_halfshutter_pressed()) msleep(100);
-                        }
-                    }
-                }
-                
-                /* INTERVAL_TRIGGER_TAKE_PIC was already handled in the HDR bracketing trigger */
-            }
-        }
-    }
-    else
-    {
-        /* if intervalometer is disabled from menu, make sure it's not running */
-        intervalometer_running = 0;
-    }
-}
-
 int handle_intervalometer(struct event * event)
 {
 #ifdef FEATURE_INTERVALOMETER
     // stop intervalometer with MENU or PLAY
     if (!IS_FAKE(event) && (event->param == BGMT_MENU || event->param == BGMT_PLAY) && !gui_menu_shown())
+    {
+        ML_TRACE(2, "[ML] handle_intervalometer: stop on %s menu=%d hs=%d",
+                 event->param == BGMT_MENU ? "MENU" : "PLAY",
+                 gui_menu_shown(), get_halfshutter_pressed());
         intervalometer_stop();
+    }
 #endif
     return 1;
 }
@@ -5465,7 +5950,12 @@ int is_continuous_drive()
 
 int take_fast_pictures( int number )
 {
+    uint32_t t0 = get_ms_clock_value();
+    int fn0 = get_shooting_card()->file_number;
     int canceled = 0;
+    ML_TRACE(2, "[ML] take_fast_pictures enter n=%d drive=%d cont=%d bulb=%d af=%d fn=%d js=%d burst=%d",
+             number, drive_mode, is_continuous_drive(), is_bulb_mode(), shoot_use_af,
+             fn0, lens_info.job_state, burst_count);
     // take fast pictures
 #ifdef CONFIG_PROP_REQUEST_CHANGE
     if ( number > 1 && is_continuous_drive() && !is_bulb_mode() && !snap_sim)
@@ -5499,10 +5989,14 @@ int take_fast_pictures( int number )
     {
         for (int i = 0; i < number; i++)
         {
+            ML_TRACE(3, "[ML] take_fast_pictures: shot %d/%d", i + 1, number);
             canceled = take_a_pic(shoot_use_af ? AF_ENABLE : AF_DISABLE);
             if(canceled) break;
         }
     }
+    ML_TRACE(2, "[ML] take_fast_pictures done n=%d canceled=%d fn=%d (was %d) t=%dms",
+             number, canceled, get_shooting_card()->file_number, fn0,
+             (int)(get_ms_clock_value() - t0));
     return canceled;
 }
 
@@ -5640,13 +6134,7 @@ shoot_task( void* unused )
     
     
 #ifdef FEATURE_INTERVALOMETER
-    if (interval_enabled && interval_trigger == 0)
-    {
-        /* auto-start intervalometer, but wait for at least 15 seconds */
-        /* (to give the user a chance to turn it off) */
-        intervalometer_running = 1;
-        intervalometer_next_shot_time = seconds_clock + MAX(interval_start_time, 15);
-    }
+    interval_auto_start();
 #endif
     
     /*int loops = 0;
@@ -5668,6 +6156,9 @@ shoot_task( void* unused )
         int err = msg_queue_receive(shoot_task_mqueue, (struct event**)&msg, delay);        
 
         priority_feature_enabled = 0;
+
+        /* apply queued picture-style changes once Canon is idle */
+        picstyle_apply_step();
 
         /* when we received a message, redraw immediately */
         if (k%5 == 0 || !err) misc_shooting_info();
@@ -5846,16 +6337,7 @@ shoot_task( void* unused )
                 }
                 #endif
                 #ifdef FEATURE_INTERVALOMETER
-                if(interval_enabled && interval_trigger == INTERVAL_TRIGGER_TAKE_PIC && !intervalometer_running)
-                {
-                    intervalometer_running = 1;
-                    intervalometer_pictures_taken = 1;
-                    int dt = get_interval_time();
-                    intervalometer_next_shot_time = COERCE(intervalometer_next_shot_time + dt, seconds_clock, seconds_clock + dt);
-#ifdef CONFIG_MODULES
-                    module_exec_cbr(CBR_INTERVALOMETER);
-#endif
-                }
+                interval_note_picture_taken();
                 #endif
             }
             picture_was_taken_flag = 0;
@@ -6182,90 +6664,44 @@ shoot_task( void* unused )
         #endif // motion detect
         
         #ifdef FEATURE_INTERVALOMETER        
-        #define SECONDS_REMAINING (intervalometer_next_shot_time - seconds_clock)
-        #define SECONDS_ELAPSED (seconds_clock - seconds_clock_0)
-        
-        intervalometer_check_trigger();
-        
+        interval_tick();
+        intervalometer_statusbar_step(0);
+
         if (intervalometer_running)
         {
-            int seconds_clock_0 = seconds_clock;
-            int display_turned_off = 0;
-            //~ int images_compared = 0;
-            msleep(20);
-            while (SECONDS_REMAINING > 0 && !ml_shutdown_requested)
-            {
-                int dt = get_interval_time();
-                msleep(dt < 5 ? 20 : 300);
+            if (!interval_wait_for_shot())
+                continue;
 
-                intervalometer_check_trigger();
-                if (!intervalometer_running) break; // from inner loop only
-                
-                if (gui_menu_shown() || get_halfshutter_pressed())
-                {
-                    wait_till_next_second();
+#ifdef CONFIG_MODULES
+            /* The 450D port never invoked CBR_PRE_SHOOT.  Modules need it to
+             * prepare properties (for example tl_video's JPEG size) before
+             * the intervalometer's first release. */
+            module_exec_cbr(CBR_PRE_SHOOT);
+#endif
 
-                    if (intervalometer_pictures_taken == 0)
-                    {
-                        intervalometer_next_shot_time = seconds_clock + MAX(interval_start_time, 1);
-                    }
-                    else
-                    {
-                        intervalometer_next_shot_time++;
-                        if (!gui_menu_shown()) beep();
-                    }
-                    continue;
-                }
-                
-                static char msg[60];
-                snprintf(msg, sizeof(msg),
-                                " Intervalometer: %s  \n"
-                                " Pictures taken: %d  ", 
-                                format_time_hours_minutes_seconds(SECONDS_REMAINING),
-                                intervalometer_pictures_taken);
-                if (interval_stop_after) { STR_APPEND(msg, "/ %d", interval_stop_after); }
-                bmp_printf(FONT_LARGE, 50, 310, msg);
+            int dt = interval_prepare_shot();
 
-                if (interval_stop_after && (int)intervalometer_pictures_taken >= (int)(interval_stop_after))
-                    intervalometer_stop();
-                
-                if (PLAY_MODE && SECONDS_ELAPSED >= image_review_time)
-                {
-                    exit_play_qr_mode();
-                }
-
-                if (lens_info.job_state == 0 && liveview_display_idle() && intervalometer_running && !display_turned_off)
-                {
-                    idle_force_powersave_now();
-                    display_turned_off = 1; // ... but only once per picture (don't be too aggressive)
-                }
-            }
-
-            if (interval_stop_after && (int)intervalometer_pictures_taken >= (int)(interval_stop_after))
-                intervalometer_stop();
-
-            if (PLAY_MODE) exit_play_qr_mode();
-            
-            if (!intervalometer_running) continue; // back to start of shoot_task loop
-            if (gui_menu_shown() || get_halfshutter_pressed()) continue;
-
-            int dt = get_interval_time();
-            // compute the moment for next shot; make sure it stays somewhat in sync with the clock :)
-            //~ intervalometer_next_shot_time = intervalometer_next_shot_time + dt;
-            intervalometer_next_shot_time = COERCE(intervalometer_next_shot_time + dt, seconds_clock, seconds_clock + dt);
-            
             #ifdef FEATURE_MLU
             mlu_step(); // who knows who has the idea of changing drive mode with intervalometer active :)
             #endif
             int canceled = 0;
+            int shots = 1;
+            int fn_before = get_shooting_card()->file_number;
+            uint32_t shot_t0 = get_ms_clock_value();
+            ML_TRACE(2, "[ML] interval shot #%d dt=%d lv=%d gui=%d disp=%d mode=%d menu=%d hs=%d js=%d burst=%d uil=%x bulb=%d shutter=%d drive=%d ml_taking=%d fn=%d",
+                     intervalometer_pictures_taken + 1, dt, lv, gui_state, DISPLAY_IS_ON,
+                     CURRENT_GUI_MODE, gui_menu_shown(), get_halfshutter_pressed(),
+                     lens_info.job_state, burst_count, icu_uilock, is_bulb_mode(),
+                     lens_info.raw_shutter, drive_mode, ml_taking_pic, fn_before);
             if (dt == 0) // crazy mode - needs to be fast
             {
                 int num = interval_stop_after ? interval_stop_after : 9000;
                 canceled = take_fast_pictures(num);
-                intervalometer_pictures_taken += num - 1;
+                shots = num;
             }
             else if (is_hdr_bracketing_enabled())
             {
+                ML_TRACE(2, "[ML] interval shot: HDR bracketing");
                 hdr_shot(0, 1);
             }
             else
@@ -6273,30 +6709,25 @@ shoot_task( void* unused )
                 // count this as 1 picture
                 canceled = take_fast_pictures(pics_to_take_at_once+1);
             }
-            
-            if(canceled)
-                intervalometer_stop();
-            
-            intervalometer_next_shot_time = MAX(intervalometer_next_shot_time, seconds_clock);
-            intervalometer_pictures_taken++;
-            
+            ML_TRACE(2, "[ML] interval shot #%d finished cancelled=%d t=%dms fn=%d (was %d) js=%d",
+                     intervalometer_pictures_taken + 1, canceled,
+                     (int)(get_ms_clock_value() - shot_t0), get_shooting_card()->file_number,
+                     fn_before, lens_info.job_state);
+
+            interval_shot_finished(canceled, shots, dt);
+
             #ifdef CONFIG_MODULES
             auto_ettr_intervalometer_wait();
             module_exec_cbr(CBR_INTERVALOMETER);
             #endif
-            
+
             idle_force_powersave_now();
         }
         else // intervalometer not running
         #endif // FEATURE_INTERVALOMETER
         {
             #ifdef FEATURE_INTERVALOMETER
-            if (intervalometer_pictures_taken)
-            {
-                interval_create_script(MOD(get_shooting_card()->file_number - intervalometer_pictures_taken + 1, 10000));
-            }
-            intervalometer_pictures_taken = 0;
-            intervalometer_next_shot_time = seconds_clock + MAX(interval_start_time, 1);
+            interval_idle_reset();
             #endif
 
 #ifdef FEATURE_AUDIO_REMOTE_SHOT

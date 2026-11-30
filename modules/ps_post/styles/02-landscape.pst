@@ -1,0 +1,15 @@
+PST1
+name=Landscape
+code=LAND
+curve=0,58,128,200,255
+gains=250,260,268
+saturation=288
+vibrance=64
+split_balance=128
+split_shadow=-2,0,3
+split_highlight=3,1,-2
+sharpness=4
+sharp_threshold=4
+mono=0
+mono_weights=77,150,29
+mono_tone=0,0,0

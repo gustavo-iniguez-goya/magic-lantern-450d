@@ -41,6 +41,11 @@ void SRM_AllocateMemoryResourceFor1stJob(void (*callback)(void** dst_ptr, void* 
 void SRM_FreeMemoryResourceFor1stJob(void* raw_buffer, int unk1_zero, int unk2_zero) { }
 // int GetSizeOfMaxRegion(int* max_region) { return 0; }
 
+/*
+ * The 450D has no 64-bit seek primitive.  This wrapper deliberately truncates
+ * position to int32_t, so it is only valid below 2 GiB - 1 (see PITFALLS 7.4
+ * and 8A.6).  Do not add a 64-bit path without verifying the ROM call.
+ */
 extern int32_t FIO_SeekFile( FILE* stream, int32_t position, int whence );
 int64_t FIO_SeekSkipFile( FILE* stream, int64_t position, int whence ) 
 {

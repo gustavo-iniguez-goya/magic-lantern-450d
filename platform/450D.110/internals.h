@@ -51,9 +51,9 @@
 /** No flip-out display **/
 //~ #define CONFIG_VARIANGLE_DISPLAY
 
-/** Battery does not report exact percentage **/
-//~ #define CONFIG_BATTERY_INFO
+/** Battery does not report exact percentage; it reports 3 charge bars. **/
 #define CONFIG_BATTERY_INFO
+#define CONFIG_BATTERY_LEVEL_BARS
 
 /** We can do bulb exposures **/
 #define CONFIG_BULB

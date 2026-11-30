@@ -100,16 +100,31 @@ select_normal_vectors( void )
         cleaning is the process of checking a single cahe entry and writing it back into RAM if it was not written yet.
         this will ensure that the contents of the data cache are also in RAM. only possible for a single line, so we have to loop though all lines.
         e.g.
-            mcr p15, 0, Rd, c7, c10, 1 # Clean data cache entry (by address)
-            mcr p15, 0, Rd, c7, c14, 1 # Clean data cache entry (by index/segment)
+            mcr p15, 0, Rd, c7, c10, 1 # Clean data cache entry (by MVA)
+            mcr p15, 0, Rd, c7, c10, 2 # Clean data cache entry (by set/way)
             
     CLEAN and FLUSH data cache entry:
         the logical consequence - write it back into RAM and mark cache entry as invalid. As if it never was in cache.
         e.g.
-            mcr p15, 0, Rd, c7, c10, 2 # Clean and flush data cache entry (by address)
-            mcr p15, 0, Rd, c7, c14, 2 # Clean and flush data cache entry (by index/segment)
+            mcr p15, 0, Rd, c7, c14, 1 # Clean and flush data cache entry (by MVA)
+            mcr p15, 0, Rd, c7, c14, 2 # Clean and flush data cache entry (by set/way)
 
 */
+
+/* Clean and invalidate one 32-byte data cache line, by MVA.  The address must
+ * be the cacheable alias of the data.  This is the single-line form; clean_d_cache()
+ * below uses the whole-cache, set/way form. */
+static inline void clean_invalidate_d_cache_line(void* addr)
+{
+    asm volatile("mcr p15, 0, %0, c7, c14, 1" : : "r"(addr) : "memory");
+}
+
+/* Halt until every pending memory write has reached RAM. */
+static inline void drain_write_buffer()
+{
+    uint32_t reg = 0;
+    asm volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(reg) : "memory");
+}
 
 /* do you really want to call that? */
 static inline void _flush_caches()

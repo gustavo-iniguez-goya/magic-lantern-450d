@@ -4,6 +4,9 @@
 /* return battery level in percentage (0-100) */
 int GetBatteryLevel();
 
+/* return charge bars (0..3) */
+int GetBatteryLevelBars();
+
 /* battery ID, as registered in Canon menu */
 int GetBatteryHist();
 
@@ -13,6 +16,7 @@ int GetBatteryPerformance();
 /* ML estimations */
 int GetBatteryTimeRemaining();
 int GetBatteryDrainRate();
+int GetBatterySecondsPerPercent();
 
 /* todo: refactor this one with callbacks */
 void RefreshBatteryLevel_1Hz();

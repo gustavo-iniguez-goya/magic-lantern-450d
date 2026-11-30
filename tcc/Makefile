@@ -203,6 +203,7 @@ localsyms: libtcctmp.o
 		| grep -v "^tcc_get_symbol$$" \
 		| grep -v "^tcc_add_symbol$$" \
 		| grep -v "^tcc_set_options$$" \
+		| grep -v "^tcc_set_error_func$$" \
 		| grep -v "^tcc_load_offline_section$$" \
 		> $@
 

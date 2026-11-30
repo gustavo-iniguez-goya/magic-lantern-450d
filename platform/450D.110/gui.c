@@ -27,6 +27,8 @@
 #include "bmp.h"
 #include <property.h>
 
+void intervalometer_statusbar_step(int force);
+
 struct semaphore * gui_sem;
 
 // return 0 if you want to block this event
@@ -70,8 +72,6 @@ int max_gui_queue_len = 0;
 // Replaces the gui_main_task
 static void ml_gui_main_task( void )
 {
-   static int kev = 0;	
-    	
 	gui_init_end();
 	
 	while(1)
@@ -149,22 +149,6 @@ static void ml_gui_main_task( void )
 				event->arg
 			);			
 			*/
-			if((event_ptr->param == 0x3B) && (event_ptr->arg == 0x0D))
-			{
-				
-			bmp_printf(FONT_MED, 0, 400, "%04d # T=0x%08x P=0x%08x A=0x%08x", 
-				kev,
-				event_ptr->type, 
-				event_ptr->param,
-				event_ptr->arg
-			);
-			 // if (LEDBLUE == LEDOFF)
-		LEDBLUE = LEDON;	
-	// else	
-			msleep(500);			
-		LEDBLUE = LEDOFF;	
-			}	
-			
 			/*
 			bmp_printf(FONT_LARGE, 0, 440, "%04d # O0=0x%08x O4=0x%08x O8=0x%08x", 
 				kev,
@@ -175,6 +159,11 @@ static void ml_gui_main_task( void )
 			*/
 			
 			
+			if (gui_event_trace_enabled() && event_ptr->param >= 0)
+				ML_TRACE(2, "[ML] raw event p=%d arg=%x",
+				         (int)event_ptr->param,
+				         (unsigned)event_ptr->arg);
+
 			if (handle_buttons(event_ptr) == 0) // ML button/event handler
 				goto event_loop_bottom;
 		}
@@ -284,6 +273,8 @@ static void ml_gui_main_task( void )
 		}
 
 event_loop_bottom:
+		if (!magic_is_off())
+			intervalometer_statusbar_step(1); /* redraw after Canon has drawn its screen */
 		give_semaphore(g_sem);
 		continue;
 

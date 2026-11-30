@@ -19,6 +19,7 @@
  */
 
 #include "dryos.h"
+#include "config.h"
 #include "raw.h"
 #include "property.h"
 #include "math.h"
@@ -27,9 +28,11 @@
 #include "module.h"
 #include "menu.h"
 #include "edmac-memcpy.h"
+#include "edmac.h"
 #include "imgconv.h"
 #include "console.h"
 #include "fps.h"
+#include "boot-log.h"
 
 #undef RAW_DEBUG        /* define it to help with porting */
 // #define RAW_DEBUG        /* define it to help with porting */
@@ -55,6 +58,25 @@ static int dirty = 0;
 /* if get_ms_clock_value() is less than this, assume the raw data is invalid */
 static int next_retry_lv = 0;
 
+/* black-level noise from the last successful autodetect, reused by the
+ * Raw DR menu action so measuring does not rescan the black bars */
+static int last_black_stdev_x100 = 0;
+
+/* last raw-parameter failure, for the Raw DR menu and the ML trace */
+static char raw_last_reason[64] = "";
+
+/* return value of the last call("lv_save_raw", 1); -999 = not called yet */
+static int last_lv_save_raw_ret = -999;
+
+static void raw_set_error(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(raw_last_reason, sizeof(raw_last_reason), fmt, ap);
+    va_end(ap);
+    ML_TRACE(1, "[RAW] %s", raw_last_reason);
+}
+
 /* mark the raw data dirty for the next few ms (raw_update_params_once will return failure, to allow the backend to settle) */
 static void raw_set_dirty_with_timeout(int timeout_ms)
 {
@@ -77,6 +99,9 @@ static int (*dual_iso_get_dr_improvement)() = MODULE_FUNCTION(dual_iso_get_dr_im
 /**
  * LiveView raw buffer address
  * To find it, call("lv_save_raw") and look for an EDMAC channel that becomes active (Debug menu)
+ * NOTE: on the 450D this does not work. `lv_save_raw` is a parameter notifier
+ * whose two raw hooks are `mov pc, lr` stubs and whose flags are never read,
+ * so no channel is armed.  See docs/investigations/LV_RAW_CAPTURE.md.
  **/
 
 #if defined(CONFIG_450D)
@@ -94,6 +119,15 @@ static int (*dual_iso_get_dr_improvement)() = MODULE_FUNCTION(dual_iso_get_dr_im
 #if defined(CONFIG_DIGIC_V) || defined(CONFIG_600D) || defined(CONFIG_60D)
 /* probably all new cameras use this address */
 #define RAW_LV_EDMAC 0xC0F26208
+#endif
+
+/* The 450D is VxWorks: shamem_read() is a stub that returns 0
+ * (platform/450D.110/dummy.c), while EDMAC/ENGIO registers are plain
+ * memory-mapped I/O.  Use a direct read on this body. */
+#ifdef CONFIG_450D
+#define RAW_REG_READ(addr) MEM(addr)
+#else
+#define RAW_REG_READ(addr) shamem_read(addr)
 #endif
 
 #ifdef CONFIG_EDMAC_RAW_SLURP
@@ -125,7 +159,7 @@ static int (*dual_iso_get_dr_improvement)() = MODULE_FUNCTION(dual_iso_get_dr_im
 #else
 
 /* with Canon lv_save_raw, just read it from EDMAC */
-#define DEFAULT_RAW_BUFFER shamem_read(RAW_LV_EDMAC)
+#define DEFAULT_RAW_BUFFER RAW_REG_READ(RAW_LV_EDMAC)
 
 #endif
 
@@ -409,8 +443,14 @@ static int dynamic_ranges[] = {1100, 1094, 1060, 1005, 919, 826, 726, 633};
 #endif
 
 #ifdef CONFIG_450D
-// TODO: FIXME: correct values
-static int dynamic_ranges[] = {1100, 1094, 1060, 1005, 919, 826, 726, 633};
+/* Measured on a 450D (2026-11-26): optical-black noise from 1/4000 s dark
+ * frames and saturation from clipped white frames, CR2 stills, EV x100.
+ * Only the five whole stops exist in this table; the 1/3-stop codes use the
+ * correction in get_dxo_dynamic_range().  Per-ISO overrides entered with
+ * Debug -> Raw DR (raw.dr.100 .. raw.dr.1600) take priority.
+ * Note: ISO 100 value may need to be recalculated, it kept being not brighter
+ * than ISO 200, so it's derived from the curve of the other values. */
+static int dynamic_ranges[] = {1064, 1059, 1046, 1019, 974};
 #endif
 
 #ifdef CONFIG_50D
@@ -423,6 +463,41 @@ static int dynamic_ranges[] = {1060, 1063, 1037, 982, 901, 831, 718, 622, 536};
 
 #ifdef CONFIG_7D
 static int dynamic_ranges[] = {1112, 1108, 1076, 1010, 902, 826, 709, 622};
+#endif
+
+#ifdef CONFIG_450D
+/* Measured/overridden dynamic range for the 13 ISO values this body accepts
+ * (canon_450d_iso_raw in lens.c), in EV x100.  0 means "use the compiled
+ * table above".  The config names use the displayed ISO label, so they
+ * persist in ML/SETTINGS and can be edited from Debug -> Raw DR without
+ * rebuilding.  The index order matches lens_450d_iso_raw_at(). */
+static int dr_measured[13];
+
+CONFIG_ARRAY_ELEMENT("raw.dr.100",  dr_measured,  0, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.125",  dr_measured,  1, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.160",  dr_measured,  2, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.200",  dr_measured,  3, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.250",  dr_measured,  4, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.320",  dr_measured,  5, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.400",  dr_measured,  6, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.500",  dr_measured,  7, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.640",  dr_measured,  8, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.800",  dr_measured,  9, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.1000", dr_measured, 10, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.1250", dr_measured, 11, 0);
+CONFIG_ARRAY_ELEMENT("raw.dr.1600", dr_measured, 12, 0);
+
+/* returns the dr_measured[] index for a raw ISO code, or -1 */
+static int dr_measured_index(int raw_iso)
+{
+    int n = lens_450d_iso_raw_count();
+    for (int i = 0; i < n; i++)
+    {
+        if (lens_450d_iso_raw_at(i) == raw_iso)
+            return i;
+    }
+    return -1;
+}
 #endif
 
 static int autodetect_black_level(int* black_mean, int* black_stdev);
@@ -476,8 +551,8 @@ static int raw_lv_get_resolution(int* width, int* height)
 
 #else
     /* autodetect raw size from EDMAC */
-    uint32_t lv_raw_height = shamem_read(RAW_LV_EDMAC+4);
-    uint32_t lv_raw_size = shamem_read(RAW_LV_EDMAC+8);
+    uint32_t lv_raw_height = RAW_REG_READ(RAW_LV_EDMAC+4);
+    uint32_t lv_raw_size = RAW_REG_READ(RAW_LV_EDMAC+8);
     if (!lv_raw_size) return 0;
 
     int pitch = lv_raw_size & 0xFFFF;
@@ -522,6 +597,7 @@ static int raw_update_params_work()
 #ifdef CONFIG_RAW_LIVEVIEW
         if (!raw_lv_is_enabled())
         {
+            raw_set_error("raw disabled");
             dbg_printf("LV raw disabled\n");
             return 0;
         }
@@ -529,6 +605,7 @@ static int raw_update_params_work()
         if (get_ms_clock_value() < next_retry_lv)
         {
             /* LiveView raw data is invalid, wait a bit and request a retry */
+            snprintf(raw_last_reason, sizeof(raw_last_reason), "raw retry timeout");
             dbg_printf("LV raw invalid\n");
             return 0;
         }
@@ -536,6 +613,7 @@ static int raw_update_params_work()
         #ifdef CONFIG_RAW_DISABLE_IN_10X_ZOOM
         if (lv_dispsize == 10)
         {
+            raw_set_error("raw 10x zoom");
             dbg_printf("LV raw has trouble with 10x zoom\n");
             return 0;
         }
@@ -545,12 +623,22 @@ static int raw_update_params_work()
         
         if (!raw_info.buffer)
         {
+            raw_set_error("buffer null (reg=%x)", RAW_REG_READ(RAW_LV_EDMAC));
             dbg_printf("LV raw buffer null\n");
             return 0;
         }
+
+#ifndef CONFIG_EDMAC_RAW_SLURP
+        uint32_t lv_r4 = RAW_REG_READ(RAW_LV_EDMAC + 4);
+        uint32_t lv_r8 = RAW_REG_READ(RAW_LV_EDMAC + 8);
+#else
+        uint32_t lv_r4 = 0;
+        uint32_t lv_r8 = 0;
+#endif
         
         if (!raw_lv_get_resolution(&width, &height))
         {
+            raw_set_error("size error (r4=%x r8=%x)", lv_r4, lv_r8);
             dbg_printf("LV RAW size error\n");
             return 0;
         }
@@ -559,6 +647,7 @@ static int raw_update_params_work()
         /* e.g. 5D2: 1244x1, obviously wrong */
         if (width < 320 || height < 160)
         {
+            raw_set_error("size %dx%d (r4=%x r8=%x)", width, height, lv_r4, lv_r8);
             dbg_printf("LV RAW size too small\n");
             return 0;
         }
@@ -652,7 +741,7 @@ static int raw_update_params_work()
             return 0;
         }
         
-        raw_info.buffer = (void*) shamem_read(RAW_PHOTO_EDMAC);
+        raw_info.buffer = (void*) RAW_REG_READ(RAW_PHOTO_EDMAC);
         
         if (!raw_info.buffer)
         {
@@ -661,8 +750,8 @@ static int raw_update_params_work()
         }
         
         /* autodetect image size from EDMAC */
-        width  = shamem_read(RAW_PHOTO_EDMAC + 8) * 8 / 14; /* size B */
-        height = shamem_read(RAW_PHOTO_EDMAC + 4) + 1;     /* size N */
+        width  = RAW_REG_READ(RAW_PHOTO_EDMAC + 8) * 8 / 14; /* size B */
+        height = RAW_REG_READ(RAW_PHOTO_EDMAC + 4) + 1;     /* size N */
         
         /* in photo mode, raw buffer size is from ~12 Mpix (1100D) to ~24 Mpix (5D3) */
         /* (this EDMAC may be reused for something else, usually smaller, or with a different size encoding - refuse to run if this happens) */
@@ -820,6 +909,7 @@ static int raw_update_params_work()
     {
         /* return failure, and make sure the black level is recomputed at next call */
         dirty = 1;
+        raw_set_error("black level failed");
 
         if (0)
         {
@@ -850,6 +940,9 @@ static int raw_update_params_work()
     }
     
     raw_info.black_level = black_mean;
+    last_black_stdev_x100 = black_stdev_x100;
+    if (black_stdev_x100 <= 0)
+        raw_set_error("black stdev 0");
 
     if (!lv)
     {
@@ -884,7 +977,7 @@ static int raw_update_params_work()
          * so we do this by compensating the white level manually
          * warning: this may exceed 16383!
          */
-        int shad_gain = shamem_read(0xc0f08030);
+        int shad_gain = RAW_REG_READ(0xc0f08030);
         
         raw_info.white_level -= raw_info.black_level;
         raw_info.white_level = raw_info.white_level * 3444 / shad_gain; /* 0.25 EV correction, so LiveView matches CR2 exposure */
@@ -946,7 +1039,6 @@ int raw_update_params()
     
     /* in LiveView, retry 3 times (there may be transient bad frames, resolution changes and so on) */
     int retries = 3;
-    int tries2;
 
     for (int tries = 0; tries < retries && lv && !ans && raw_lv_is_enabled(); tries++)
     {
@@ -961,9 +1053,8 @@ int raw_update_params()
         
         /* let's try again */
         ans = raw_update_params_once();
-		tries2 = tries;
     }
-    	bmp_printf(FONT_MED, 0, 187, "raw_update_params_once %d", tries2);
+
     return ans;
 }
 
@@ -1444,8 +1535,16 @@ static int autodetect_black_level(int* black_mean, int* black_stdev_x100)
             16, 4,
             &mean2, &stdev2
         );
-        
-        /* todo: consistency check */
+
+        /* Both samples must describe the same black level.  The left-bar
+         * path checks every segment against the global mean; mirror that
+         * here so one bad top-bar readout cannot poison the calibration. */
+        int ref_stdev = MAX(stdev1, stdev2);
+        if (ABS(mean1 - mean2) > 2 * ref_stdev / 100)
+        {
+            printf("Black top: mean mismatch (%d vs %d)\n", mean1, mean2);
+            return 0;
+        }
     }
     
     /* does it look like dual ISO? take the DR from the cleanest half */
@@ -1498,6 +1597,14 @@ static int autodetect_white_level(int initial_guess)
     return white;
 }
 
+/* DR in EV x100 from the optical-black noise and the white level.  This is
+ * the formula behind compute_dynamic_range(), without the dual-ISO boost. */
+static int compute_dynamic_range_raw(int black_mean, int black_stdev_x100, int white_level)
+{
+    if (white_level <= black_mean || black_stdev_x100 <= 0) return 0;
+    return (int)roundf((log2f(white_level - black_mean) - log2f(black_stdev_x100 / 100.0)) * 100);
+}
+
 static int compute_dynamic_range(int black_mean, int black_stdev_x100, int white_level)
 {
     /**
@@ -1517,7 +1624,7 @@ static int compute_dynamic_range(int black_mean, int black_stdev_x100, int white
     white_level = autodetect_white_level(15000);
 #endif
 
-    int dr = (int)roundf((log2f(white_level - black_mean) - log2f(black_stdev_x100 / 100.0)) * 100);
+    int dr = compute_dynamic_range_raw(black_mean, black_stdev_x100, white_level);
 
 #ifdef RAW_DEBUG_DR
     bmp_printf(FONT_MED, 50, 120, "=> dr=%d.%02d", dr/100, dr%100);
@@ -1528,6 +1635,265 @@ static int compute_dynamic_range(int black_mean, int black_stdev_x100, int white
 
     return dr;
 }
+
+#ifdef CONFIG_450D
+/* Measure the DR of the current photo-LV raw frame, using the same white
+ * level normalization as raw_update_params_work().  Returns 1 on success.
+ * The ISO is resolved separately by the caller (lens_get_raw_iso_450d),
+ * because the cached lens_info value is not reliable in LiveView.
+ * Caveat: photo-LV ISO and gain can differ from the selected still exposure
+ * (ExpSim), so check the result before trusting it for critical work. */
+static int raw_measure_dynamic_range(int* dr)
+{
+    raw_last_reason[0] = 0;
+
+    if (!lv)
+    {
+        raw_set_error("not in LiveView");
+        return 0;
+    }
+    if (!raw_lv_is_enabled())
+    {
+        raw_set_error("raw disabled");
+        return 0;
+    }
+    if (is_movie_mode())
+    {
+        raw_set_error("movie mode");
+        return 0;
+    }
+    if (!raw_update_params())
+    {
+        if (!raw_last_reason[0])
+            raw_set_error("params failed");
+        return 0;
+    }
+
+    int black_stdev_x100 = last_black_stdev_x100;
+    if (black_stdev_x100 <= 0)
+    {
+        raw_set_error("black stdev 0");
+        return 0;
+    }
+
+    /* raw_update_params() has already applied the photo-LV white level
+     * normalization (the shad_gain 0.25 EV correction) */
+    int value = compute_dynamic_range_raw(raw_info.black_level, black_stdev_x100,
+                                          raw_info.white_level);
+    if (value <= 0)
+    {
+        raw_set_error("DR<=0 (black=%d stdev=%d white=%d)",
+                      raw_info.black_level, black_stdev_x100, raw_info.white_level);
+        return 0;
+    }
+
+    *dr = value;
+    return 1;
+}
+
+static int raw_set_measured_dr(int raw_iso, int dr)
+{
+    int code = is_450d_known_iso(raw_iso) ? raw_iso : round_450d_iso(raw_iso);
+    int idx = dr_measured_index(code);
+    if (idx < 0) return 0;
+    set_config_var_ptr(&dr_measured[idx], dr);
+    return 1;
+}
+
+static char raw_dr_last_result[80] = "";
+static int raw_dr_last_failed = 0;
+
+/* one-line state for the ML trace (Debug -> Dump ML trace) */
+static void raw_dr_trace_state(const char* what)
+{
+    uint32_t q2 = 0;
+    size_t qlen = 0;
+    lens_get_quality_prop_450d(1, &q2, &qlen);
+
+#ifndef CONFIG_EDMAC_RAW_SLURP
+    ML_TRACE(1, "[RAW] %s: en=%d buf=%x r4=%x r8=%x r12=%x %dx%d black=%d stdev=%d white=%d qual=%x q2=%x",
+             what, raw_lv_is_enabled(),
+             RAW_REG_READ(RAW_LV_EDMAC), RAW_REG_READ(RAW_LV_EDMAC + 4),
+             RAW_REG_READ(RAW_LV_EDMAC + 8), RAW_REG_READ(RAW_LV_EDMAC + 0x0C),
+             raw_info.width, raw_info.height, raw_info.black_level,
+             last_black_stdev_x100, raw_info.white_level, pic_quality, q2);
+    boot_log("[RAW] %s en=%d buf=%x r4=%x r8=%x r12=%x %dx%d black=%d stdev=%d white=%d qual=%x q2=%x",
+             what, raw_lv_is_enabled(),
+             RAW_REG_READ(RAW_LV_EDMAC), RAW_REG_READ(RAW_LV_EDMAC + 4),
+             RAW_REG_READ(RAW_LV_EDMAC + 8), RAW_REG_READ(RAW_LV_EDMAC + 0x0C),
+             raw_info.width, raw_info.height, raw_info.black_level,
+             last_black_stdev_x100, raw_info.white_level, pic_quality, q2);
+#else
+    ML_TRACE(1, "[RAW] %s: en=%d %dx%d black=%d stdev=%d white=%d qual=%x q2=%x",
+             what, raw_lv_is_enabled(),
+             raw_info.width, raw_info.height, raw_info.black_level,
+             last_black_stdev_x100, raw_info.white_level, pic_quality, q2);
+    boot_log("[RAW] %s en=%d %dx%d black=%d stdev=%d white=%d qual=%x q2=%x",
+             what, raw_lv_is_enabled(),
+             raw_info.width, raw_info.height, raw_info.black_level,
+             last_black_stdev_x100, raw_info.white_level, pic_quality, q2);
+#endif
+}
+
+/* Dump every EDMAC channel that currently has an address or length.
+ * The 450D is DIGIC III: channels 0..15 (write 0..6, read 8..13). */
+static void raw_dr_scan_edmac(void)
+{
+    int found = 0;
+
+    for (int ch = 0; ch < 16; ch++)
+    {
+        uint32_t base = edmac_get_base(ch);
+        uint32_t addr = RAW_REG_READ(base + 0x08);
+        uint32_t sn   = RAW_REG_READ(base + 0x0C);
+        uint32_t sb   = RAW_REG_READ(base + 0x10);
+        uint32_t sa   = RAW_REG_READ(base + 0x14);
+        uint32_t state = RAW_REG_READ(base + 0x00);
+        uint32_t flags = RAW_REG_READ(base + 0x04);
+
+        if (!addr && !sb && !sn)
+            continue;
+
+        boot_log("[RAW] edmac ch=%d base=%x a=%x sn=%x sb=%x sa=%x state=%x flags=%x",
+                 ch, base, addr, sn, sb, sa, state, flags);
+        found++;
+    }
+
+    if (!found)
+        boot_log("[RAW] edmac: no active channel");
+}
+
+/* Worker for Debug -> Raw DR -> Measure now.  Requests raw LV for a few
+ * frames if nothing else has it, gives the descriptor time to arm, measures,
+ * stores the value for the exact ISO, and releases only what it requested.
+ * On the 450D no LV raw consumer exists, so it ends in the error path; see
+ * docs/investigations/LV_RAW_CAPTURE.md. */
+static void raw_dr_measure_task(void* unused)
+{
+    int requested = 0;
+    const char* err = NULL;
+    int iso = 0;
+    int dr = 0;
+    uint32_t q2 = 0;
+    uint32_t q3 = 0;
+    size_t qlen = 0;
+
+    if (!lv)
+    {
+        err = "start LiveView first";
+        goto done;
+    }
+
+    /* The 450D splits quality across 2f/30/31; the RAW bits are in 0x30.
+     * 0x03060000 = RAW, 0x03070000 = RAW+JPEG, low nibble != 0 = M/S-RAW. */
+    if (!lens_get_quality_prop_450d(1, &q2, &qlen))
+    {
+        err = "cannot read quality2";
+        goto done;
+    }
+    lens_get_quality_prop_450d(2, &q3, &qlen);
+
+    if (!(q2 & 0x60000) || (q2 & 0x0F))
+    {
+        err = "set picture quality to RAW (not M/S-RAW)";
+        goto done;
+    }
+
+    /* read the fixed ISO before touching raw LV; the cached lens_info value
+     * is not reliable when Canon's LV AE owns CONTROL_BV */
+    iso = lens_get_raw_iso_450d();
+    if (iso == 0)
+    {
+        err = "set a fixed ISO (Auto ISO)";
+        goto done;
+    }
+    if (iso < 0)
+    {
+        err = "cannot read PROP_ISO";
+        goto done;
+    }
+
+    ML_TRACE(1, "[RAW] measure start: lv=%d raw=%d iso=%d qual=%x q2=%x q3=%x",
+             lv, raw_lv_is_enabled(), iso, pic_quality, q2, q3);
+    boot_log("[RAW] measure start lv=%d raw=%d iso=%d qual=%x q2=%x q3=%x",
+             lv, raw_lv_is_enabled(), iso, pic_quality, q2, q3);
+
+    if (!raw_lv_is_enabled())
+    {
+        raw_lv_request();
+        requested = 1;
+    }
+
+    boot_log("[RAW] lv_save_raw(1)=%d requested=%d en=%d",
+             last_lv_save_raw_ret, requested, raw_lv_is_enabled());
+
+    if (!raw_lv_is_enabled())
+    {
+        err = "raw LV request failed";
+        goto done;
+    }
+
+    if (requested)
+    {
+        /* the first frames after enabling the raw stream may be corrupt */
+        wait_lv_frames(3);
+        raw_set_dirty();
+    }
+
+    raw_dr_trace_state("req");
+    raw_dr_scan_edmac();
+
+    if (raw_lv_is_enabled() && !RAW_REG_READ(RAW_LV_EDMAC + 8))
+    {
+        /* Canon may need more than a few frames to arm the descriptor */
+        msleep(200);
+        raw_set_dirty();
+        raw_update_params();
+        raw_dr_trace_state("retry");
+        raw_dr_scan_edmac();
+    }
+
+    if (!raw_measure_dynamic_range(&dr))
+    {
+        err = raw_last_reason[0] ? raw_last_reason : "raw params not ready";
+        goto done;
+    }
+
+    raw_dr_trace_state("ok");
+
+done:
+    if (requested)
+    {
+        raw_lv_release();
+    }
+
+    if (!err)
+    {
+        int code = is_450d_known_iso(iso) ? iso : round_450d_iso(iso);
+        if (!raw_set_measured_dr(code, dr))
+        {
+            err = "no ISO slot";
+        }
+        else
+        {
+            raw_dr_last_failed = 0;
+            snprintf(raw_dr_last_result, sizeof(raw_dr_last_result),
+                     "ISO %d: %d.%02d EV", raw2iso(code), dr / 100, dr % 100);
+            boot_log("[RAW] ok ISO %d = %d.%02d EV", raw2iso(code), dr / 100, dr % 100);
+        }
+    }
+
+    if (err)
+    {
+        raw_dr_last_failed = 1;
+        snprintf(raw_dr_last_result, sizeof(raw_dr_last_result),
+                 "failed: %s", err);
+        boot_log("[RAW] fail: %s", err);
+        ML_TRACE(1, "[RAW] fail: %s (iso=%d)", err, iso);
+        raw_dr_trace_state("fail");
+    }
+}
+#endif
 
 #ifdef CONFIG_RAW_LIVEVIEW
 
@@ -1829,7 +2195,7 @@ static void raw_lv_enable()
     lv_raw_enabled = 1;
 
 #ifndef CONFIG_EDMAC_RAW_SLURP
-    call("lv_save_raw", 1);
+    last_lv_save_raw_ret = call("lv_save_raw", 1);
     
     #ifdef PREFERRED_RAW_TYPE
     /* set new raw type; Canon's lv_save_raw will apply it */
@@ -1961,23 +2327,40 @@ int get_dxo_dynamic_range(int raw_iso)
     int iso_rounded = COERCE((iso + 3) / 8 * 8, 72, 72 + (COUNT(dynamic_ranges)-1) * 8);
     int dr_index = COERCE((iso_rounded - 72) / 8, 0, COUNT(dynamic_ranges)-1);
     float iso_digital = (iso - iso_rounded) / 8.0f;
-    int dr = dynamic_ranges[dr_index];
-    
-    if (iso_digital > 0)
+    int dr = 0;
+
+#ifdef CONFIG_450D
+    /* an exact per-1/3-stop measurement wins, with no interpolation */
+    int exact = dr_measured_index(iso);
+    if (exact >= 0) dr = dr_measured[exact];
+#endif
+
+    if (!dr)
     {
-        /* at ISO 250, 500, 1000, dynamic range is lowered,
-         * because data is amplified but white level stays the same
-         */
-        dr -= iso_digital * 100;
-    }
-    else if (iso_digital < 0)
-    {
-        /* at ISO 160, 320 and so on, the DR is:
-         * - pretty much the same on old cameras (a tiny bit lost because of quantization error)
-         * - 0.1 stops on new cameras (best guess: starting from 550D)
-         * 
-         * important?
-         */
+#ifdef CONFIG_450D
+        /* otherwise use the whole-stop measurement, if present, with the
+         * usual 1/3-stop correction below */
+        int base = dr_measured_index(iso_rounded);
+        if (base >= 0) dr = dr_measured[base];
+#endif
+        if (!dr) dr = dynamic_ranges[dr_index];
+
+        if (iso_digital > 0)
+        {
+            /* at ISO 250, 500, 1000, dynamic range is lowered,
+             * because data is amplified but white level stays the same
+             */
+            dr -= iso_digital * 100;
+        }
+        else if (iso_digital < 0)
+        {
+            /* at ISO 160, 320 and so on, the DR is:
+             * - pretty much the same on old cameras (a tiny bit lost because of quantization error)
+             * - 0.1 stops on new cameras (best guess: starting from 550D)
+             * 
+             * important?
+             */
+        }
     }
     
     return dr;
@@ -2107,12 +2490,166 @@ static struct menu_entry debug_menus[] = {
 };
 #endif
 
+#ifdef CONFIG_450D
+static MENU_UPDATE_FUNC(raw_dr_measure_update)
+{
+    if (raw_dr_last_result[0])
+    {
+        MENU_SET_WARNING(raw_dr_last_failed ? MENU_WARN_NOT_WORKING : MENU_WARN_INFO,
+                         "%s", raw_dr_last_result);
+    }
+    else
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Requires LiveView and a fixed ISO.");
+    }
+}
+
+static MENU_UPDATE_FUNC(raw_dr_value_update)
+{
+    int value = *(int*)entry->priv;
+    if (value > 0)
+        MENU_SET_VALUE("%d.%02d EV", value / 100, value % 100);
+    else
+        MENU_SET_VALUE("fallback");
+}
+
+static struct menu_entry raw_dr_menus[] = {
+    {
+        .name = "Raw DR",
+        .select = menu_open_submenu,
+        .help = "Dynamic range used by raw overlays and ETTR.",
+        .help2 = "Values are EV x100; 0 uses the fallback curve.",
+        .submenu_width = 710,
+        .children = (struct menu_entry[]) {
+            {
+                .name = "Measure now",
+                .priv = raw_dr_measure_task,
+                .select = run_in_separate_task,
+                .update = raw_dr_measure_update,
+                .help = "Diagnostic: scan raw LV and EDMAC.",
+                .help2 = "Not usable on the 450D (no LV raw consumer); enter offline CR2 values instead.",
+            },
+            {
+                .name = "ISO 100",
+                .priv = &dr_measured[0],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 100, EV x100.",
+            },
+            {
+                .name = "ISO 125",
+                .priv = &dr_measured[1],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 125, EV x100.",
+            },
+            {
+                .name = "ISO 160",
+                .priv = &dr_measured[2],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 160, EV x100.",
+            },
+            {
+                .name = "ISO 200",
+                .priv = &dr_measured[3],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 200, EV x100.",
+            },
+            {
+                .name = "ISO 250",
+                .priv = &dr_measured[4],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 250, EV x100.",
+            },
+            {
+                .name = "ISO 320",
+                .priv = &dr_measured[5],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 320, EV x100.",
+            },
+            {
+                .name = "ISO 400",
+                .priv = &dr_measured[6],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 400, EV x100.",
+            },
+            {
+                .name = "ISO 500",
+                .priv = &dr_measured[7],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 500, EV x100.",
+            },
+            {
+                .name = "ISO 640",
+                .priv = &dr_measured[8],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 640, EV x100.",
+            },
+            {
+                .name = "ISO 800",
+                .priv = &dr_measured[9],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 800, EV x100.",
+            },
+            {
+                .name = "ISO 1000",
+                .priv = &dr_measured[10],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 1000, EV x100.",
+            },
+            {
+                .name = "ISO 1250",
+                .priv = &dr_measured[11],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 1250, EV x100.",
+            },
+            {
+                .name = "ISO 1600",
+                .priv = &dr_measured[12],
+                .min = 0,
+                .max = 1600,
+                .update = raw_dr_value_update,
+                .help = "Measured DR at ISO 1600, EV x100.",
+            },
+            MENU_EOL,
+        },
+    },
+};
+#endif
+
 static void raw_init()
 {
     raw_sem = create_named_semaphore("raw_sem", 1);
     
     #ifdef RAW_DEBUG_TYPE
     menu_add("Debug", debug_menus, COUNT(debug_menus));
+    #endif
+
+    #ifdef CONFIG_450D
+    menu_add("Debug", raw_dr_menus, COUNT(raw_dr_menus));
     #endif
 }
 

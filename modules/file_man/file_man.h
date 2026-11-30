@@ -18,4 +18,15 @@ typedef int (*filetype_handler_func)( unsigned int cmd, char *filename, char *da
 extern WEAK_FUNC(ret_1) unsigned int fileman_register_type(char *ext, char *type, filetype_handler_func handler);
 #endif
 
+#ifdef CONFIG_450D
+/* platform/450D.110/stubs.S: 0xFFBB5898, packed FC file-handle delete.
+ * Handle layout (from ROM bitfield extractor 0xFFD178D8):
+ *   bits 30-31 drive, 28-29 object class (1 = file),
+ *   bits 18-27 dir, bits 4-17 file, bits 0-3 byFileType.
+ * byFileType: 0 = whole shot, 1 = CR2, 2 = JPG. */
+extern int FC_RemoveFileWithFreeCluster(uint32_t handle,
+                                       uint32_t arg1,
+                                       uint32_t arg2);
+#endif
+
 #endif

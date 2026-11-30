@@ -23,6 +23,10 @@
 #include "lvinfo.h"
 #include "timer.h"
 #include "raw.h"
+#include "boot-log.h"
+
+/* defined in property.c; declared there only, so repeat it here */
+extern void* _prop_cleanup(void* token, int property);
 
 #ifdef CONFIG_DEBUG_INTERCEPT
 #include "dm-spy.h"
@@ -128,6 +132,160 @@ void info_led_blink(int times, int delay_on, int delay_off)
     }
 }
 
+#ifdef CONFIG_450D
+/*
+ * The 450D does not map RAM at 0x40000000 / 0x50000000 (that's a 5D3 thing).
+ * The old dump_big_seg(4) / dump_big_seg(5) calls read those unmapped
+ * addresses and froze the camera with a data abort.
+ *
+ * Known-safe DRAM on every 450D firmware:
+ *   0x00000000 .. 0x00200000   low memory (vectors, boot stack, globals)
+ *   0x00200000 .. 0x00A00000   main Canon memory suite, created at boot with
+ *                              CreateMemorySuite(0x200000, 0xA00000)
+ *
+ * This covers the interesting state for porting/debugging: Canon globals,
+ * properties, the whole AllocateMemory heap, and ML itself (0x980000..).
+ * Raw image/shoot buffers above 0xA00000 are not needed for that and their
+ * location is not guaranteed, so they are skipped by default.
+ *
+ * Set RAM450D_DUMP_SHOOT_MEMORY to 1 if you really want them; the ranges are
+ * then queried from Canon's allocator at runtime instead of being hardcoded.
+ */
+#define RAM450D_BASE_START              0x00000000
+#define RAM450D_BASE_END                0x00A00000
+#define RAM450D_DUMP_SHOOT_MEMORY       0
+
+#define RAM450D_MAX_CHUNKS  32
+
+static int ram_map_len = 0;
+static char ram_map[RAM450D_MAX_CHUNKS * 64 + 128];
+
+/*
+ * FIO_WriteFile() hands the buffer to the card/DMA layer.  Dumping a raw
+ * pointer from cacheable RAM is not reliable (the same reason the TCM dump
+ * below copies through fio_malloc()), and it produced a zero-byte RAM.BIN.
+ * Copy each piece into a DMA-capable buffer first, then write that.
+ */
+static int dump_ram450d_range(uint32_t start, uint32_t size, const char* filename)
+{
+    if (!size || start + size < start) return 0;
+
+    /*
+     * dump_buf_dma() copies through a DMA-capable bounce buffer and checks
+     * every write.  Do not hand a raw cacheable RAM pointer to FIO directly;
+     * that is what produced the zero-byte RAM.BIN.
+     */
+    int err = dump_buf_dma((const void*) start, size, filename);
+
+    ram_map_len += snprintf(ram_map + ram_map_len,
+                            sizeof(ram_map) - ram_map_len,
+                            "%08x %08x %s %s\n", start, size, filename,
+                            err ? "INCOMPLETE" : "OK");
+
+    if (err)
+    {
+        NotifyBox(5000, "%s failed at %08x", filename, start);
+        bmp_printf(FONT_MED, 0, 100, "RAM dump FAILED at %08x", start);
+    }
+
+    return err;
+}
+
+static void dump_ram_450d()
+{
+    ram_map_len = 0;
+    ram_map[0] = 0;
+
+    int free_mb = get_free_space_32k(get_ml_card()) * 32 / 1024;
+    NotifyBox(3000, "RAM dump: %d MB free", free_mb);
+
+    /* a tiny status file makes it obvious whether this code actually ran */
+    static const char ram_status_start[] = "ML450D RAM dump v3 started\n";
+    dump_buf_dma(ram_status_start, sizeof(ram_status_start) - 1, "ML/LOGS/RAM-STATUS.TXT");
+
+    /* Low memory + main Canon suite: always mapped, always safe */
+    int err = dump_ram450d_range(RAM450D_BASE_START,
+                                 RAM450D_BASE_END - RAM450D_BASE_START,
+                                 "ML/LOGS/RAM.BIN");
+
+    if (err)
+    {
+        /* Some cards/firmware dislike the 10 MB file.  Retry in 1 MB parts so
+         * at least some RAM is recoverable.  Each part has a fixed name. */
+        NotifyBox(3000, "RAM.BIN failed; retrying in 1 MB parts");
+        for (uint32_t off = RAM450D_BASE_START; off < RAM450D_BASE_END; off += 0x100000)
+        {
+            char fn[64];
+            snprintf(fn, sizeof(fn), "ML/LOGS/RAM-%08x.BIN", off);
+            if (dump_ram450d_range(off, 0x100000, fn))
+                err = -1;
+        }
+    }
+
+#if RAM450D_DUMP_SHOOT_MEMORY
+    /*
+     * Ask Canon where the remaining (shoot) memory lives.  We only record the
+     * ranges here and free the suite before dumping, so we don't hold the whole
+     * shooting buffer hostage while writing to the card.
+     */
+    uint32_t addr[RAM450D_MAX_CHUNKS];
+    uint32_t size[RAM450D_MAX_CHUNKS];
+    int n = 0;
+
+    struct memSuite * suite = shoot_malloc_suite(0);
+    if (suite)
+    {
+        int chunks = GetNumberOfChunks(suite);
+        bmp_printf(FONT_MED, 0, 100, "shoot: %d chunks, %d KB", chunks, GetSizeOfMemorySuite(suite) / 1024);
+
+        struct memChunk * chunk = GetFirstChunkFromSuite(suite);
+        while (chunk && n < RAM450D_MAX_CHUNKS)
+        {
+            uint32_t a = (uint32_t) GetMemoryAddressOfMemoryChunk(chunk);
+            uint32_t s = GetSizeOfMemoryChunk(chunk);
+
+            /* skip anything already covered by the base dump */
+            if (a >= RAM450D_BASE_END && s && a + s > a)
+            {
+                addr[n] = a;
+                size[n] = s;
+                n++;
+            }
+
+            chunk = GetNextMemoryChunk(suite, chunk);
+        }
+
+        shoot_free_suite(suite);
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        char fn[64];
+        snprintf(fn, sizeof(fn), "ML/LOGS/RAM-%08x.BIN", addr[i]);
+        dump_ram450d_range(addr[i], size[i], fn);
+    }
+#endif
+
+    /* the map is small, but it must also go through DMA-safe memory */
+    if (dump_buf_dma(ram_map, ram_map_len, "ML/LOGS/RAM-MAP.TXT"))
+        NotifyBox(5000, "RAM-MAP.TXT write failed");
+
+    char status[96];
+    int slen = snprintf(status, sizeof(status),
+                        "finished free=%dMB err=%d\n", free_mb, err);
+    dump_buf_dma(status, slen, "ML/LOGS/RAM-STATUS.TXT");
+
+    NotifyBox(3000, "RAM dump finished (%d MB free)", free_mb);
+    bmp_printf(FONT_MED, 0, 120, "RAM dump done");
+}
+
+static void dump_ram_only_task(void* priv, int unused)
+{
+    msleep(200);
+    dump_ram_450d();
+}
+#endif
+
 static void dump_rom_task(void* priv, int unused)
 {
     msleep(200);
@@ -151,8 +309,12 @@ static void dump_rom_task(void* priv, int unused)
     }
     msleep(200);
 
+#ifdef CONFIG_450D
+    dump_ram_450d();
+#else
     dump_big_seg(4, "ML/LOGS/RAM4.BIN");
     dump_big_seg(5, "ML/LOGS/RAM5.BIN");
+#endif
 
     /* you can't write the TCM directly, needs to be copied */
     void* buf = fio_malloc(0x1000);
@@ -399,7 +561,10 @@ memfilt(void* m, void* M, int value)
 }
 #endif
 
+#ifdef FEATURE_SCREENSHOT
 static int screenshot_sec = 0;
+static int screenshot_pending = 0;
+#endif
 
 
 #ifdef CONFIG_HEXDUMP
@@ -596,6 +761,12 @@ debug_loop_task( void* unused ) // screenshot, draw_prop
 #endif
 
         #ifdef FEATURE_SCREENSHOT
+        if (screenshot_pending)
+        {
+            screenshot_pending = 0;
+            take_screenshot(SCREENSHOT_FILENAME_AUTO, SCREENSHOT_BMP | SCREENSHOT_YUV);
+        }
+
         if (screenshot_sec)
         {
             info_led_blink(1, 20, 1000-20-200);
@@ -628,12 +799,22 @@ debug_loop_task( void* unused ) // screenshot, draw_prop
     }
 }
 
+#ifdef FEATURE_SCREENSHOT
 static void screenshot_start(void* priv, int delta)
 {
     screenshot_sec = 10;
 }
 
+static void screenshot_now_start(void* priv, int delta)
+{
+    /* Run the capture from the debug task, not from the menu handler. */
+    screenshot_pending = 1;
+}
+#endif
+
 static int draw_event = 0;
+
+int gui_event_trace_enabled(void) { return draw_event; }
 
 #ifdef FEATURE_SHOW_IMAGE_BUFFERS_INFO
 static MENU_UPDATE_FUNC(image_buf_display)
@@ -1035,6 +1216,13 @@ extern int show_cpu_usage_flag;
 
 static struct menu_entry debug_menus[] = {
     MENU_PLACEHOLDER("File Manager"),
+    {
+        .name = "Boot log",
+        .priv = &boot_log_on,
+        .max = 1,
+        .help = "Write B:/ML/LOGS/BOOT.LOG at boot (default Off).",
+        .help2 = "Crash-surviving trace of module loading. Takes effect at the next boot; memory/allocation errors are buffered and appended while On.",
+    },
 #ifdef CONFIG_HEXDUMP
     {
         .name = "Memory Browser",
@@ -1095,10 +1283,26 @@ static struct menu_entry debug_menus[] = {
     },*/
     #ifdef FEATURE_SCREENSHOT
     {
-        .name   = "Screenshot - 10s",
-        .select = screenshot_start,
-        .help   = "Screenshot after 10 seconds => VRAMx.PPM.",
-        .help2  = "The screenshot will contain BMP and YUV overlays."
+        .name   = "Screenshot",
+        .select = menu_open_submenu,
+        .submenu_width = 700,
+        .help   = "Take a screenshot => VRAMx.PPM.",
+        .help2  = "Choose an immediate or a 10-second delayed capture.",
+        .children = (struct menu_entry[]) {
+            {
+                .name   = "Now",
+                .select = screenshot_now_start,
+                .help   = "Screenshot on the next debug task tick.",
+                .help2  = "Captures the current screen, including the ML menu."
+            },
+            {
+                .name   = "10s",
+                .select = screenshot_start,
+                .help   = "Screenshot after 10 seconds.",
+                .help2  = "Leave the menu first; YUV is included in LiveView."
+            },
+            MENU_EOL,
+        },
     },
     #endif
 /*    {
@@ -1131,8 +1335,20 @@ static struct menu_entry debug_menus[] = {
         .name        = "Dump ROM and RAM",
         .priv        = dump_rom_task,
         .select      = run_in_separate_task,
+#ifdef CONFIG_450D
+        .help = "ROM0.BIN:F0000000, ROM1.BIN:F8000000, RAM.BIN (0..A00000), RAM-MAP.TXT"
+#else
         .help = "ROM0.BIN:F0000000, ROM1.BIN:F8000000, RAM4.BIN"
+#endif
     },
+#ifdef CONFIG_450D
+    {
+        .name        = "Dump RAM only",
+        .priv        = dump_ram_only_task,
+        .select      = run_in_separate_task,
+        .help = "RAM.BIN (0..A00000) + RAM-MAP.TXT, without the 32 MB ROM dumps"
+    },
+#endif
     {
         .name        = "Dump image buffers",
         .priv        = dump_img_task,
@@ -1162,6 +1378,12 @@ static struct menu_entry debug_menus[] = {
         .priv        = j_debug_intercept,
         .select      = (void(*)(void*,int))run_in_separate_task,
         .help = "Log all DebugMsg calls (dm-spy)."
+    },
+    {
+        .name        = "Dump ML trace",
+        .priv        = ml_trace_dump,
+        .select      = (void(*)(void*,int))run_in_separate_task,
+        .help = "Save the dedicated ML state trace to ML/LOGS/ml_trace.log."
     },
 #endif
 #ifdef FEATURE_SHOW_TASKS
@@ -1959,6 +2181,12 @@ void spy_event(struct event * event)
         static int kev = 0;
         static int y = 250;
         kev++;
+
+        ML_TRACE(2, "[ML] event p=%d fake=%d lv=%d menu=%d gui=%d mode=%d",
+                 (int)event->param, (int)IS_FAKE(event), (int)lv,
+                 (int)gui_menu_shown(), (int)gui_state,
+                 (int)CURRENT_GUI_MODE);
+
         bmp_printf(FONT_MONO_20, 0, y, "Ev%d: p=%8x *o=%8x/%8x/%8x a=%8x\n                                                           ",
             kev,
             event->param,

@@ -152,8 +152,19 @@ void set_shooting_mode(int m)
     #undef ALLOWED_MODE
     
     ml_changing_shooting_mode = 1;
+#ifdef CONFIG_450D
+    {
+        extern void _prop_request_change(unsigned property, const void *addr,
+                                         unsigned len);
+        _prop_request_change(PROP_SHOOTING_MODE, &m, 4);
+        for (int i = 0; i < 40 && shooting_mode != m; i++)
+            msleep(50);
+        msleep(200);
+    }
+#else
     prop_request_change_wait(PROP_SHOOTING_MODE, &m, 4, 1000);
     msleep(500);    /* just in case, since mode switching is quite complex */
+#endif
     ml_changing_shooting_mode = 0;
 }
 
@@ -202,11 +213,26 @@ static CONFIG_INT( "enable-liveview",  enable_liveview,
     #endif
 );
 
+#ifdef CONFIG_450D
+/* Never take the GUI out of a menu the user opened to change a setting
+ * (in particular Canon's LiveView function settings). */
+static int force_liveview_menu_open()
+{
+    return gui_menu_shown()
+        || CURRENT_GUI_MODE == GUIMODE_MENU
+        || gui_state == GUISTATE_MENUDISP;
+}
+#endif
+
 void force_liveview()
 {
 #ifdef CONFIG_LIVEVIEW
     extern int ml_started;
     while (!ml_started) msleep(50);
+
+#ifdef CONFIG_450D
+    if (force_liveview_menu_open()) return;
+#endif
 
     msleep(50);
     if (lv) return;
@@ -215,11 +241,26 @@ void force_liveview()
     while (get_halfshutter_pressed()) msleep(100);
     ResumeLiveView();
     while (get_halfshutter_pressed()) msleep(100);
+#ifdef CONFIG_450D
+    if (force_liveview_menu_open())
+    {
+        info_led_off();
+        return;
+    }
+    info_led_off();
+    /* The 450D LiveView button is SET (event 4).  Using the normal button
+     * keeps Canon's own LiveView-preference check: when LiveView is disabled
+     * the request is ignored instead of starting the LV app and hanging the
+     * GUI. */
+    if (!lv) fake_simple_button(BGMT_PRESS_SET);
+    msleep(1500);
+#else
     SetGUIRequestMode(0);
     msleep(200);
     info_led_off();
     if (!lv) fake_simple_button(BGMT_LV);
     msleep(1500);
+#endif
 #endif
 }
 

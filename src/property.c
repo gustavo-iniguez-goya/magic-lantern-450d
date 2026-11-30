@@ -354,6 +354,53 @@ ok:
 #endif
 }
 
+#ifdef CONFIG_450D
+/* The 450D port deliberately leaves CONFIG_PROP_REQUEST_CHANGE off because
+ * many Canon properties are persistent settings.  The LiveView lens-drive
+ * property is different: it is a transient lens command used for manual
+ * focus stepping.  Expose only that one property. */
+void prop_request_change_lens_drive_450d(int value)
+{
+    extern void _prop_request_change(unsigned property, const void* addr,
+                                     size_t len);
+
+    /* Use the length reported by Canon once the property has been delivered.
+     * Before that, fall back to the 4-byte value used by ML's lens_focus(). */
+    uint32_t len = prop_get_prop_len(PROP_LV_LENS_DRIVE_REMOTE);
+    if (len == 0 || len > 4)
+        len = 4;
+
+    _prop_request_change(PROP_LV_LENS_DRIVE_REMOTE, &value, len);
+}
+
+/* Direct 450D property write for reviewed core/module code.
+ *
+ * The generic prop_request_change() above is compiled out on this port
+ * (CONFIG_PROP_REQUEST_CHANGE is off), which made every old call a silent
+ * no-op.  This helper bypasses that wrapper but keeps the sanity checks:
+ * a null/short buffer is refused, and if Canon has already reported the
+ * property length, a mismatched length is refused too.
+ *
+ * Intended for runtime 0x8000xxxx properties whose value is a simple
+ * integer/struct already read from Canon.  Persistent 0x020xxxxx settings
+ * need an exact read-modify-write and are not covered by this helper. */
+int prop_request_change_450d(unsigned property, const void *addr, size_t len)
+{
+    extern void _prop_request_change(unsigned property, const void* addr,
+                                     size_t len);
+
+    if (!addr || len == 0 || len > 32)
+        return 0;
+
+    uint32_t known_len = prop_get_prop_len(property);
+    if (known_len && len != known_len)
+        return 0;
+
+    _prop_request_change(property, addr, len);
+    return 1;
+}
+#endif
+
 int prop_request_change_wait(unsigned property, const void* addr, size_t len, int timeout)
 {
     prop_reset_ack(property);
