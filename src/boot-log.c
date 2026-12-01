@@ -31,8 +31,14 @@ CONFIG_INT("debug.bootlog", boot_log_on, 0);
 static volatile int boot_log_busy = 0;
 static int boot_log_started = 0;
 
-static char boot_log_pending[BOOT_LOG_LINE];
-static volatile int boot_log_pending_flag = 0;
+/* Memory/allocation failure lines.  One save can fail in magic.cfg and then in
+ * every module config while mem_sem is held and the trace cannot be written;
+ * with a single slot the last line overwrote the first (which is how the
+ * 10 KB config failure hid the earlier site).  Keep a short ring. */
+#define BOOT_LOG_MEM_SLOTS 4
+static char boot_log_mem_pending[BOOT_LOG_MEM_SLOTS][BOOT_LOG_LINE];
+static volatile int boot_log_mem_head = 0;
+static volatile int boot_log_mem_tail = 0;
 
 /* Several allocator failures can happen back-to-back while mem_sem is held and
  * the trace cannot be written.  Keep a few, so a later max-suite request does
@@ -176,7 +182,8 @@ void boot_log(const char* fmt, ...)
     /* Deliver buffered allocator/mem errors at the next safe write.  While the
      * module loader is stuck, its own TASK_LOOP never runs, so this is the
      * channel that gets the message out once the loader continues. */
-    if (boot_log_pending_flag || boot_log_alloc_head != boot_log_alloc_tail)
+    if (boot_log_mem_head != boot_log_mem_tail ||
+        boot_log_alloc_head != boot_log_alloc_tail)
         boot_log_flush();
 }
 
@@ -189,8 +196,16 @@ void boot_log_mem_error(const char* msg)
      * happen before config_load() has read debug.bootlog (fonts, early
      * allocations), and dropping them here lost the first report of a boot.
      * No FIO here: memcheck may hold mem_sem. */
-    snprintf(boot_log_pending, sizeof(boot_log_pending), "%s", msg);
-    boot_log_pending_flag = 1;
+    int head = boot_log_mem_head;
+    int next = (head + 1) % BOOT_LOG_MEM_SLOTS;
+    if (next == boot_log_mem_tail)
+    {
+        /* Ring full: drop the oldest buffered failure. */
+        boot_log_mem_tail = (boot_log_mem_tail + 1) % BOOT_LOG_MEM_SLOTS;
+    }
+
+    snprintf(boot_log_mem_pending[head], BOOT_LOG_LINE, "%s", msg);
+    boot_log_mem_head = next;
 }
 
 /* Allocator-side failure, formatted.  Buffered for the same reason as
@@ -229,11 +244,12 @@ void boot_log_flush(void)
     if (boot_log_busy)
         return;
 
-    if (boot_log_pending_flag)
+    while (boot_log_mem_head != boot_log_mem_tail)
     {
         char msg[BOOT_LOG_LINE];
-        snprintf(msg, sizeof(msg), "%s", boot_log_pending);
-        boot_log_pending_flag = 0;
+        int tail = boot_log_mem_tail;
+        snprintf(msg, sizeof(msg), "%s", boot_log_mem_pending[tail]);
+        boot_log_mem_tail = (tail + 1) % BOOT_LOG_MEM_SLOTS;
         boot_log("mem: %s", msg);
     }
 

@@ -259,24 +259,92 @@ static void config_build_file_payload(char* msg, int max_size, uint32_t* hash, i
     if (count_out) *count_out = count;
 }
 
+/* Hash the magic.cfg payload exactly as config_build_file_payload() would
+ * write it, but from a small stack line buffer instead of the 10 KB heap
+ * buffer.  config_save_file() only needs the text when the file actually
+ * changes; on a full small heap the allocation used to fail at menu close and
+ * raise a persistent strip warning (PITFALLS 15.8a).  Keep in sync with
+ * config_build_file_payload(). */
+static uint32_t config_hash_file_payload(int* count_out)
+{
+    char line[160];
+    int total = 0;
+    int count = 0;
+
+    int n = snprintf(line, sizeof(line),
+        "# Magic Lantern %s (%s)\n"
+        "# Built on %s by %s\n",
+        build_version,
+        build_id,
+        build_date,
+        build_user
+    );
+    if (n < 0)
+        n = 0;
+    if (n > (int)sizeof(line) - 1)
+        n = (int)sizeof(line) - 1;
+    if (n > CONFIG_FILE_MAX_SIZE - 1)
+        n = CONFIG_FILE_MAX_SIZE - 1;
+
+    uint32_t h = config_hash(line, n);
+    total = n;
+
+    for(struct config_var *var = _config_vars_start; var < _config_vars_end ; var++ )
+    {
+        if (*(int*)var->value == var->default_value)
+            continue;
+
+        int avail = CONFIG_FILE_MAX_SIZE - total - 1;
+        if (avail <= 0)
+            break;
+
+        n = snprintf(line, sizeof(line),
+            "%s = %d\r\n",
+            var->name,
+            *(int*) var->value
+        );
+
+        if (n < 0)
+            n = 0;
+        if (n > (int)sizeof(line) - 1)
+            n = (int)sizeof(line) - 1;
+        if (n > avail)
+            n = avail;
+
+        if (n > 0)
+        {
+            h = config_hash_update(h, line, n);
+            count++;
+            total += n;
+        }
+    }
+
+    if (count_out) *count_out = count;
+    return h;
+}
+
 int config_save_file(const char *filename)
 {
     DebugMsg( DM_MAGIC, 3, "%s: saving to %s", __func__, filename );
+
+    /* Hash first.  If nothing changed, this save must not allocate the 10 KB
+     * TMP|DMA buffer at all: at menu close the small heap can be at its
+     * reserve and the allocation failure becomes a persistent strip warning. */
+    uint32_t hash;
+    int count;
+    hash = config_hash_file_payload(&count);
+
+    if (magic_cfg_hash_valid && hash == magic_cfg_hash && config_file_exists(filename))
+    {
+        ML_TRACE(2, "[ML] config_save %s unchanged", filename);
+        return count;
+    }
 
     char* msg = fio_malloc(CONFIG_FILE_MAX_SIZE);
     if (!msg)
         return -1;
 
-    uint32_t hash;
-    int count;
     config_build_file_payload(msg, CONFIG_FILE_MAX_SIZE, &hash, &count);
-
-    if (magic_cfg_hash_valid && hash == magic_cfg_hash && config_file_exists(filename))
-    {
-        ML_TRACE(2, "[ML] config_save %s unchanged", filename);
-        fio_free(msg);
-        return count;
-    }
 
     /*
      * The timestamp is deliberately not part of the hash above: it changes
@@ -683,14 +751,15 @@ unsigned int module_config_save(char *filename, module_entry_t *module)
     if (!module->config)
         return -1;
 
-    char* msg = fio_malloc(CONFIG_FILE_MAX_SIZE);
-    if (!msg)
-        return -1;
-
+    /* Hash first: an unchanged config (the common menu-close case) must not
+     * allocate the 10 KB TMP|DMA buffer.  When the small heap is at its
+     * reserve that allocation fails and raises a persistent strip warning
+     * (PITFALLS 15.8a).  module_config_hash() walks the same payload as
+     * module_config_build(), from a stack line buffer. */
     uint32_t hash;
     int count;
-    module_config_build(module, msg, CONFIG_FILE_MAX_SIZE, &hash, &count);
-    
+    hash = module_config_hash(module, &count);
+
     if (count == 0)
     {
         /* everything is default, just delete the config file */
@@ -698,7 +767,6 @@ unsigned int module_config_save(char *filename, module_entry_t *module)
             FIO_RemoveFile(filename);
         module->config_hash = hash;
         module->config_hash_valid = 1;
-        fio_free(msg);
         return 0;
     }
 
@@ -706,10 +774,15 @@ unsigned int module_config_save(char *filename, module_entry_t *module)
         config_file_exists(filename))
     {
         ML_TRACE(3, "[ML] config_save %s unchanged", filename);
-        fio_free(msg);
         return 0;
     }
-    
+
+    char* msg = fio_malloc(CONFIG_FILE_MAX_SIZE);
+    if (!msg)
+        return -1;
+
+    module_config_build(module, msg, CONFIG_FILE_MAX_SIZE, &hash, &count);
+
     FILE * file = FIO_CreateFile( filename );
     if (!file)
     {
@@ -1130,18 +1203,13 @@ void config_load()
     /*
      * Remember what magic.cfg would look like with the values just loaded.
      * config_save_file() can then skip the delete+create when nothing changed.
+     * Hash from a stack line buffer, so a tight boot heap does not lose the
+     * optimisation.
      */
     if (config_file_exists(config_file))
     {
-        char* hash_buf = fio_malloc(CONFIG_FILE_MAX_SIZE);
-        if (hash_buf)
-        {
-            uint32_t hash;
-            config_build_file_payload(hash_buf, CONFIG_FILE_MAX_SIZE, &hash, 0);
-            magic_cfg_hash = hash;
-            magic_cfg_hash_valid = 1;
-            fio_free(hash_buf);
-        }
+        magic_cfg_hash = config_hash_file_payload(0);
+        magic_cfg_hash_valid = 1;
     }
 
     ML_TRACE(2, "[ML] config_load %s took %dms", config_file, (int)(get_ms_clock_value() - t0));
