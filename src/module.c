@@ -698,16 +698,43 @@ load_modules:
          * reboot. */
         uint32_t alloc = (uint32_t)size + 32u;
         void* raw = (void*) malloc(alloc);
+
+        /* The relocate block is a plain malloc: with a module set whose block
+         * nearly fits the small Canon heap it lands in malloc/AllocateMemory
+         * and leaves ML with almost no usable headroom.  Canon then takes the
+         * rest during normal operation, and even a 10 KB config save or a
+         * 295 KB file read has no allocator (PITFALLS 15.8a).  If this
+         * placement would leave less than MODULE_RELOCATE_MIN_MALLOC_KB, move
+         * the same block to the shoot pool.  Placement only; no limit changes.
+         * Large module sets already need the ROM-hook trampolines (15.5). */
+        if (raw && MALLOC_FREE_MEMORY < MODULE_RELOCATE_MIN_MALLOC_KB * 1024)
+        {
+            boot_log("relocate move alloc=%s mfree=%d",
+                     mem_block_allocator_name(raw),
+                     (int)MALLOC_FREE_MEMORY);
+            free(raw);
+
+            /* MEM_TEMPORARY makes the allocator prefer shoot_malloc while the
+             * block itself lives until reboot.  Fall back if shoot is full. */
+            raw = (void*) tmp_malloc(alloc);
+            if (!raw)
+                raw = (void*) malloc(alloc);
+        }
+        else if (!raw)
+        {
+            /* The small heap could not take it at all; try the shoot pool. */
+            raw = (void*) tmp_malloc(alloc);
+        }
+
         void* buf = raw
                   ? (void*)(((uintptr_t)raw + 31u) & ~(uintptr_t)31u)
                   : NULL;
 
         if (buf)
         {
-            /* The relocate block is a plain malloc: depending on Canon's
-             * free space it can move between the small heap and shoot_malloc,
-             * and a module set that works one boot can fail the next.  Record
-             * where it landed (PITFALLS 15.5/15.8). */
+            /* Record where the block landed (PITFALLS 15.5/15.8): a block in
+             * the low heap is within the ROM patch BL reach, one in the shoot
+             * pool needs the trampoline. */
             boot_log("relocate buf=%x raw=%x alloc=%s mfree=%d",
                      (unsigned int)buf, (unsigned int)raw,
                      mem_block_allocator_name(raw),

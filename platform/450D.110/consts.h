@@ -12,6 +12,14 @@
  * "module.max_kb" overrides it at runtime, 0 disables the check. */
 #define MODULE_RELOCATE_MAX_KB 1350
 
+/* Placement margin for the same block.  A relocate block that would leave less
+ * than this much usable malloc headroom is allocated from shoot_malloc instead,
+ * so Canon can take its runtime share without starving ML (PITFALLS 15.8a:
+ * a 497,472 B block in the small heap left 129,484 B, Canon consumed it, and
+ * 10 KB config saves plus 295 KB JPEG reads then had no allocator).  This is a
+ * placement policy, not a limit: MODULE_RELOCATE_MAX_KB is unchanged. */
+#define MODULE_RELOCATE_MIN_MALLOC_KB 384
+
 #define LEDBLUE     *(volatile int*)0xC02200E8
 #define LEDRED      *(volatile int*)0xC02200E0
 #define LEDON   0x46
