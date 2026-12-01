@@ -3142,6 +3142,27 @@ adds a 15% margin.
   completions are now handled without calling `FreeMemoryResource(NULL)`.
   The probe also marks `mem_sem` with `mem_owner_begin("guess_free_mem")`, so
   a long hold appears in `BOOT.LOG` instead of looking like a silent freeze.
+- Placement is reserve-aware: after `malloc()` for the block, if
+  `MALLOC_FREE_MEMORY` is below `MODULE_RELOCATE_MIN_MALLOC_KB` (450D: 384),
+  the block is freed and reallocated through `tmp_malloc()` (`MEM_TEMPORARY`
+  prefers `shoot_malloc`).  Measured on the 450D: a 497,472 B block landed in
+  the small heap and left `mfree=129484`; Canon then consumed that and both a
+  10 KB `module_config_save()` payload and a 295 KB JPEG read had no allocator
+  (`No allocator for ... at config.c:686` / `fio-ml.c:805`).  With the block in
+  the shoot pool the small heap keeps about 620 KB and the same boot decodes
+  normally.  This changes placement only; `MODULE_RELOCATE_MAX_KB` and the
+  512 KB reserves are untouched.  If shoot is unavailable the code falls back
+  to the small heap.
+- Consequence: a block kept in the low heap is within the ROM patch BL reach
+  (15.5) and can use a direct branch; a block moved to shoot needs the
+  trampoline (15.5) or the erased-ROM cave.  Small sets that still fit the
+  margin keep the low-heap path.
+- The save side hashes before allocating: `config_save_file()` and
+  `module_config_save()` use `config_hash_file_payload()` /
+  `module_config_hash()` (small stack line buffer) and only allocate the 10 KB
+  `TMP|DMA` payload when the file actually changes.  Unchanged menu-close saves
+  are allocation-free.  `boot_log_mem_error()` keeps four pending lines, so
+  several failing save sites are not collapsed into the last one.
 
 #### Screen-sized temp buffers
 
