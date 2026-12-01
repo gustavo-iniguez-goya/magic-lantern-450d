@@ -351,7 +351,18 @@ static int imgview_pico_path(const char* path, int cr2,
 
     int size = 0;
     uint8_t* data = read_entire_file(path, &size);
-    if (!data || size <= 0)
+    if (!data)
+    {
+        /* read_entire_file() returns NULL both for a missing/unreadable file
+         * and for a failed buffer allocation.  The path came from a directory
+         * scan, so a file that exists but could not be buffered is a memory
+         * failure, not an invalid request. */
+        uint32_t fsize = 0;
+        if (FIO_GetFileSize(path, &fsize) == 0 && fsize > 0)
+            return JPEG_ROM_DECODE_EMEM;
+        return -1;
+    }
+    if (size <= 0)
         return -1;
 
     int rc = imgview_pico_data(data, size, out);
@@ -443,6 +454,17 @@ int imgview_decode(const char* path, int scale, int max_kb,
 
                 imgview_logf("rom thumb fail rc=%d retry=%d",
                              trc, jpeg_rom_decode_can_retry());
+            }
+
+            /* Out of memory is not a codec limitation: picojpeg would need the
+             * same source buffer plus an RGB frame, and switching the backend
+             * is one-way until reboot.  Latch pico only for format/size
+             * failures, so a later image (or recovered heap) can still use the
+             * ROM decoder. */
+            if (rc == JPEG_ROM_DECODE_EMEM)
+            {
+                imgview_logf("rom out of memory; pico fallback not latched");
+                return rc;
             }
 
             if (!allow_fallback)
