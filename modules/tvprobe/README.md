@@ -112,6 +112,62 @@ body.
 `PROP_PICTURE_STYLE` writes are confirmed on hardware: writing `0x86` changed
 Canon's menu to Monochrome and `0x83` changed it back to Landscape.
 
+Debug -> LCD probe:
+
+- **Read LCD props** - read-only; logs `0x02040000`, `0x0204000C` (auto
+  level), `0x0204000D` (mode) with length/raw/hex, and ML's `backlight_level`.
+- **Sample GUI props A** - read-only; stores `0x02040000..0x0204001F` as a
+  baseline.
+- **Diff GUI props B** - reads the same range again and logs changed IDs and
+  values.  Change Canon's LCD brightness between A and B; the ID that follows
+  is the real brightness property.  (Older 450D notes mislabelled
+  `0x02040000` as `PROP_FLAVOR_MODE`; the hardware test shows it is the
+  brightness.)
+- **Allow LCD writes** - safety latch; off after reboot.
+- **Write same brightness** - writes the current value with the exact length
+  from `prop_get_value()`, then reads back.
+- **Write brightness 1** / **Write brightness 7** - direct
+  `_prop_request_change()` writes; readback plus visual panel check.
+- **Restore original** - writes the value saved by the first write action
+  (bypasses the latch; it is the recovery action).
+
+LCD test order (matters):
+
+1. `Read LCD props`, note the raw value (normally 1..7).
+2. Change Canon's LCD brightness in the camera menu, then `Read LCD props`
+   again.  If raw follows, `0x02040000` is the brightness.  If it does not,
+   use `Sample GUI props A`, change brightness, then `Diff GUI props B` and
+   read the changed ID.
+3. Only after the ID is confirmed, enable `Allow LCD writes`.
+4. `Write same brightness` -> readback must stay unchanged.
+5. `Write brightness 1` -> check the readback and the panel:
+   - readback unchanged: Canon rejected the request;
+   - readback changes but panel does not: the property is only a mirror;
+   - both change: success.
+6. `Write brightness 7`, then `Restore original`.
+
+`0x02040000` is a persistent `0x020x` setting.  The probe saves the first
+value it sees and restores it, but if the camera loses power while the value
+is 1, set the brightness back in Canon's menu.
+
+### LCD result (450D 1.1.0)
+
+`0x02040000` is the LCD brightness: `prop_get_value()` returns 4 bytes and
+Canon's menu levels 1..7 read back as raw 1..7.  `0x0204000C` and `0x0204000D`
+return err 29 on this body, so there is no auto-brightness/mode property.
+
+The direct write is accepted and changes the panel:
+
+```text
+write same:  raw=7 -> 7
+write 1:     raw=7 -> 1    (panel dims, backlight_level=1)
+write 7:     raw=1 -> 7    (panel brightens)
+restore:     raw=7
+```
+
+`backlight_level` follows each write and the original restored cleanly.  The
+core uses this verified path in `prop_change_lcd_brightness_450d()`.
+
 Debug -> Bulb probe:
 
 - **Read bulb state** - read-only; logs mode, `is_bulb_mode()`, Tv and the
@@ -398,8 +454,10 @@ as outside the lens range.  EXIF FNumber is present in stills.
   that byte is not part of `PROP_APERTURE`.  The property itself is a
   4-byte little-endian raw value (for example `38 00 00 00` = raw 56 =
   f/8.0).
-- The module never writes the persistent `0x020x` settings and does not
-  enable `CONFIG_PROP_REQUEST_CHANGE`.
+- The module does not write persistent `0x020x` settings unless
+  `Debug -> LCD probe -> Allow LCD writes` is on; even then it only writes
+  `0x02040000` values 1..7, after the A/B identification, and can restore the
+  original.
 - Tv, ISO and aperture writes are accepted and confirmed by EXIF.  ISO 50
   and ISO 3200 fall back to Auto.
 

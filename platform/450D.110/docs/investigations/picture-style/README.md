@@ -49,8 +49,9 @@ part that is not in the 24-byte record.
 - 450D values: `0x81` Standard, `0x82` Portrait, `0x83` Landscape,
   `0x84` Neutral, `0x85` Faithful, `0x86` Monochrome, `0x21` User 1,
   `0x22` User 2, `0x23` User 3.  There is no Auto style on this body.
-- GUI mirror properties: `0x02040000` (`PROP_FLAVOR_MODE`) and
-  `0x02040001` (selected mode).
+- `0x02040000` is **not** a picture-style mirror: it is
+  `PROP_LCD_BRIGHTNESS` (4 bytes, 1..7; verified 2026-12-02, PITFALLS 6.8).
+  `0x02040001` remains the unconfirmed selected-mode candidate.
 
 ### 2.2 Per-style adjustment records
 

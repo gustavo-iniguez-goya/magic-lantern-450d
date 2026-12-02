@@ -74,7 +74,7 @@ If a port has an intervalometer with a different API, write an adapter in
 | Small/medium font alias | `FONT_SMALL_MED` | falls back to `FONT_SMALL` |
 | Screen geometry | `BMP_SCREEN_WIDTH`, `BMP_SCREEN_HEIGHT` | required by the layout |
 | Cache copy and bands | `BMP_VRAM_SIZE`, `BM(0, y)` | required by the cache copy |
-| Display dim | `set_backlight_level()`, `backlight_level` (`PROP_LCD_BRIGHTNESS`) | `Dim` only works if the port's `prop_request_change()` really sends the write.  On the 450D it is compiled out (`CONFIG_PROP_REQUEST_CHANGE` is off), so `set_backlight_level()` is a no-op: `Dim` does nothing and `Off` is the supported option |
+| Display dim | `set_backlight_level()`, `backlight_level` (`PROP_LCD_BRIGHTNESS`) | 450D: `prop_change_lcd_brightness_450d()` writes `0x02040000` (4 bytes, 1..7, verified).  Other ports need `prop_request_change()` to work or an equivalent helper; otherwise `Dim` does nothing |
 | Eye sensor | `display_sensor` (`PROP_DISPSENSOR_CTRL`) | no sensor guard; the wake burst is used |
 | Info LED | `info_led_blink()` | no per-shot blink while the panel is off |
 
@@ -132,13 +132,13 @@ ignored while running: the intervalometer's Canon release can surface both as
 half/full-shutter key events and as SW1/SW2 pulses, and either would reset the
 timer (and wake the page) once per shot.  Other keys still wake the page.
 
-- `Dim` intended to write `PROP_LCD_BRIGHTNESS` through
-  `set_backlight_level(1)` and remember `backlight_level` for the restore.
-  That path only works where `prop_request_change()` sends the write.  The
-  450D compiles it out, and `0x02040000` is a persistent GUI setting there, so
-  `Dim` currently does nothing on this port; `Off` is the supported option.
-  If the property is unsupported the value stays at 0/1 and the module logs
-  `display dim skipped` once.
+- `Dim` writes `PROP_LCD_BRIGHTNESS` through `set_backlight_level(1)` and
+  remembers `backlight_level` for the restore.  On the 450D,
+  `set_backlight_level()` calls the verified
+  `prop_change_lcd_brightness_450d()` helper (`0x02040000`, 4 bytes, 1..7);
+  the generic `prop_request_change()` is still compiled out.  Other ports need
+  their own working brightness write.  If the property is unsupported the
+  value stays at 0/1 and the module logs `display dim skipped` once.
 - `Off` calls Canon's `display_off()` (`TurnOffDisplay`).  The page stays
   active and cached; `ip_draw_update()` skips the copies while the panel is
   off, and the first tick after a wake copies the cache.
@@ -206,7 +206,7 @@ that cannot run it. A clear build error is simpler.
 - [ ] `Display -> Off 10s`: panel turns off, any key wakes it with fresh values
 - [ ] first press on a dark page only wakes; it does not cancel or open a menu
 - [ ] holding the wake key does not cancel or stop the run
-- [ ] `Display -> Dim 10s`: on ports where the brightness write works, the panel dims and is restored on a key
+- [ ] `Display -> Dim 10s`: the panel dims to level 1 and is restored on a key (450D uses the verified brightness helper)
 - [ ] no wake fight while the eye sensor reports a face
 - [ ] per-shot info-LED blink while the panel is off
 - [ ] menu/playback while dimmed or off restores the panel
@@ -244,7 +244,7 @@ pointer is stable on that port.
 | `%/h` is garbage | divide by zero in the battery estimate | guard the divisor; skip auto-learn on bar-only bodies |
 | Page appears after the save | config deferral unavailable | expected; provide `config_save_defer()` or accept the wait |
 | Menu entry missing | core menu is not named `Intervalometer` | adjust `menu_add` in `intprog.c` |
-| `Dim` does nothing | the port's `prop_request_change()` is compiled out (450D) or the brightness property is read-only | expected on 450D; use `Off` |
+| `Dim` does nothing | brightness property unavailable, wrong ID, or the write rejected | 450D: verify `prop_change_lcd_brightness_450d` and `len == 4`; check for `display dim skipped`; otherwise use `Off` |
 | Panel does not turn off | `TurnOffDisplay` blocked by the front-buffer gate on that port | deactivate the page (`ip_draw_deactivate()`) before `display_off()` and re-render on wake |
 | Panel wakes by itself | Canon restores the panel after its shot blanking, or the eye sensor turns it on | expected during a run; the module re-issues `display_off()` (log `display re-sleep`).  A key clears the state |
 | Page stale after wake | full render not forced | ensure `ip_draw_refresh()` is called from `ip_display_wake()` |

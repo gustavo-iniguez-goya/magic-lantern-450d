@@ -29,9 +29,8 @@ overlays.
   without a key press while the intervalometer is running.  Any key wakes it;
   `Off 30s` is the recommended setting for long runs.  The first press on a
   dark page only wakes it, so a stray press cannot cancel the intervalometer
-  or open a menu.  `Dim` needs a writable LCD-brightness property; on the 450D
-  the core compiles property writes out, so `Dim` currently has no effect
-  there — use `Off`.
+  or open a menu.  `Dim` uses Canon's LCD brightness; on the 450D the core now
+  has a verified direct write for it (`0x02040000`, 1..7).
 - **Colors** - Background, Values, Labels, Bars, Text.  Each is chosen from
   the 450D's fixed 4-bit palette: Black, White, Red, Green, Blue, Cyan,
   Magenta, Yellow, Orange, Dark gray, Gray, Light gray.  Transparent entries
@@ -147,12 +146,12 @@ turning the panel off is worth much more than optimizing the repaint.
   is visible. `INFO/DISP` leaves SET free.
 - While the intervalometer is enabled, config autosave is deferred until it
   stops or the page is disabled.
-- `Dim` is only functional where the core sends property writes.  The 450D
-  port compiles `prop_request_change()` out (`CONFIG_PROP_REQUEST_CHANGE` is
-  off), so `set_backlight_level()` is a no-op and `Dim` does nothing there;
-  use `Off`.  On ports where it works, `Dim` writes Canon's LCD brightness and
-  restores it on wake, page deactivate and module unload; a hard power-off
-  while dimmed can leave the camera at brightness 1.
+- `Dim` writes Canon's LCD brightness, a persistent setting.  On the 450D the
+  core uses the verified direct write for `0x02040000` (4 bytes, 1..7); other
+  ports need a working brightness write.  The module restores the previous
+  level on wake, page deactivate and unload.  Frequent peeks mean repeated
+  writes, so `Off` is better for long runs; a hard power-off while dimmed can
+  leave the camera at brightness 1.
 - The `Off` setting uses Canon's normal display-off state, so Canon's auto
   power off still applies; set it to Off for long unattended runs.
 

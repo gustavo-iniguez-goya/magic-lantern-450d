@@ -1410,7 +1410,10 @@ Rules:
 - use `prop_request_change_450d()` (or a direct `_prop_request_change()`
   helper) for reviewed runtime writes;
 - still never write persistent `0x020xxxxx` settings without an exact
-  read-modify-write and an explicit reason;
+  read-modify-write and an explicit reason.  The only reviewed exception is
+  `PROP_LCD_BRIGHTNESS` (`0x02040000`, 4 bytes, range 1..7), verified on
+  hardware 2026-12-02 (6.8).  It is exposed through
+  `prop_change_lcd_brightness_450d()` / `set_backlight_level()`;
 - `PROP_PICTURE_STYLE` is now applied by the Expo menu through
   `picstyle_send_raw()` -> `prop_request_change_450d()`; the menu verifies the
   readback and only reports failure when the style itself did not change.
@@ -1939,8 +1942,9 @@ ISO 50/3200 (both fall back to Auto).  Validated logs in `work/TVPROBE.LOG`.
   range and Canon 1/3 or 1/2 stop values;
 - a property-specific helper can call `_prop_request_change()` directly after
   its length/value range has been verified;
-- do not enable the generic `CONFIG_PROP_REQUEST_CHANGE` and do not expose
-  `0x020x` settings;
+- do not enable the generic `CONFIG_PROP_REQUEST_CHANGE`, and do not expose
+  `0x020x` settings except the reviewed LCD-brightness helper
+  (`prop_change_lcd_brightness_450d()`; `0x02040000`, 4 bytes, 1..7; 6.8);
 - do not run a background half-shutter/`SW1` to apply exposure: it can overlap
   the user's own shutter press and crash the camera.
 
@@ -1952,6 +1956,10 @@ menu is open, some property writes are ignored.
 **Rule:** if a write must happen, defer it until after
 `close_canon_menu()` and `display_idle()`, then read it back with
 `prop_get_value()` and warn if it did not stick.
+
+The reviewed LCD-brightness write (6.8) was verified with the Canon/ML menu
+closed.  `adjust_backlight_level()` from the ML menu still needs a check,
+because the ML menu is piggybacked over Canon's menu.
 
 ### 6.3 `apply_pending_expo()` must not press the shutter
 
@@ -2168,6 +2176,31 @@ iso_raw = APEX10_SV2RAW(sv);
 ```
 
 `modules/nightcap` uses this to cap the shutter.
+
+### 6.8 LCD brightness is the one reviewed `0x020x` write
+
+**Verified on hardware (2026-12-02, 450D 1.1.0), Canon/ML menu closed:**
+
+```text
+lcd.brightness: prop=02040000 len=4 raw=1..7   (Canon menu 1..7)
+write same:  raw=7 -> 7      (accepted, panel unchanged)
+write 1:     raw=7 -> 1      (panel dims, backlight_level=1)
+write 7:     raw=1 -> 7      (panel brightens)
+restore:     raw=7
+```
+
+- `PROP_LCD_BRIGHTNESS` = `0x02040000`, **4 bytes**, range **1..7**.
+- `0x0204000C` (auto level) and `0x0204000D` (brightness mode) return
+  **err 29** on this body; there is no auto mode to disable.
+- The value is persistent (SaveSlaveProperty `0x0006000c`), so each dim/undim
+  cycle writes NVRAM.  Prefer `Off` for long unattended runs.
+- The write is exposed through `prop_change_lcd_brightness_450d()` in
+  `src/property.c` (cached length from `prop_get_prop_len()`, range 1..7) and
+  `set_backlight_level()` in `src/tweaks.c`.  `modules/intprog` uses it for
+  the `Dim` display option.
+- This is the **only** reviewed `0x020x` write.  Do not generalize it to other
+  `0x020x` IDs, and do not relax the 4-byte length or the 1..7 range.
+- `adjust_backlight_level()` from the ML menu is still untested (6.2).
 
 ---
 
@@ -2674,7 +2707,8 @@ starting point and verify with `prop_get_value()`.
 | `PROP_WB_KELVIN_LV/PH` (`0x80050019`/`0x8000000E`) | 4 bytes; direct writes accepted (e.g. 3200 = `0x0C80`), but Kelvin mode 9 is not in the 450D WB menu: the WB button stops cycling.  Do not select Kelvin; use Custom (6) |
 | `PROP_WBS_GM`, `PROP_WBS_BA` (`0x80000010`/`0x80000011`) | 4 bytes; direct writes accepted, readback follows (0,0 tested); `lens_set_wbs_gm()/ba()` use them |
 | custom WB gains | `lens_set_custom_wb_gains()` is compiled out on VxWorks -> no-op |
-| `PROP_SCREEN_COLOR` (`0x0204000B`) | persistent GUI setting; the handler and `prop_get_value()` stay at `0` for every Screen color selection; never use it for the status-strip colour (3A.3). Do not write `0x020xxxxx` settings without an exact read-modify-write (4.7) |
+| `PROP_LCD_BRIGHTNESS` (`0x02040000`) | 4 bytes, persistent.  **Verified 2026-12-02:** Canon menu 1..7 read back as raw 1..7; a direct `_prop_request_change()` changes both the property/`backlight_level` and the panel (write 1 dims, 7 brightens, restore works).  The only reviewed `0x020x` write, through `prop_change_lcd_brightness_450d()` / `set_backlight_level()`; range 1..7 only (6.8) |
+| `PROP_SCREEN_COLOR` (`0x0204000B`) | persistent GUI setting; the handler and `prop_get_value()` stay at `0` for every Screen color selection; never use it for the status-strip colour (3A.3). Do not write `0x020xxxxx` settings without an exact read-modify-write (4.7); the only reviewed exception is `PROP_LCD_BRIGHTNESS` (6.8) |
 | `PROP_DRIVE` (`0x80000003`) | 4 bytes runtime; direct write **untested**. `lens_set_drivemode()` / `set_drive_single()` go through the disabled generic wrapper, so no drive mode is written on this port (5.9, 6.1) |
 | `PROP_REMOTE_SW1` / `PROP_REMOTE_SW2` | **unsupported properties** |
 | `PROP_REMOTE_RELEASE` (`0x8003000A`) | exposed in the 450D property table; the bulb path uses the start/end pair instead (5.6) |
@@ -2692,6 +2726,9 @@ Rules:
 
 - property lengths vary (1, 3, 4 and 24 bytes); write the length reported by
   `prop_get_value()` / `prop_get_prop_len()`, never assume 4 bytes;
+- the reviewed LCD-brightness write is `PROP_LCD_BRIGHTNESS` (`0x02040000`,
+  4 bytes, 1..7) through `prop_change_lcd_brightness_450d()`; the dim path uses
+  the cached `prop_get_prop_len()` and refuses any other length (6.8);
 - `prop_request_change_wait()` result and `prop_get_value()` readback are the
   reliable checks for the property itself;
 - Canon's own menu/LCD can remain stale after a direct ISO write; use the
@@ -2820,6 +2857,15 @@ that follows, and the list is cleared right after.  The cursor is moved to the
 next remaining file (`fileman_select_file_after()`).  This applies to both
 DCF (FC) and non-DCIM (FIO) deletes.  Do not rely on an immediate directory
 read after a delete without filtering.
+
+The FIO branch (non-DCF paths, e.g. `B:/DCIM/TIMELAPSES/*.AVI`) no longer
+ignores the result: every attempt writes
+`[FILEMAN] FIO delete <path> = <rc> (0x<rc>)` with `DryosDebugMsg(50, ...)`
+and shows `Deleted` or `Delete failed (0x<rc>)` in the menu status.  The raw
+code is kept on purpose: `-1` (`0xffffffff`) is Canon's generic FIO failure,
+and the next step (open handle, attribute, path) depends on it.  There is no
+retry and no extra lookup; the status shows exactly what `FIO_RemoveFile()`
+returned.
 
 ---
 

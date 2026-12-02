@@ -69,6 +69,27 @@ same Canon request handler, with MPU IDs 8 and 9.  Direct
 Advanced Bracket can use AE compensation in non-M modes and flash exposure
 compensation.  Those two paths still need a hardware test.
 
+## Confirmed LCD brightness write (2026-12-02)
+
+`PROP_LCD_BRIGHTNESS` (`0x02040000`) is 4 bytes and is a persistent GUI
+setting (SaveSlaveProperty `0x0006000c`).  With the Canon/ML menu closed:
+
+```text
+Canon menu 1..7  ->  raw 1..7
+write same       raw=7 -> 7
+write 1          raw=7 -> 1   (panel dims, backlight_level=1)
+write 7          raw=1 -> 7   (panel brightens)
+restore          raw=7
+```
+
+`0x0204000C` (auto level) and `0x0204000D` (brightness mode) return err 29 on
+this body, so there is no auto mode to settle first.
+
+This is the **only reviewed `0x020x` write**.  It is exposed through
+`prop_change_lcd_brightness_450d()` / `set_backlight_level()`, with the exact
+4-byte length and range 1..7.  Because it is persistent, frequent dim/undim
+cycles write NVRAM; see PITFALLS 6.8.
+
 ## 450D Tv table
 
 The 450D's Tv list is the 1/3-stop set from 1/4000 to 30".  The raw spacing is
@@ -164,7 +185,9 @@ triggered by mode-dial/property changes such as `0x80000000`,
 - `0x02040009` — display-off / "face" sensor (`GUI_SetDisplayOffSensor`) →
   `0x00060025`.
 - `0x0204000b` — OLC display/color setting → `0x00060026`.
-- `0x02040000/01/07` — date/time and related setup items.
+- `0x02040000` — LCD brightness (`PROP_LCD_BRIGHTNESS`, 4 bytes, 1..7);
+  verified 2026-12-02 (PITFALLS 6.8).  `0x02040001/07` — unidentified; the
+  earlier grouped "date/time" description was not verified.
 - `0x02060001`–`0x0206000c` — picture-style settings.
 - `0x02050003/05/06` — LiveView/menu settings.
 
@@ -183,7 +206,8 @@ but the generic property-save path does not persist these IDs.
 - The narrow `prop_request_change_lens_drive_450d()` exception is for a
   transient LiveView lens command, not a persistent setting.
 - Do not write `0x020x` properties with guessed lengths or values.  They are
-  the ones that can survive a battery pull.
+  the ones that can survive a battery pull.  The one reviewed exception is
+  the LCD brightness: `0x02040000`, exact 4 bytes, range 1..7 (PITFALLS 6.8).
 - If a persistent setting is corrupted and the camera still boots, use Canon's
   **Clear settings** menu (`DlgMnClearSetting.c`, Reset camera / Reset C.Fn).
   A normal reboot may not help.
