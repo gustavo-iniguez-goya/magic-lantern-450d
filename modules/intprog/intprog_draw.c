@@ -875,13 +875,18 @@ static void ip_copy_cache(void)
     uint8_t *real = bmp_vram_real();
     if (!real) return;
 
-    /* The 450D real BMP pointer can change; log it so a future split-render
-     * or transparent-page report can be correlated with a pointer change. */
+    /* The 450D real BMP pointer alternates between two buffers, so log it
+     * sparsely: a change is still useful to correlate with a split render,
+     * but one line every few seconds is enough to keep the log small. */
     static uint8_t *ip_last_real;
-    if (real != ip_last_real)
+    static uint32_t ip_last_real_log_ms;
+    uint32_t now = get_ms_clock_value();
+    if (real != ip_last_real &&
+        (uint32_t)(now - ip_last_real_log_ms) >= 10000)
     {
         ip_logf("bmp real=%x idle=%x", (int)real, (int)bmp_vram_idle());
         ip_last_real = real;
+        ip_last_real_log_ms = now;
     }
 
     ip_front_buffer_disable();
@@ -982,6 +987,13 @@ static int ip_draw_activate(const struct interval_progress *p)
     ML_TRACE(2, "[INTPROG] page active fb=%d",
              ip_front_buffer_disabled());
     return 1;
+}
+
+/* Force a full page render on the next update.  Used after the panel wakes so
+ * the cached values are not the ones from before the sleep. */
+void ip_draw_refresh(void)
+{
+    ip_force_render = 1;
 }
 
 void ip_draw_deactivate(void)

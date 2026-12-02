@@ -35,10 +35,32 @@
 #define IP_TASK_STACK    0x4000
 #define IP_SETTLE_MS     50
 #define IP_TRASH_REPEAT_MS 700
+#define IP_WAKE_BURST_MS 3000
+#define IP_WAKE_RETRY_MS 1000
+#define IP_WAKE_IGNORE_MS 500
+#define IP_RESLEEP_MS    300
+
+#define SCREEN_ON  0
+#define SCREEN_DIM 1
+#define SCREEN_OFF 2
+
+#define MENU_LCD_ON      0
+#define MENU_LCD_DIM_10s 1
+#define MENU_LCD_DIM_30s 2
+#define MENU_LCD_DIM_60s 3
+#define MENU_LCD_OFF_10s 4
+#define MENU_LCD_OFF_30s 5
+#define MENU_LCD_OFF_60s 6
 
 static CONFIG_INT("intprog.show", ip_show, 1);
 static CONFIG_INT("intprog.key", ip_cancel_key, 0);
 CONFIG_INT("intprog.log", ip_log, 0);
+
+/* Power saving while the page is shown:
+ * 0      keep the display on
+ * 1..3   dim after 10/30/60 s without input
+ * 4..6   turn the display off after 10/30/60 s without input */
+static CONFIG_INT("intprog.display", ip_display_mode, 0);
 
 /* Palette indices; see the IP_COL_* enum in intprog.h. */
 CONFIG_INT("intprog.color.bg",     ip_color_bg,     IP_COL_BLACK);
@@ -54,7 +76,23 @@ static volatile int ip_task_alive;
 static uint32_t ip_clean_since;
 static int ip_last_menu_shown;
 static uint32_t ip_last_trash_ms;
-static uint32_t ip_last_display_wake_ms;
+static uint32_t ip_last_input_ms;
+static uint32_t ip_wake_burst_until;
+static uint32_t ip_last_wake_try_ms;
+static uint32_t ip_sleep_request_ms;
+static uint32_t ip_wake_ignore_until;
+static unsigned int ip_wake_key;
+static int ip_backlight_before;
+static int ip_display_dimmed;
+static int ip_display_slept;
+static int ip_dim_skipped;
+static volatile int ip_shot_blink;
+static uint32_t ip_last_blink_ms;
+static uint32_t ip_last_run_log_ms;
+static uint32_t ip_last_shutter_log_ms;
+static int ip_resleep_logged;
+static int ip_prev_wanted;
+static int ip_prev_running;
 
 /* The config-save deferral/state API is a fork feature.  Keep the module
  * linkable on ports that provide only the standard config API. */
@@ -83,6 +121,125 @@ unsigned int ip_config_save_done_ms(void)
 #else
     return 0;
 #endif
+}
+
+/* ------------------------------------------------------------------ */
+/* display power saving                                               */
+/* ------------------------------------------------------------------ */
+
+/* 0 = keep on, 1 = dim, 2 = turn off. */
+static int ip_sleep_kind(void)
+{
+    //if (ip_display_mode >= 4) return SCREEN_OFF;
+    //if (ip_display_mode >= 1) return SCREEN_DIM;
+    if (ip_display_mode >= MENU_LCD_OFF_10s) return SCREEN_OFF;
+    if (ip_display_mode >= MENU_LCD_DIM_10s) return SCREEN_DIM;
+    return SCREEN_ON;
+}
+
+static uint32_t ip_sleep_after_ms(void)
+{
+    switch (ip_display_mode)
+    {
+        case MENU_LCD_DIM_10s: case MENU_LCD_OFF_10s: return 10000;
+        case MENU_LCD_DIM_30s: case MENU_LCD_OFF_30s: return 30000;
+        case MENU_LCD_DIM_60s: case MENU_LCD_OFF_60s: return 60000;
+        default:        return 0;
+    }
+}
+
+/* The 450D eye sensor blanks the panel at the viewfinder.  Do not fight it. */
+static int ip_sensor_blocks_wake(void)
+{
+    return display_sensor != 0;
+}
+
+static void ip_display_undim(void)
+{
+    if (!ip_display_dimmed) return;
+
+    if (ip_backlight_before > 0)
+        set_backlight_level(ip_backlight_before);
+
+    ip_logf("display undim (was %d)", ip_backlight_before);
+    ip_display_dimmed = 0;
+    ip_backlight_before = 0;
+}
+
+static void ip_display_dim(void)
+{
+    if (ip_display_dimmed) return;
+
+    int level = backlight_level;
+    if (level <= 1)
+    {
+        /* Unknown or already dim; do not guess the level to restore.  Log
+         * once instead of on every tick. */
+        if (!ip_dim_skipped)
+        {
+            ip_dim_skipped = 1;
+            ip_logf("display dim skipped level=%d", level);
+        }
+        return;
+    }
+
+    ip_dim_skipped = 0;
+    ip_backlight_before = level;
+    set_backlight_level(1);
+    ip_display_dimmed = 1;
+    ip_logf("display dim (was %d)", level);
+}
+
+static void ip_display_wake(void)
+{
+    ip_last_input_ms = get_ms_clock_value();
+    ip_last_trash_ms = 0;               /* the next TRASH is a real press */
+    ip_dim_skipped = 0;
+
+    ip_display_undim();
+
+    if (ip_display_slept)
+    {
+        ip_display_slept = 0;
+        ip_resleep_logged = 0;
+        if (!DISPLAY_IS_ON)
+            display_on();
+        ip_draw_refresh();      /* do not show the values from before the sleep */
+        ip_logf("display wake");
+    }
+}
+
+static void ip_display_sleep(void)
+{
+    if (ip_display_slept) return;
+    if (!DISPLAY_IS_ON) return;
+
+    ip_display_undim();
+
+    /* Keep the page active and cached; ip_draw_update() skips the copies
+     * while the panel is off, so the first tick after waking copies it. */
+    display_off();
+    ip_display_slept = 1;
+    ip_sleep_request_ms = get_ms_clock_value();
+    ip_resleep_logged = 0;
+    ip_logf("display sleep");
+}
+
+/* Restore the panel whenever the page is no longer the only thing on screen
+ * (menu, playback, page disabled) or when the module is unloaded. */
+static void ip_display_restore(void)
+{
+    ip_display_undim();
+
+    if (ip_display_slept)
+    {
+        ip_display_slept = 0;
+        ip_resleep_logged = 0;
+        if (!DISPLAY_IS_ON)
+            display_on();
+        ip_draw_refresh();
+        ip_logf("display restore");
+    }
 }
 
 /* Conditions for taking the screen for the first time.  The settle timer in
@@ -163,10 +320,9 @@ struct ip_log_state
     int sensor;
     int save;
     int save_done_recent;
-    int idle_flag;
-    int front_buffer;
     int cache;
     int alloc_failed;
+    int disp_mode;
 };
 
 static struct ip_log_state ip_last_log_state;
@@ -196,10 +352,9 @@ static void ip_log_state(const struct interval_progress *p,
         ip_config_save_done_ms() &&
         (int32_t)((unsigned int)get_ms_clock_value() - ip_config_save_done_ms())
             < IP_SETTLE_MS;
-    s.idle_flag = bmp_is_drawing_to_idle();
-    s.front_buffer = canon_gui_front_buffer_disabled();
     s.cache = ip_draw_cache_valid();
     s.alloc_failed = ip_draw_alloc_failed();
+    s.disp_mode = ip_display_mode;
 
     if (ip_last_log_state_valid &&
         memcmp(&s, &ip_last_log_state, sizeof(s)) == 0)
@@ -210,12 +365,12 @@ static void ip_log_state(const struct interval_progress *p,
 
     ip_logf("state active=%d act_ok=%d ret=%d run=%d en=%d trig=%d "
             "mlmenu=%d play=%d menumode=%d qr=%d gui=%d mode=%d "
-            "lv=%d disp=%d sens=%d save=%d done_recent=%d idle=%d fb=%d "
-            "cache=%d allocfail=%d since=%d now=%d",
+            "lv=%d disp=%d sens=%d save=%d done_recent=%d "
+            "cache=%d allocfail=%d dmode=%d since=%d now=%d",
             s.active, s.activate_ok, s.retain, s.running, s.enabled, s.trigger,
             s.ml_menu, s.play, s.menu_mode, s.qr, s.gui_state, s.gui_mode,
             s.lv, s.display, s.sensor, s.save, s.save_done_recent,
-            s.idle_flag, s.front_buffer, s.cache, s.alloc_failed,
+            s.cache, s.alloc_failed, s.disp_mode,
             (int)ip_clean_since, (int)get_ms_clock_value());
 }
 
@@ -235,7 +390,11 @@ static void ip_task(void *unused)
         {
             ip_last_menu_shown = menu_shown;
             if (!menu_shown)
+            {
                 ip_clean_since = now;   /* settle after leaving the ML menu */
+                ip_last_input_ms = now;
+                ip_wake_burst_until = now + IP_WAKE_BURST_MS;
+            }
         }
 
         if (!get_interval_progress(&p))
@@ -255,22 +414,115 @@ static void ip_task(void *unused)
          */
         ip_config_save_defer(ip_show && !lv && (p.enabled || p.running));
 
-        /*
-         * The 450D LCD proximity sensor can leave the display off after the
-         * menu closes.  The page cannot be seen until it is on, so ask Canon
-         * to wake it.  Retry at most once per second; if the sensor insists on
-         * keeping it off, the page is still kept ready and is copied back as
-         * soon as the display returns.
-         */
-        if (ip_show && !lv && (p.enabled || p.running) &&
-            !DISPLAY_IS_ON && !gui_menu_shown() && !PLAY_MODE &&
-            !ml_shutdown_requested && !sensor_cleaning)
+        /* Diagnostic: while a run is in progress, show whether the display
+         * idle timer is advancing and what its effective timeout is. */
+        if (p.running && (uint32_t)(now - ip_last_run_log_ms) >= 5000)
         {
-            if ((uint32_t)(now - ip_last_display_wake_ms) >= 1000)
+            ip_last_run_log_ms = now;
+            ip_logf("run idle=%d timeout=%d dmode=%d disp=%d slept=%d",
+                    (int)(now - ip_last_input_ms),
+                    (int)ip_sleep_after_ms(), ip_display_mode,
+                    DISPLAY_IS_ON, ip_display_slept);
+        }
+
+        /*
+         * Display power saving.  Only real keys count as input: the
+         * intervalometer asserts SW1/SW2 for every shot, and on this port
+         * get_halfshutter_pressed() follows those pulses.  Treating them as
+         * user input reset the idle timer (and would wake the page) once per
+         * picture, so the panel never slept during a run.
+         */
+
+        /* One short info-LED blink per intervalometer shot while the panel is
+         * off, so a dark camera is still visibly alive. */
+        if (ip_shot_blink)
+        {
+            ip_shot_blink = 0;
+            if (ip_display_slept &&
+                (uint32_t)(now - ip_last_blink_ms) >= 1000)
             {
-                ip_last_display_wake_ms = now;
+                ip_last_blink_ms = now;
+                info_led_blink(1, 10, 10);
+            }
+        }
+
+        int wanted = ip_show && !lv && (p.enabled || p.running);
+
+        if (wanted && !ip_prev_wanted)
+        {
+            ip_last_input_ms = now;
+            ip_wake_burst_until = now + IP_WAKE_BURST_MS;
+        }
+        ip_prev_wanted = wanted;
+
+        if (p.running && !ip_prev_running)
+            ip_last_input_ms = now;
+
+        /* Off/Dim is a run-time feature: the armed page stays visible.  When
+         * the run ends, show it again. */
+        if (ip_prev_running && !p.running)
+            ip_display_restore();
+
+        ip_prev_running = p.running;
+
+        /* Menu, playback and the like need the panel; automatic review while
+         * running is ignored, because the page covers it. */
+        int panel_needed = !wanted || gui_menu_shown() || MENU_MODE ||
+                           (!p.running && (PLAY_MODE || QR_MODE));
+
+        if (ml_shutdown_requested || sensor_cleaning)
+        {
+            /* Shutting down or cleaning the sensor: do not wake the panel,
+             * only make sure it is not left dimmed. */
+            ip_display_undim();
+        }
+        else if (panel_needed)
+        {
+            ip_display_restore();
+        }
+        else if (!DISPLAY_IS_ON)
+        {
+            /*
+             * The 450D LCD proximity sensor can leave the display off after
+             * the menu closes.  Ask Canon to wake it, but only for a short
+             * window after the page becomes wanted: never fight the eye
+             * sensor and never undo a sleep this module requested.
+             */
+            if (!ip_display_slept && !ip_sensor_blocks_wake() &&
+                now < ip_wake_burst_until &&
+                (uint32_t)(now - ip_last_wake_try_ms) >= IP_WAKE_RETRY_MS)
+            {
+                ip_last_wake_try_ms = now;
                 ip_logf("display wake request disp=0");
                 display_on();
+            }
+        }
+        else if (ip_display_slept)
+        {
+            /* The module owns the off state, but the panel is on again:
+             * Canon can restore it after its own shot blanking.  Put it back
+             * without treating that as user input or restarting the timer. */
+            if (p.running &&
+                (uint32_t)(now - ip_sleep_request_ms) >= IP_RESLEEP_MS)
+            {
+                ip_sleep_request_ms = now;
+                if (ip_resleep_logged < 3)
+                {
+                    ip_resleep_logged++;
+                    ip_logf("display re-sleep %d", ip_resleep_logged);
+                }
+                display_off();
+            }
+        }
+        else if (ip_draw_active() && p.running)
+        {
+            uint32_t timeout = ip_sleep_after_ms();
+            if (timeout && (uint32_t)(now - ip_last_input_ms) >= timeout)
+            {
+                if (ip_sleep_kind() == SCREEN_DIM)
+                    ip_display_dim();
+                else
+                    ip_display_sleep();
             }
         }
 
@@ -338,9 +590,82 @@ static unsigned int ip_seconds_cbr(unsigned int ctx)
     return CBR_RET_CONTINUE;
 }
 
+/* Called by the core after every intervalometer picture.  While the page has
+ * the panel turned off, ask the worker task to blink the info LED; the core
+ * calls this from the shooting task, so do not block here. */
+static unsigned int ip_interval_cbr(unsigned int ctx)
+{
+    (void)ctx;
+
+    if (ip_show && !lv && ip_display_slept)
+        ip_shot_blink = 1;
+
+    return CBR_RET_CONTINUE;
+}
+
+static int ip_shutter_key(unsigned int key)
+{
+    return key == MODULE_KEY_PRESS_HALFSHUTTER ||
+           key == MODULE_KEY_UNPRESS_HALFSHUTTER ||
+           key == MODULE_KEY_PRESS_FULLSHUTTER ||
+           key == MODULE_KEY_UNPRESS_FULLSHUTTER;
+}
+
 static unsigned int ip_keypress(unsigned int key)
 {
     if (!ip_show) return 1;
+
+    /* Unmapped/internal events translate to key 0.  They are not user input;
+     * letting them through here made display_off() wake the page again. */
+    if (!key) return 1;
+
+    uint32_t now = get_ms_clock_value();
+
+    /*
+     * Canon's remote release can surface as half/full-shutter key events.
+     * During a run those are the intervalometer, not the user: do not reset
+     * the idle timer and do not wake a sleeping page.
+     */
+    if (is_intervalometer_running() && ip_shutter_key(key))
+    {
+        if ((uint32_t)(now - ip_last_shutter_log_ms) >= 1000)
+        {
+            ip_last_shutter_log_ms = now;
+            ip_logf("ignore shutter key=%d", (int)key);
+        }
+        return 1;
+    }
+
+    /*
+     * Any key counts as user input for the display idle timer.  If the page
+     * turned the panel off, the first press only wakes it: a stray press must
+     * not cancel the intervalometer or open a menu on a dark screen.
+     */
+    ip_last_input_ms = now;
+    ip_dim_skipped = 0;
+
+    if (is_intervalometer_running())
+        ip_logf("idle reset key=%d", (int)key);
+
+    if (ip_display_slept)
+    {
+        ip_logf("wake key=%d", (int)key);
+        ip_display_wake();
+        ip_wake_key = key;
+        ip_wake_ignore_until = now + IP_WAKE_IGNORE_MS;
+        return 0;
+    }
+
+    /* Swallow the auto-repeat of the key that woke the page.  Holding a key
+     * to wake it must not cancel the intervalometer or stop the run; a
+     * different key still acts normally. */
+    if (key == ip_wake_key && (int32_t)(now - ip_wake_ignore_until) < 0)
+    {
+        ip_wake_ignore_until = now + IP_WAKE_IGNORE_MS;
+        return 0;
+    }
+
+    ip_display_undim();
 
     /*
      * TRASH is both the ML-menu key and the default cancel key.  While the
@@ -360,7 +685,6 @@ static unsigned int ip_keypress(unsigned int key)
             (is_intervalometer_enabled() || is_intervalometer_running()))
             ip_config_save_defer(1);
 
-        uint32_t now = get_ms_clock_value();
         uint32_t prev = ip_last_trash_ms;
         ip_last_trash_ms = now;
 
@@ -395,6 +719,23 @@ static unsigned int ip_keypress(unsigned int key)
     }
 
     return 1;
+}
+
+/*
+ * CBR_KEYPRESS_RAW runs before the key is translated, so ML/Canon internal
+ * events can be filtered out.  display_on() and display_off() are fake
+ * buttons: their events translate to key 0 and used to look like "any key"
+ * input, which woke the page immediately after it blanked the panel.
+ */
+static unsigned int ip_keypress_raw(unsigned int ev)
+{
+    struct event *e = (struct event *)ev;
+    if (!e || IS_FAKE(e)) return 1;
+
+    unsigned int key = module_translate_key(e->param, MODULE_KEY_PORTABLE);
+    if (!key) return 1;
+
+    return ip_keypress(key);
 }
 
 const char *ip_cancel_key_name(void)
@@ -494,6 +835,15 @@ static struct menu_entry ip_submenu[] =
         .help2 = "MENU and PLAY always stop the intervalometer.",
     },
     {
+        .name = "Display",
+        .priv = &ip_display_mode,
+        .max = 6,
+        .choices = CHOICES("Keep on", "Dim 10s", "Dim 30s", "Dim 60s",
+                           "Off 10s", "Off 30s", "Off 60s"),
+        .help = "Dim or turn off the panel while the intervalometer runs.",
+        .help2 = "Idle time counts from the last key. Any key wakes it.",
+    },
+    {
         .name = "Colors",
         .select = menu_open_submenu,
         .children = ip_color_menu,
@@ -542,6 +892,22 @@ static unsigned int ip_init(void)
     ip_task_alive = 0;
     ip_last_menu_shown = 0;
     ip_last_trash_ms = 0;
+    ip_last_input_ms = get_ms_clock_value();
+    ip_wake_burst_until = 0;
+    ip_last_wake_try_ms = 0;
+    ip_sleep_request_ms = 0;
+    ip_wake_ignore_until = 0;
+    ip_wake_key = 0;
+    ip_last_blink_ms = 0;
+    ip_last_run_log_ms = 0;
+    ip_last_shutter_log_ms = 0;
+    ip_resleep_logged = 0;
+    ip_backlight_before = 0;
+    ip_display_dimmed = 0;
+    ip_display_slept = 0;
+    ip_dim_skipped = 0;
+    ip_prev_wanted = 0;
+    ip_prev_running = 0;
     ip_last_log_state_valid = 0;
     interval_statusbar_suppress(0);
     ip_config_save_defer(ip_show && !lv &&
@@ -562,6 +928,8 @@ static unsigned int ip_deinit(void)
     for (int i = 0; i < 300 && ip_task_alive; i++)
         msleep(10);
 
+    /* Undim / wake the panel before handing it back to Canon. */
+    ip_display_restore();
     ip_draw_deactivate();
 
     if (!ip_task_alive)
@@ -583,14 +951,16 @@ MODULE_INFO_START()
 MODULE_INFO_END()
 
 MODULE_CBRS_START()
-    MODULE_CBR(CBR_KEYPRESS, ip_keypress, 0)
+    MODULE_CBR(CBR_KEYPRESS_RAW, ip_keypress_raw, 0)
     MODULE_CBR(CBR_SECONDS_CLOCK, ip_seconds_cbr, 0)
+    MODULE_CBR(CBR_INTERVALOMETER, ip_interval_cbr, 0)
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()
     MODULE_CONFIG(ip_log)
     MODULE_CONFIG(ip_show)
     MODULE_CONFIG(ip_cancel_key)
+    MODULE_CONFIG(ip_display_mode)
     MODULE_CONFIG(ip_color_bg)
     MODULE_CONFIG(ip_color_values)
     MODULE_CONFIG(ip_color_labels)

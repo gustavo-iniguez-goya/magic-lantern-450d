@@ -25,6 +25,13 @@ overlays.
 
 - **Enable** - show/hide the page.
 - **Cancel key** - Trash, SET, INFO/DISP, or MENU/PLAY only.
+- **Display** - keep the panel on, dim it, or turn it off after 10/30/60 s
+  without a key press while the intervalometer is running.  Any key wakes it;
+  `Off 30s` is the recommended setting for long runs.  The first press on a
+  dark page only wakes it, so a stray press cannot cancel the intervalometer
+  or open a menu.  `Dim` needs a writable LCD-brightness property; on the 450D
+  the core compiles property writes out, so `Dim` currently has no effect
+  there — use `Off`.
 - **Colors** - Background, Values, Labels, Bars, Text.  Each is chosen from
   the 450D's fixed 4-bit palette: Black, White, Red, Green, Blue, Cyan,
   Magenta, Yellow, Orange, Dark gray, Gray, Light gray.  Transparent entries
@@ -44,7 +51,7 @@ key repeats (the burst generated while holding the button to leave the ML menu)
 are ignored. Use MENU/PLAY, or cancel first, if you need the ML menu during a
 run.
 
-# Display
+# Page contents
 
 The page shows:
 
@@ -80,9 +87,12 @@ low-priority task writes the file; the draw task never touches the card. Writes
 are paused while the ML menu or the settings save is active, so the log does
 not add more SD-card contention there.
 
-The page is shown in photo mode. It hides for the ML menu, LiveView, display
-off, sensor cleaning, playback/menu/Q while waiting, or when the
-intervalometer stops.
+# Page activation
+
+The page is shown in photo mode. It hides for the ML menu, LiveView, sensor
+cleaning, playback/menu/Q while waiting, or when the intervalometer is
+disabled.  While the display is off the page stops copying but keeps its cache
+ready.
 
 The page waits for the ML menu to close, then takes over after a short settle
 (~50 ms). The menu autosave is deferred while the page is wanted, so the page
@@ -90,10 +100,38 @@ appears before the settings are written to the card. The deferred config is
 written when the intervalometer stops or the page is disabled; shutdown still
 saves it.
 
-If the LCD display is off (for example the proximity sensor turned it off), the
-module asks Canon to wake it while the page is wanted, and retries once per
-second. The page stays active across display-off periods and is copied back
-immediately when the display returns.
+# Display power saving
+
+Display power saving is optional (`Display`) and only applies while the
+intervalometer is running; the armed page stays visible.  With a `Dim` or
+`Off` setting, the run counts idle time from its start or the last key press;
+after the configured delay it either dims the backlight to level 1 or turns
+the panel off with Canon's `TurnOffDisplay`.  The page stays active and cached
+while the panel is off, so the first tick after a wake copies it back without
+a full render; waking also forces a fresh render so the countdown is not
+stale.  Any key wakes it, and key auto-repeats are swallowed for 500 ms, so
+holding a key to wake the page does not cancel the run or open a menu.  If
+Canon restores the panel after its own shot blanking, the module turns it off
+again.  While the panel is off, each intervalometer shot blinks the info LED
+once.  When the run stops, the panel is restored.
+
+The half/full-shutter key events are not used as input while a run is in
+progress: the intervalometer releases through Canon, and on this port the
+release can surface both as `BGMT_PRESS_HALFSHUTTER` key events and as
+`HALFSHUTTER_PRESSED` (`0x2CD0`) pulses.  Either one would reset the timer and
+wake the page once per shot.  Other keys still wake the page.
+
+Wake-on-key is deliberately conservative: the module only asks Canon to turn
+the panel on during a short window after the page becomes wanted (menu close
+or enable) and never while the eye sensor reports a face at the viewfinder.
+It does not fight a user's DISP press or a panel that Canon turned off by
+itself.
+
+The panel is the largest steady drain in photo mode: a 3" LCD is on the order
+of 0.5 W, which is roughly 5-7 % of an LP-E5 per hour.  Dimming saves only
+part of that; `Off` is what matters for multi-hour runs.  The cache copy is
+about 4.3 MB/s and is an order of magnitude cheaper than the backlight, so
+turning the panel off is worth much more than optimizing the repaint.
 
 # Caveats
 
@@ -109,6 +147,14 @@ immediately when the display returns.
   is visible. `INFO/DISP` leaves SET free.
 - While the intervalometer is enabled, config autosave is deferred until it
   stops or the page is disabled.
+- `Dim` is only functional where the core sends property writes.  The 450D
+  port compiles `prop_request_change()` out (`CONFIG_PROP_REQUEST_CHANGE` is
+  off), so `set_backlight_level()` is a no-op and `Dim` does nothing there;
+  use `Off`.  On ports where it works, `Dim` writes Canon's LCD brightness and
+  restores it on wake, page deactivate and module unload; a hard power-off
+  while dimmed can leave the camera at brightness 1.
+- The `Off` setting uses Canon's normal display-off state, so Canon's auto
+  power off still applies; set it to Off for long unattended runs.
 
 # Porting
 

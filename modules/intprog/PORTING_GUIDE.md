@@ -74,6 +74,9 @@ If a port has an intervalometer with a different API, write an adapter in
 | Small/medium font alias | `FONT_SMALL_MED` | falls back to `FONT_SMALL` |
 | Screen geometry | `BMP_SCREEN_WIDTH`, `BMP_SCREEN_HEIGHT` | required by the layout |
 | Cache copy and bands | `BMP_VRAM_SIZE`, `BM(0, y)` | required by the cache copy |
+| Display dim | `set_backlight_level()`, `backlight_level` (`PROP_LCD_BRIGHTNESS`) | `Dim` only works if the port's `prop_request_change()` really sends the write.  On the 450D it is compiled out (`CONFIG_PROP_REQUEST_CHANGE` is off), so `set_backlight_level()` is a no-op: `Dim` does nothing and `Off` is the supported option |
+| Eye sensor | `display_sensor` (`PROP_DISPSENSOR_CTRL`) | no sensor guard; the wake burst is used |
+| Info LED | `info_led_blink()` | no per-shot blink while the panel is off |
 
 The config helpers are in `intprog.c` and exposed through `intprog.h`:
 
@@ -119,6 +122,50 @@ They make the module linkable when the fork-specific config API is missing.
    - The log path is `B:/ML/LOGS/INTPROG.LOG` with `ML/LOGS/intprog.log` as a
      fallback. Adjust `intprog_log.c` if the card root differs.
 
+## Display power saving
+
+`Progress Screen -> Display` adds `Keep on`, `Dim 10/30/60s` and
+`Off 10/30/60s`.  It only applies while the intervalometer is running; the
+armed page stays visible.  The idle timer restarts on a real key, menu close
+and the start of a run; shots do not restart it.  Shutter-family keys are
+ignored while running: the intervalometer's Canon release can surface both as
+half/full-shutter key events and as SW1/SW2 pulses, and either would reset the
+timer (and wake the page) once per shot.  Other keys still wake the page.
+
+- `Dim` intended to write `PROP_LCD_BRIGHTNESS` through
+  `set_backlight_level(1)` and remember `backlight_level` for the restore.
+  That path only works where `prop_request_change()` sends the write.  The
+  450D compiles it out, and `0x02040000` is a persistent GUI setting there, so
+  `Dim` currently does nothing on this port; `Off` is the supported option.
+  If the property is unsupported the value stays at 0/1 and the module logs
+  `display dim skipped` once.
+- `Off` calls Canon's `display_off()` (`TurnOffDisplay`).  The page stays
+  active and cached; `ip_draw_update()` skips the copies while the panel is
+  off, and the first tick after a wake copies the cache.
+- Any key wakes the page through `CBR_KEYPRESS_RAW` (fake/internal events are
+  filtered out with `IS_FAKE`); the first press is consumed, and auto-repeats
+  are swallowed for 500 ms so holding the key does not cancel the run.
+- `ip_draw_refresh()` forces a full render on wake so the countdown is not
+  stale.
+- If Canon restores the panel after its own shot blanking, the module calls
+  `display_off()` again (at most every `IP_RESLEEP_MS`) instead of treating it
+  as a failed sleep.  The re-sleep does not count as user input and does not
+  restart the timer.
+- When `p.running` drops, `ip_display_restore()` undims/wakes the panel so the
+  armed page is visible again.
+- The module only asks Canon to wake the panel for a 3 s window after the page
+  becomes wanted, never while `display_sensor` says a face is at the
+  viewfinder, and never after a sleep the module requested.  It does not fight
+  a user's DISP press.  If a port reports the sensor with the opposite
+  polarity, invert `ip_sensor_blocks_wake()`.
+- While the panel is off, `CBR_INTERVALOMETER` sets a flag and the worker task
+  blinks the info LED once per shot.  The blink is done in the worker task so
+  the shooting task is not delayed.
+
+If `set_backlight_level()` or `info_led_blink()` does not exist on a port,
+compile out the menu entries rather than the whole page.  The call sites are
+`ip_display_wake()`, `ip_display_sleep()` and `ip_display_restore()`.
+
 ## Making the module a stub instead of #error
 
 If the module must be distributed for ports without the progress API:
@@ -148,6 +195,21 @@ that cannot run it. A clear build error is simpler.
 - [ ] cancel key stops the intervalometer
 - [ ] MENU/PLAY stop path still works
 - [ ] display off/on keeps the page ready and restores it
+- [ ] `Off` stays off: no immediate self-wake after `display sleep`
+- [ ] internal/fake events do not count as user input (RAW keypress filter)
+- [ ] armed page (enabled, not running) never dims or sleeps
+- [ ] a run sleeps after the timeout; intervalometer shots do not reset it or wake the page
+- [ ] `run idle=` grows during a run; `ignore shutter key=1/2` shows the release events are filtered
+- [ ] `dmode=` in `state` shows the selected Display value
+- [ ] if Canon restores the panel after a shot, `display re-sleep` puts it back
+- [ ] stopping the run restores the panel
+- [ ] `Display -> Off 10s`: panel turns off, any key wakes it with fresh values
+- [ ] first press on a dark page only wakes; it does not cancel or open a menu
+- [ ] holding the wake key does not cancel or stop the run
+- [ ] `Display -> Dim 10s`: on ports where the brightness write works, the panel dims and is restored on a key
+- [ ] no wake fight while the eye sensor reports a face
+- [ ] per-shot info-LED blink while the panel is off
+- [ ] menu/playback while dimmed or off restores the panel
 - [ ] color settings apply and persist
 - [ ] battery icon matches the port's battery API
 - [ ] stop-after and unlimited modes
@@ -182,3 +244,7 @@ pointer is stable on that port.
 | `%/h` is garbage | divide by zero in the battery estimate | guard the divisor; skip auto-learn on bar-only bodies |
 | Page appears after the save | config deferral unavailable | expected; provide `config_save_defer()` or accept the wait |
 | Menu entry missing | core menu is not named `Intervalometer` | adjust `menu_add` in `intprog.c` |
+| `Dim` does nothing | the port's `prop_request_change()` is compiled out (450D) or the brightness property is read-only | expected on 450D; use `Off` |
+| Panel does not turn off | `TurnOffDisplay` blocked by the front-buffer gate on that port | deactivate the page (`ip_draw_deactivate()`) before `display_off()` and re-render on wake |
+| Panel wakes by itself | Canon restores the panel after its shot blanking, or the eye sensor turns it on | expected during a run; the module re-issues `display_off()` (log `display re-sleep`).  A key clears the state |
+| Page stale after wake | full render not forced | ensure `ip_draw_refresh()` is called from `ip_display_wake()` |

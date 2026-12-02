@@ -24,6 +24,9 @@ void ip_draw_update(const struct interval_progress *p, int show);
 /* Release Canon's front-buffer gate and leave the page. */
 void ip_draw_deactivate(void);
 
+/* Force a full page render on the next update (after a display wake). */
+void ip_draw_refresh(void);
+
 /* Free the offscreen page after the worker task is gone. */
 void ip_draw_free(void);
 
