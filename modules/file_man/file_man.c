@@ -1205,6 +1205,7 @@ MFILE_SEM (
         last_deleted[0] = 0;
 
         fileman_hide_reset();
+        gStatusMsg[0] = 0;
 
         for (FILES_LIST *mf = mfile_root->next; mf; mf = mf->next)
         {
@@ -1226,6 +1227,21 @@ MFILE_SEM (
 #endif
             {
                 err = FIO_RemoveFile(mf->name);
+
+                DryosDebugMsg(50, 3, "[FILEMAN] FIO delete %s = %d (0x%x)",
+                              mf->name, err, err);
+
+                if (err != 0)
+                {
+                    /* Keep the entry visible; the file is still there. */
+                    snprintf(gStatusMsg, sizeof(gStatusMsg),
+                             "Delete failed (0x%x)", err);
+                    beep();
+                    continue;
+                }
+
+                if (gStatusMsg[0] == 0)
+                    snprintf(gStatusMsg, sizeof(gStatusMsg), "Deleted");
             }
 
             if (err == 0)
