@@ -2,11 +2,11 @@ name: Build ML 450D
 
 on:
   push:
-    - paths:
-        - '*.c'
-        - '*.h'
-        - '.github/workflows/*.yml'
-        - 'Makefile*'
+    paths:
+      - '*.c'
+      - '*.h'
+      - '.github/workflows/*.yml'
+      - 'Makefile*'
   workflow_dispatch:
   workflow_call:
     inputs:
