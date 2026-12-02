@@ -18,20 +18,20 @@ static MENU_UPDATE_FUNC(tl_output_display)
 
     switch (tl_video_output_dir)
     {
-        case 1:
-            snprintf(path, sizeof(path), "%s:/DCIM", drive);
+        case TL_OUT_IDX_DCIM:
+            snprintf(path, sizeof(path), "%s:/%s", drive, TL_OUT_DIR_DCIM);
             MENU_SET_VALUE("%s", path);
             break;
-        case 2:
-            snprintf(path, sizeof(path), "%s:/DCIM/TL_VIDEO", drive);
+        case TL_OUT_IDX_VIDEO:
+            snprintf(path, sizeof(path), "%s:/%s", drive, TL_OUT_DIR_VIDEO);
             MENU_SET_VALUE("%s", path);
             break;
-        case 3:
-            snprintf(path, sizeof(path), "%s:/ML/VIDEO", drive);
+        case TL_OUT_IDX_MLVIDEO:
+            snprintf(path, sizeof(path), "%s:/%s", drive, TL_OUT_DIR_MLVIDEO);
             MENU_SET_VALUE("%s", path);
             break;
-        case 4:
-            snprintf(path, sizeof(path), "%s:/DCIM/TIMELAPSES", drive);
+        case TL_OUT_IDX_TIMELAPSES:
+            snprintf(path, sizeof(path), "%s:/%s", drive, TL_OUT_DIR_TIMELAPSES);
             MENU_SET_VALUE("%s", path);
             break;
         default:
@@ -323,7 +323,7 @@ static struct menu_entry tl_video_menu[] = {
                 .priv = &tl_video_output_dir,
                 .max = 4,
                 .choices = CHOICES("Same as stills", "B:/DCIM",
-                                   "B:/DCIM/TL_VIDEO", "B:/ML/VIDEO",
+                                   "B:/DCIM/VIDEO", "B:/ML/VIDEO",
                                    "B:/DCIM/TIMELAPSES"),
                 .update = tl_output_display,
                 .help = "Where TL_xxxx.AVI is written.",

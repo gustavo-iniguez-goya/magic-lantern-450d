@@ -265,7 +265,7 @@ static int tl_scan_dcim(const char* prefix, tl_folder_info_t* out, int max_out)
         return 0;
 
     char root[32];
-    if (snprintf(root, sizeof(root), "%s:/DCIM", tl_drive_letter()) >=
+    if (snprintf(root, sizeof(root), "%s:/%s", tl_drive_letter(), TL_OUT_DIR_DCIM) >=
         (int)sizeof(root))
         return 0;
 
@@ -528,16 +528,16 @@ void tl_resolve_output_dir(char* out, int len, const char* input_dir)
     int n = -1;
     switch (tl_video_output_dir)
     {
-        case 1:
-            n = snprintf(out, len, "%s:/DCIM", drive);
+        case TL_OUT_IDX_DCIM:
+            n = snprintf(out, len, "%s:/%s", drive, TL_OUT_DIR_DCIM);
             break;
-        case 2:
-            n = snprintf(out, len, "%s:/DCIM/TL_VIDEO", drive);
+        case TL_OUT_IDX_VIDEO:
+            n = snprintf(out, len, "%s:/%s", drive, TL_OUT_DIR_VIDEO);
             break;
-        case 3:
-            n = snprintf(out, len, "%s:/ML/VIDEO", drive);
+        case TL_OUT_IDX_MLVIDEO:
+            n = snprintf(out, len, "%s:/%s", drive, TL_OUT_DIR_MLVIDEO);
             break;
-        case 4:
+        case TL_OUT_IDX_TIMELAPSES:
         {
             /* DCIM/TIMELAPSES.  Use a root-level TIMELAPSES only when the
              * card has no DCIM folder (for example, a card formatted on a
@@ -549,14 +549,13 @@ void tl_resolve_output_dir(char* out, int len, const char* input_dir)
 
             target[0] = 0;
 
-            if (snprintf(dcim, sizeof(dcim), "%s:/DCIM", drive) <
+            if (snprintf(dcim, sizeof(dcim), "%s:/%s", drive, TL_OUT_DIR_DCIM) <
                 (int)sizeof(dcim))
                 have_dcim = tl_dir_exists(dcim);
 
             if (have_dcim)
             {
-                if (snprintf(target, sizeof(target), "%s:/DCIM/TIMELAPSES",
-                             drive) < (int)sizeof(target) &&
+                if (snprintf(target, sizeof(target), "%s:/%s", drive, TL_OUT_DIR_TIMELAPSES) < (int)sizeof(target) &&
                     tl_make_dir(target))
                 {
                     TL_EVENT("output dir %s", target);

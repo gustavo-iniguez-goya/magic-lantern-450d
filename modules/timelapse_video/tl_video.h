@@ -49,6 +49,17 @@
 #define TL_APPEND_LIMIT         2
 #define TL_APPEND_ERROR        -1
 
+#define TL_OUT_IDX_SAME            0
+#define TL_OUT_IDX_DCIM            1
+#define TL_OUT_IDX_VIDEO           2
+#define TL_OUT_IDX_MLVIDEO         3
+#define TL_OUT_IDX_TIMELAPSES      4
+
+#define TL_OUT_DIR_DCIM            "DCIM"
+#define TL_OUT_DIR_VIDEO           "DCIM/VIDEO"
+#define TL_OUT_DIR_MLVIDEO         "ML/VIDEO"
+#define TL_OUT_DIR_TIMELAPSES      "DCIM/TIMELAPSES"
+
 #define TL_TRACE(fmt, ...) DryosDebugMsg(0, 3, "[TLVID] " fmt, ## __VA_ARGS__)
 
 typedef struct

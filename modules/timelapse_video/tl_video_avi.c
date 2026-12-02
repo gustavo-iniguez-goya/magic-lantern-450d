@@ -12,9 +12,12 @@
 /* ------------------------------------------------------------------------- */
 
 
-#define MAXSOFTDESC_SZ  30
+/* Sizes are multiples of 4 so every INFO size field stays word aligned.
+ * The 450D is ARMv5: an unaligned 32-bit store is aligned down, which used
+ * to corrupt the ICMT/ICRD chunk IDs (see tl_put_u32 below). */
+#define MAXSOFTDESC_SZ  32
 #define MAXCOMMENT_SZ   64
-#define MAXDATE_SZ      22
+#define MAXDATE_SZ      24
 
 #pragma pack(push, 2)
 
@@ -88,8 +91,6 @@ struct tl_avi
     char path[TL_MAX_PATH];
 
     unsigned char* header;
-    uint32_t* p_file_size;
-    uint32_t* p_data_size;
 
     struct tl_avi_header* aviheader;
     struct tl_avi_stream_header* avistreamheader;
@@ -110,6 +111,11 @@ struct tl_avi
     int fps;
 };
 
+/* Byte-safe little-endian store.  Never use a 32-bit pointer store for AVI
+ * header fields: the 450D is ARMv5 and an unaligned store is aligned down by
+ * two bytes.  ICMT/ICRD used to land at +266/+338 (2-byte aligned); the
+ * aligned-down write clobbered the chunk ID and left the size at zero, so
+ * ffmpeg parsed the comment text as chunks ("tag se s has size ..."). */
 static void tl_put_u32(unsigned char* p, uint32_t v)
 {
     p[0] = v & 0xFF;
@@ -155,9 +161,8 @@ static int tl_avi_set_info(tl_avi_t* avi,
 
 static int tl_avi_write_header(tl_avi_t* avi, int with_index)
 {
-    if (!avi || !avi->fd || !avi->header || !avi->p_file_size ||
-        !avi->p_data_size || !avi->aviheader || !avi->avistreamheader ||
-        !avi->avistreamformat)
+    if (!avi || !avi->fd || !avi->header || !avi->aviheader ||
+        !avi->avistreamheader || !avi->avistreamformat)
         return 0;
 
     uint64_t total = (uint64_t)avi->file_size;
@@ -195,8 +200,8 @@ static int tl_avi_write_header(tl_avi_t* avi, int with_index)
     avi->avistreamformat->biHeight = avi->height;
     avi->avistreamformat->biSizeImage = (uint32_t)image_bytes;
 
-    *avi->p_file_size = (uint32_t)total - 8;
-    *avi->p_data_size = 4 + avi->movi_data_size;
+    tl_put_u32(avi->header + 4, (uint32_t)total - 8);
+    tl_put_u32(avi->header + TL_HEADER_BYTES - 8, 4 + avi->movi_data_size);
 
     if (FIO_SeekSkipFile(avi->fd, 0, SEEK_SET) < 0)
         return 0;
@@ -245,10 +250,7 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     memset(avi->header, 0, TL_HEADER_BYTES);
 
     avi->file_size = TL_HEADER_BYTES;
-    avi->p_file_size = (uint32_t*)(avi->header + 4);
-    avi->p_data_size = (uint32_t*)(avi->header + TL_HEADER_BYTES - 8);
 
-    uint32_t* pnum = 0;
     uint32_t offset = 0;
     char* ptr = (char*)avi->header;
 
@@ -257,16 +259,15 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "AVI LIST", 8);
     offset += 8;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = 40 + sizeof(struct tl_avi_header) +
-            sizeof(struct tl_avi_stream_header) +
-            sizeof(struct tl_avi_stream_format);
+    tl_put_u32(avi->header + offset,
+               40 + sizeof(struct tl_avi_header) +
+               sizeof(struct tl_avi_stream_header) +
+               sizeof(struct tl_avi_stream_format));
     offset += 4;
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "hdrlavih", 8);
     offset += 8;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = sizeof(struct tl_avi_header);
+    tl_put_u32(avi->header + offset, sizeof(struct tl_avi_header));
     offset += 4;
     avi->aviheader = (struct tl_avi_header*)(avi->header + offset);
     avi->aviheader->dwStreams = 1;
@@ -276,15 +277,14 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "LIST", 4);
     offset += 4;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = 20 + sizeof(struct tl_avi_stream_header) +
-            sizeof(struct tl_avi_stream_format);
+    tl_put_u32(avi->header + offset,
+               20 + sizeof(struct tl_avi_stream_header) +
+               sizeof(struct tl_avi_stream_format));
     offset += 4;
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "strlstrh", 8);
     offset += 8;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = sizeof(struct tl_avi_stream_header);
+    tl_put_u32(avi->header + offset, sizeof(struct tl_avi_stream_header));
     offset += 4;
     avi->avistreamheader = (struct tl_avi_stream_header*)(avi->header + offset);
     avi->avistreamheader->fccType = 0x73646976;      /* 'vids' */
@@ -295,8 +295,7 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "strf", 4);
     offset += 4;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = sizeof(struct tl_avi_stream_format);
+    tl_put_u32(avi->header + offset, sizeof(struct tl_avi_stream_format));
     offset += 4;
     avi->avistreamformat = (struct tl_avi_stream_format*)(avi->header + offset);
     avi->avistreamformat->biSize = 40;
@@ -308,14 +307,13 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "LIST", 4);
     offset += 4;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = 12 + MAXSOFTDESC_SZ + 8 + MAXCOMMENT_SZ + 8 + MAXDATE_SZ;
+    tl_put_u32(avi->header + offset,
+               12 + MAXSOFTDESC_SZ + 8 + MAXCOMMENT_SZ + 8 + MAXDATE_SZ);
     offset += 4;
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "INFOISFT", 8);
     offset += 8;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = MAXSOFTDESC_SZ;
+    tl_put_u32(avi->header + offset, MAXSOFTDESC_SZ);
     offset += 4;
     avi->p_soft_str = (char*)(avi->header + offset);
     offset += MAXSOFTDESC_SZ;
@@ -323,8 +321,7 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "ICMT", 4);
     offset += 4;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = MAXCOMMENT_SZ;
+    tl_put_u32(avi->header + offset, MAXCOMMENT_SZ);
     offset += 4;
     avi->p_comment_str = (char*)(avi->header + offset);
     offset += MAXCOMMENT_SZ;
@@ -332,8 +329,7 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     ptr = (char*)(avi->header + offset);
     memcpy(ptr, "ICRD", 4);
     offset += 4;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = MAXDATE_SZ;
+    tl_put_u32(avi->header + offset, MAXDATE_SZ);
     offset += 4;
     avi->p_date_str = (char*)(avi->header + offset);
     offset += MAXDATE_SZ;
@@ -344,13 +340,12 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     memcpy(ptr, "JUNK", 4);
     offset += 4;
     uint32_t junk_size = TL_HEADER_BYTES - real_header_size - 20;
-    pnum = (uint32_t*)(avi->header + offset);
-    *pnum = junk_size;
+    tl_put_u32(avi->header + offset, junk_size);
     offset += 4;
 
     ptr = (char*)(avi->header + TL_HEADER_BYTES - 12);
     memcpy(ptr, "LIST", 4);
-    *avi->p_data_size = 4;
+    tl_put_u32(avi->header + TL_HEADER_BYTES - 8, 4);
     ptr += 8;
     memcpy(ptr, "movi", 4);
 

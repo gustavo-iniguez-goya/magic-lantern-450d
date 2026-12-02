@@ -2210,6 +2210,16 @@ then parses the comment text `Motion JPEG Movie ...` and reports
 `tag JPEG has size 1987005728` (`" Mov"`).  Use a byte-safe `memcpy` helper
 (`mj_store_u32()`) for every AVI size field at an unaligned offset.
 
+The `tl_video` writer inherited the same header layout and must follow the same
+rule.  Its `ICMT`/`ICRD` sizes were written with plain `*(uint32_t*)` stores, so
+every timelapse AVI carried a corrupted `INFO` list and ffmpeg reported
+`Something went wrong during header parsing, tag se s has size 1819044212`
+(the parser had walked into `"Timelapse stills to MJPEG AVI"`).  The video data
+was intact and playback continued after the warning.  `tl_video_avi.c` now uses
+its `tl_put_u32()` byte store for every header size and keeps the `INFO`
+strings 4-byte sized (`MAXSOFTDESC_SZ` 32, `MAXDATE_SZ` 24), so all size
+fields are word aligned by construction.
+
 ### 7.4 The practical file-size limit is 2 GB, not 4 GB
 
 - FAT32 allows 4 GiB - 1 byte;
@@ -3836,6 +3846,11 @@ shot waits 15 s + margin.  The actual exposure cap is a separate feature.
 - No S2/S3 on the 450D; L/M/S only.
 - Keep stills unless the user explicitly enables deletion after successful AVI
   append.
+- AVI header size fields are written with `tl_put_u32()` (byte-safe).  A plain
+  `*(uint32_t*)` store at `ICMT`/`ICRD` is an ARMv5 unaligned store: it
+  overwrites the chunk ID and ffmpeg reports `tag se s has size ...` (7.3).
+  Keep `MAXSOFTDESC_SZ` and `MAXDATE_SZ` multiples of 4 so every size field
+  stays word aligned; verify with `ffprobe -v warning` on a new recording.
 
 ### 17.3 `bolt_det` / lightning stills
 
@@ -3997,12 +4012,31 @@ between jobs) returned to baseline every time.
 
 Experimental module to update shooting speed based on ambient light.
 
-- Menu: **Shoot -> Intervalometer -> Night cap**.
+- Menu: **Shoot -> Intervalometer -> Night cap**.  The parent is a
+  `menu_open_submenu` entry; **Enabled** toggles the module inside.  Without
+  that `.select`, SET toggles the bool and the child settings (including the
+  Max shutter pickbox) are unreachable on this port.
+- **Log** (default ON) controls the `<card>:/ML/LOGS/NIGHTCAP.LOG` writes.
 - Runs from `CBR_INTERVALOMETER` after each interval iteration and prepares
   the next one (16.3).  It sees the iteration, not every frame of a burst.
 - In Av it reads the exposure Canon used.  If the shutter exceeds **Max
   shutter**, it switches to M at the cap and computes ISO to keep the same EV.
-- **Auto aperture** opens the aperture before raising ISO.
+- `PROP_ISO_AUTO` is only reliable after a half-shutter press on this body;
+  the intervalometer's remote release does not always publish it.  When the
+  cached Auto ISO is 0 (or the Tv is missing), the module performs a fresh Av
+  half-shutter meter.  If that fails too, it still caps the shutter and
+  assumes ISO 1600 instead of staying in Av with an over-cap exposure.
+- **Max shutter** is a pickbox built from the core 450D Tv table
+  (`round_450d_shutter()` fixed points, 1/4000 ... 30"), not a seconds field.
+  The raw values come from the core; the labels use Canon's 1/3-stop
+  sequence because the core `values_shutter` table repeats/offsets a few
+  entries.  The module stores an index (`nightcap.cap_idx`) and migrates the
+  old seconds config (`nightcap.cap`) once.
+- **Auto aperture** opens the aperture before raising ISO.  Module builds do
+  not inherit `CONFIG_450D`, so the Makefile must pass it; otherwise
+  `NC_MAX_ISO_RAW` falls back to `MAX_ISO` (128, a generic raw-ISO bound,
+  ISO 12800 through `raw2iso()`) and the aperture loop never triggers before
+  the ISO clamp.
 - **Remeter every** returns briefly to Av to re-read the meter.
 - Direct Av/M switching uses `set_shooting_mode()`; on the 450D that helper now
   writes `PROP_SHOOTING_MODE` directly and sets
@@ -4600,8 +4634,12 @@ Before testing a new build:
       Build video works with Auto build OFF; Folders is blocked when Source =
       Intervalometer.
 - [ ] In Av + Auto ISO, a dark scene produces a capped M exposure after the
-      first long Av shot; `NIGHTCAP.LOG` records the switch.
+      first long Av shot; `NIGHTCAP.LOG` records the switch and the fresh
+      Av meter (`meter: props ...`, `meter: ta=... ia=...`) when Auto ISO was
+      not cached.
 - [ ] `Remeter every` returns to Av when the light comes back.
+- [ ] Night cap -> Max shutter opens the Tv pickbox (1/4000 ... 30"); the
+      selection survives a reboot and the parent shows the selected value.
 - [ ] In LiveView, the ML menu stays visible and stable while Canon is
       running (idle-buffer repaint, not `CONFIG_KILL_FLICKER`).
 - [ ] The ML menu colors match the photo-mode menu (`set_ml_palette()` is
