@@ -86,6 +86,13 @@ int tl_card_file_number(void)
 /* Compact per-run log on the card.  dm.log is capped at ~2 MB on this port
  * and can fill up before the intervalometer stops, which makes the critical
  * falling-edge/finalisation messages disappear. */
+static int tl_log_path(char* path, int len)
+{
+    int n = snprintf(path, len, "%s:/ML/LOGS/TL_VIDEO.LOG",
+                     tl_drive_letter());
+    return n >= 0 && n < len;
+}
+
 void tl_logf(const char* fmt, ...)
 {
     if (!tl_video_log_enabled || gui_menu_shown() || tl_log_busy)
@@ -115,8 +122,7 @@ void tl_logf(const char* fmt, ...)
     }
 
     char path[40];
-    if (snprintf(path, sizeof(path), "%s:/ML/LOGS/TL_VIDEO.LOG",
-                 tl_drive_letter()) < (int)sizeof(path))
+    if (tl_log_path(path, sizeof(path)))
     {
         FILE* f = FIO_CreateFileOrAppend(path);
         if (f)
@@ -135,8 +141,7 @@ void tl_log_reset(void)
         return;
 
     char path[40];
-    if (snprintf(path, sizeof(path), "%s:/TL_VIDEO.LOG",
-                 tl_drive_letter()) < (int)sizeof(path))
+    if (tl_log_path(path, sizeof(path)))
     {
         FIO_RemoveFile(path);
         tl_logf("===== timelapse video run =====");
