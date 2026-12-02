@@ -3,8 +3,10 @@ name: Build ML 450D
 on:
   push:
     paths:
-      - '*.c'
-      - '*.h'
+      - 'src/*.c'
+      - 'src/*.h'
+      - 'platform/450D.110/*.c'
+      - 'platform/450D.110/*.h'
       - '.github/workflows/*.yml'
       - 'Makefile*'
   workflow_dispatch:
