@@ -272,7 +272,7 @@ static void adjust_backlight_level(int delta)
 
     
     int level = COERCE(backlight_level + delta, 1, 7);
-    prop_request_change(PROP_LCD_BRIGHTNESS, &level, 4);
+    set_backlight_level(level);
     NotifyBox(2000, "LCD Backlight: %d", level);
 }
 #endif
@@ -280,7 +280,11 @@ static void adjust_backlight_level(int delta)
 void set_backlight_level(int level)
 {
     level = COERCE(level, 1, 7);
+#ifdef CONFIG_450D
+    prop_change_lcd_brightness_450d(level);
+#else
     prop_request_change(PROP_LCD_BRIGHTNESS, &level, 4);
+#endif
 }
 
 CONFIG_INT("af.frame.autohide", af_frame_autohide, 1);

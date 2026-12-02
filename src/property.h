@@ -575,6 +575,10 @@ void prop_request_change_lens_drive_450d(int value);
  * has already reported the property length.  Do not use it for persistent
  * 0x020xxxxx settings.  Returns 1 when the request was handed to Canon. */
 int prop_request_change_450d(unsigned property, const void *addr, size_t len);
+
+/* Reviewed 0x020x exception: LCD brightness (0x02040000), 4 bytes, 1..7.
+ * Verified on hardware; changes the panel.  Returns 0 when refused. */
+int prop_change_lcd_brightness_450d(int level);
 #endif
 
 /** Get the current value of a property.

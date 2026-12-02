@@ -399,6 +399,33 @@ int prop_request_change_450d(unsigned property, const void *addr, size_t len)
     _prop_request_change(property, addr, len);
     return 1;
 }
+
+/* LCD brightness is a persistent 0x020x setting, but it is the one reviewed
+ * exception on this port.  Verified on hardware (2026-12-02):
+ *   - PROP_LCD_BRIGHTNESS = 0x02040000, len = 4;
+ *   - Canon menu range 1..7, and the property follows the menu;
+ *   - a direct _prop_request_change() changes both the readback and the panel
+ *     (tvprobe LCD probe: write 1 dims, write 7 brightens, restore works).
+ * Keep the range and the exact length; do not reuse this for other 0x020x
+ * settings. */
+int prop_change_lcd_brightness_450d(int level)
+{
+    extern void _prop_request_change(unsigned property, const void* addr,
+                                     size_t len);
+
+    if (level < 1 || level > 7)
+        return 0;
+
+    /* Cached length from the delivered property; no blocking prop_get_value()
+     * in the module's dim path. */
+    uint32_t len = prop_get_prop_len(PROP_LCD_BRIGHTNESS);
+    if (len != 4)
+        return 0;
+
+    int v = level;
+    _prop_request_change(PROP_LCD_BRIGHTNESS, &v, len);
+    return 1;
+}
 #endif
 
 int prop_request_change_wait(unsigned property, const void* addr, size_t len, int timeout)
