@@ -3,13 +3,25 @@ name: Build ML 450D
 on:
   push:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build (tag, branch, or SHA)
+        required: false
+        type: string
+        default: ''
+      upload_release_assets:
+        description: Package the SD card image and upload it
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ml450d-${{ github.ref }}
-  cancel-in-progress: true
+  group: ml450d-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: ${{ inputs.ref == '' }}
 
 env:
   TOOLCHAIN_VERSION: 10.3-2021.10
@@ -26,6 +38,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Restore ARM toolchain
         id: toolchain
@@ -117,3 +131,54 @@ jobs:
           sha256sum platform/450D.110/autoexec.bin
           sha256sum platform/450D.110/450D_110.sym
           find modules -maxdepth 2 -name '*.mo' -printf '%p %s bytes\n' | sort
+
+      - name: Package SD card image
+        if: ${{ inputs.upload_release_assets }}
+        env:
+          RELEASE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_REF#refs/tags/}"
+          version="${version//\//-}"
+          if [ -z "$version" ]; then
+            version="$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)"
+          fi
+
+          dist="dist/ML450D"
+          rm -rf "$dist" dist/release
+          mkdir -p "$dist/ML"/{fonts,data,cropmks,scripts,modules,PSTYLES}
+          mkdir -p dist/release
+
+          cp platform/450D.110/autoexec.bin "$dist/"
+          cp data/fonts/*.rbf "$dist/ML/fonts/"
+          cp data/vram/*.lut "$dist/ML/data/"
+          cp data/cropmks/*.bmp "$dist/ML/cropmks/"
+          cp -a scripts/. "$dist/ML/scripts/"
+          cp platform/450D.110/450D_110.sym "$dist/ML/modules/"
+
+          for m in $MODULES; do
+            if [ -f "modules/$m/$m.mo" ]; then
+              cp "modules/$m/$m.mo" "$dist/ML/modules/"
+            fi
+          done
+          if [ -f modules/cinemagraph/cine.mo ]; then
+            cp modules/cinemagraph/cine.mo "$dist/ML/modules/"
+          fi
+          if [ -f modules/timelapse_video/tl_video.mo ]; then
+            cp modules/timelapse_video/tl_video.mo "$dist/ML/modules/"
+          fi
+
+          python3 modules/ps_post/styles/build_styles.py --dist "$dist/ML/PSTYLES"
+
+          (cd "$dist" && zip -r "../release/ml450d-${version}.zip" autoexec.bin ML)
+          cp platform/450D.110/autoexec.bin dist/release/
+          cp platform/450D.110/450D_110.sym dist/release/
+          (cd dist/release && sha256sum "ml450d-${version}.zip" autoexec.bin 450D_110.sym > SHA256SUMS.txt)
+
+      - name: Upload release assets
+        if: ${{ inputs.upload_release_assets }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml450d-release
+          path: dist/release/*
+          if-no-files-found: error
