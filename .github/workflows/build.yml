@@ -1,0 +1,119 @@
+name: Build ML 450D
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml450d-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOOLCHAIN_VERSION: 10.3-2021.10
+  TOOLCHAIN_SHA256: 97dbb4f019ad1650b732faffcc881689cedc14e2b7ee863d390e0a41ef16c9a3
+  MODULES: >-
+    adv_int mj_rec mjplay imgview intprog lua lvfocus lvstack bolt_det
+    stacker sharpstk ps_post pano nightcap file_man pic_view doom
+  ML_JPEG_DECODER: rom
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore ARM toolchain
+        id: toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/arm-toolchain
+          key: arm-none-eabi-10.3-2021.10-linux-x64-v1
+
+      - name: Install ARM toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/arm-toolchain"
+          url="https://developer.arm.com/-/media/Files/downloads/gnu-rm/${TOOLCHAIN_VERSION}/gcc-arm-none-eabi-${TOOLCHAIN_VERSION}-x86_64-linux.tar.bz2"
+          curl -fsSL "$url" -o /tmp/arm-toolchain.tar.bz2
+          echo "${TOOLCHAIN_SHA256}  /tmp/arm-toolchain.tar.bz2" | sha256sum -c -
+          tar -xjf /tmp/arm-toolchain.tar.bz2 -C "$HOME/arm-toolchain"
+          "$HOME/arm-toolchain/gcc-arm-none-eabi-${TOOLCHAIN_VERSION}/bin/arm-none-eabi-gcc" --version
+
+      - name: Save ARM toolchain immediately
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/arm-toolchain
+          key: arm-none-eabi-10.3-2021.10-linux-x64-v1
+
+      - name: Add toolchain to PATH
+        run: echo "$HOME/arm-toolchain/gcc-arm-none-eabi-${TOOLCHAIN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: arm-none-eabi-gcc --version
+
+      - name: Set up Mercurial stub
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/hg" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            id) echo "68d05174d909" ;;
+            *) echo "" ;;
+          esac
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/hg"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Configure toolchain
+        run: |
+          cat > Makefile.user <<EOF
+          SUPPORTED_MODELS:=450D
+          GCC_VERSION=-10.3.1
+          ARM_PATH=$HOME/arm-toolchain/gcc-arm-none-eabi-${TOOLCHAIN_VERSION}
+          RST2LATEX=rst2latex
+          PYTHON=python3
+          CONFIG_PTP          = n
+          CONFIG_PTP_CHDK     = n
+          CONFIG_DEBUGMSG     = 0
+          CONFIG_DEBUG_INTERCEPT = y
+          CONFIG_DEBUG_INTERCEPT_STARTUP = n
+          CONFIG_DEBUG_INTERCEPT_STARTUP_BLINK = n
+          ML_JPEG_DECODER=${ML_JPEG_DECODER}
+          EOF
+
+      - name: Clean stale objects
+        run: |
+          set -euo pipefail
+          make -C platform/450D.110 clean >/dev/null 2>&1 || true
+          for m in $MODULES cinemagraph timelapse_video; do
+            make -C "modules/$m" clean >/dev/null 2>&1 || true
+          done
+
+      - name: Build core
+        run: make 450D
+
+      - name: Build modules
+        run: |
+          set -euo pipefail
+          for m in $MODULES; do
+            make -C "modules/$m" ML_JPEG_DECODER="$ML_JPEG_DECODER"
+          done
+          make -C modules/cinemagraph ML_JPEG_DECODER="$ML_JPEG_DECODER"
+          make -C modules/timelapse_video ML_JPEG_DECODER="$ML_JPEG_DECODER"
+
+      - name: Verify build outputs
+        run: |
+          set -euo pipefail
+          test -s platform/450D.110/autoexec.bin
+          test -s platform/450D.110/450D_110.sym
+          sha256sum platform/450D.110/autoexec.bin
+          sha256sum platform/450D.110/450D_110.sym
+          find modules -maxdepth 2 -name '*.mo' -printf '%p %s bytes\n' | sort
