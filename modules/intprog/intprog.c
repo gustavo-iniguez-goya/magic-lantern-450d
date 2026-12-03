@@ -52,8 +52,13 @@
 #define MENU_LCD_OFF_30s 5
 #define MENU_LCD_OFF_60s 6
 
+#define CANCEL_KEY_IDX_TRASH 0
+#define CANCEL_KEY_IDX_SET   1
+#define CANCEL_KEY_IDX_DISP  2
+#define CANCEL_KEY_IDX_PLAY  3
+
 static CONFIG_INT("intprog.show", ip_show, 1);
-static CONFIG_INT("intprog.key", ip_cancel_key, 0);
+static CONFIG_INT("intprog.key", ip_cancel_key, CANCEL_KEY_IDX_TRASH);
 CONFIG_INT("intprog.log", ip_log, 0);
 
 /* Power saving while the page is shown:
@@ -704,9 +709,9 @@ static unsigned int ip_keypress(unsigned int key)
     int wanted = -1;
     switch (ip_cancel_key)
     {
-        case 0: wanted = MODULE_KEY_TRASH;      break; /* Erase */
-        case 1: wanted = MODULE_KEY_PRESS_SET;  break;
-        case 2: wanted = MODULE_KEY_INFO;       break;
+        case CANCEL_KEY_IDX_TRASH: wanted = MODULE_KEY_TRASH;      break; /* Erase */
+        case CANCEL_KEY_IDX_SET: wanted = MODULE_KEY_PRESS_SET;  break;
+        case CANCEL_KEY_IDX_DISP: wanted = MODULE_KEY_INFO;       break;
         default: break;                         /* MENU/PLAY only */
     }
 
@@ -742,9 +747,9 @@ const char *ip_cancel_key_name(void)
 {
     switch (ip_cancel_key)
     {
-        case 0:  return "TRASH";
-        case 1:  return "SET";
-        case 2:  return "INFO/DISP";
+        case CANCEL_KEY_IDX_TRASH:  return "TRASH";
+        case CANCEL_KEY_IDX_SET:  return "SET";
+        case CANCEL_KEY_IDX_DISP:  return "INFO/DISP";
         default: return "MENU/PLAY";
     }
 }
