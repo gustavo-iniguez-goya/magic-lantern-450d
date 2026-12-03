@@ -177,10 +177,12 @@ jobs:
 
           python3 modules/ps_post/styles/build_styles.py --dist "$dist/ML/PSTYLES"
 
-          (cd "$dist" && zip -r "../release/ml450d-${version}.zip" autoexec.bin ML)
+          (cd "$dist" && zip -r "../release/magiclantern-450D-${version}.zip" autoexec.bin ML)
           cp platform/450D.110/autoexec.bin dist/release/
           cp platform/450D.110/450D_110.sym dist/release/
-          (cd dist/release && sha256sum "ml450d-${version}.zip" autoexec.bin 450D_110.sym > SHA256SUMS.txt)
+          (cd dist/release && sha256sum autoexec.bin 450D_110.sym "magiclantern-450D-${version}.zip" > SHA256SUMS.txt)
+          echo >> SHA256SUMS.txt
+          sha256sum $dist/ML/modules/* >> SHA256SUMS.txt
 
       - name: Upload release assets
         if: ${{ inputs.upload_release_assets }}
