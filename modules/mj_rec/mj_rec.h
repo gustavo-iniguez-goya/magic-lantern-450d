@@ -54,6 +54,14 @@
 #define LEDON   0x46
 #define LEDOFF  0x44
 
+/* Why the current clip failed, for the status bar. */
+#define MJ_REC_FAIL_NONE    0
+#define MJ_REC_FAIL_WRITE   1
+#define MJ_REC_FAIL_SPLIT   2
+#define MJ_REC_FAIL_CLOSE   3
+#define MJ_REC_FAIL_TIMEOUT 4
+#define MJ_REC_FAIL_START   5
+
 /* ROM hook at the LiveView JPEG display path. */
 #define MJ_REC_HOOK_ADDR 0xFFAD586Cu
 
@@ -68,6 +76,7 @@ extern int mj_rec_lvq_index;
 extern int mj_rec_hook_enabled;
 extern int mj_rec_delay_index;
 extern int mj_rec_log_enabled;
+extern int mj_rec_filecap_index;
 
 /* AVI file format.  Packed to 2 bytes because the header is assembled by
  * writing fields at fixed offsets. */
@@ -75,6 +84,11 @@ extern int mj_rec_log_enabled;
 #define MAXSOFTDESC_SZ  30
 #define MAXCOMMENT_SZ   64
 #define MAXDATE_SZ      22
+
+#define FILECAP_IDX_1GB 0
+#define FILECAP_IDX_2GB 1
+#define FILECAP_IDX_3GB 2
+#define FILECAP_IDX_4GB 3
 
 #pragma pack(push, 2)
 
@@ -171,6 +185,10 @@ extern RIFFFILE* mjpeg;
 
 extern volatile int mj_rec_started;
 extern volatile int mj_rec_lowmem;
+extern volatile int mj_rec_limit_hit;
+extern volatile int mj_rec_write_error;
+extern volatile int mj_rec_write_partial;
+extern volatile int mj_rec_fail_reason;
 extern volatile int write_done;
 extern volatile int mj_rec_quit;
 extern volatile int mj_rec_poll_running;
@@ -188,6 +206,7 @@ extern uint32_t lvsize;
 extern char* pFioBuf[2];
 extern char* fiobuf[2];
 extern int FrameCount;
+extern int mj_rec_total_written;
 extern int max_frame_size;
 extern int chunk_size[2];
 extern int CurrentBufIndex;
@@ -227,6 +246,8 @@ void mj_trace_snapshot_now(void);
 int mj_rec_get_delay(void);
 int mj_rec_get_fps(void);
 int mj_rec_buf_size(void);
+uint32_t mj_rec_filecap_bytes(void);
+const char* mj_rec_fail_message(void);
 void mj_rec_get_size(int* w, int* h);
 
 /* mj_rec_avi.c */
@@ -234,6 +255,7 @@ void* mjpegCreateFile(const char* fname);
 int mjpegSetup(void* p, int fwidth, int fheight, double fps, int quality);
 int mjpegSetInfo(void* p, const char* software, const char* comment,
                  const char* date);
+void mj_rec_avi_set_info(void* p);
 int mjpegSetMaxChunkSize(void* p, unsigned int sz);
 int mjpegCloseFile(void* p);
 void mj_mark_full(int idx);
@@ -257,6 +279,7 @@ void mj_rec_menu_register(void);
 
 /* mj_rec_dirs.c */
 char* mj_rec_get_name(void);
+char* mj_rec_get_next_name(void);
 
 /* mj_rec.c */
 int mj_rec_start(int force);

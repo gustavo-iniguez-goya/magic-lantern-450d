@@ -8,6 +8,7 @@
 #define MJ_REC_FALLBACK_DIR  "B:/DCIM"
 
 static char mjpeg_file_name[100];
+static int mj_rec_current_number;
 
 /* Make sure the recording folder exists.  is_dir() misses a newly created
  * empty directory on this port and FIO_CreateDirectory() is not recursive
@@ -37,14 +38,15 @@ static int mj_rec_ensure_dir(const char* path)
     return 1;
 }
 
-char* mj_rec_get_name(void)
+static char* mj_rec_get_name_from(int start_num)
 {
     /* The 450D CFS/FSU layer only accepts 8.3 names (name+extension <= 11
      * characters, no long-file-name entries).  A descriptive name such as
      * "video_25_native_000001.avi" makes catFsCreate/catFsOpen fail with
      * 0x1000000c, so keep the basename short: MJ000001.AVI. */
     const char* dir = MJ_REC_VIDEO_DIR;
-    int num;
+    int num = 0;
+    int found = 0;
 
     if (!mj_rec_ensure_dir(dir))
     {
@@ -53,18 +55,47 @@ char* mj_rec_get_name(void)
         dir = MJ_REC_FALLBACK_DIR;
     }
 
-    for (num = 1; num <= 999999; num++)
+    if (start_num < 1 || start_num > 999999)
+        start_num = 1;
+
+    /* Start at the requested number so a split never reuses the file that
+     * was just closed, even if a size probe fails. */
+    for (int i = 0; i < 999999; i++)
     {
+        int candidate = start_num + i;
+        if (candidate > 999999)
+            candidate -= 999999;
+
         uint32_t fsize = 0;
         snprintf(mjpeg_file_name, sizeof(mjpeg_file_name),
-                 "%s/MJ%06d.AVI", dir, num);
+                 "%s/MJ%06d.AVI", dir, candidate);
         if (FIO_GetFileSize(mjpeg_file_name, &fsize) != 0 || fsize == 0)
+        {
+            num = candidate;
+            found = 1;
             break;
+        }
     }
-    if (num > 999999)
-        snprintf(mjpeg_file_name, sizeof(mjpeg_file_name),
-                 "%s/MJ%06d.AVI", dir, 999999);
 
-    bmp_printf(FONT_MED, 0, 50, "%s    ", mjpeg_file_name);
+    if (!found)
+    {
+        num = start_num;
+        snprintf(mjpeg_file_name, sizeof(mjpeg_file_name),
+                 "%s/MJ%06d.AVI", dir, num);
+    }
+
+    mj_rec_current_number = num;
+    if (!gui_menu_shown())
+        bmp_printf(FONT_MED, 0, 50, "%s    ", mjpeg_file_name);
     return mjpeg_file_name;
+}
+
+char* mj_rec_get_name(void)
+{
+    return mj_rec_get_name_from(1);
+}
+
+char* mj_rec_get_next_name(void)
+{
+    return mj_rec_get_name_from(mj_rec_current_number + 1);
 }

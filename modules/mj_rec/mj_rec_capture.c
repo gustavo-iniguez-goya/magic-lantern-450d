@@ -153,7 +153,8 @@ static void mj_rec_hook_frame(int class, int level, char* fmt, ...)
 {
     uint32_t old = cli();
     mj_rec_hook_busy++;
-    if (!mj_rec_started || mj_rec_lowmem)
+    if (!mj_rec_started || mj_rec_lowmem ||
+        mj_rec_limit_hit || mj_rec_write_error)
     {
         mj_rec_hook_busy--;
         sei(old);

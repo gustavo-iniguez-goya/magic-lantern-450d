@@ -64,6 +64,14 @@ static MENU_UPDATE_FUNC(mj_rec_log_display)
     MENU_SET_VALUE(mj_rec_log_enabled ? "On" : "Off");
 }
 
+static MENU_UPDATE_FUNC(mj_rec_filecap_display)
+{
+    static const char* caps[] = { "1 GB", "2 GB", "3 GB", "4 GB" };
+    int i = mj_rec_filecap_index;
+    if (i < FILECAP_IDX_1GB || i > FILECAP_IDX_4GB) i = FILECAP_IDX_2GB;
+    MENU_SET_VALUE("%s", caps[i]);
+}
+
 static MENU_UPDATE_FUNC(mj_rec_hook_display)
 {
     MENU_SET_VALUE(mj_rec_hook_enabled ? "On (ROM)" : "Off (polling)");
@@ -128,6 +136,15 @@ static struct menu_entry mjrec_menu[] = {
                 .update = mj_rec_buffer_display,
                 .help = "Size of each of the two FIO buffers.",
                 .help2 = "Larger buffers reduce SD write overhead but use more Canon heap. Applied on the next Start.",
+            },
+            {
+                .name = "File size cap",
+                .priv = &mj_rec_filecap_index,
+                .max = 3,
+                .choices = CHOICES("1 GB", "2 GB", "3 GB", "4 GB"),
+                .update = mj_rec_filecap_display,
+                .help = "Split to a new AVI at this size.",
+                .help2 = "1-2 GB are safe; 3-4 GB are for testing.",
             },
             {
                 .name = "Hook",

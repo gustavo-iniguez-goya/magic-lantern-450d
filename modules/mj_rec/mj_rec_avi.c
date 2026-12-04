@@ -8,6 +8,9 @@
 /* Largest LV JPEG seen by lvfocus. */
 #define MJ_MAX_JPEG (320 * 1024)
 
+/* AVI chunk id for a video frame: "00dc". */
+#define MJ_AVI_CHUNK_ID 0x63643030u
+
 /* The AVI currently being recorded (0 when idle). */
 RIFFFILE* mjpeg;
 
@@ -25,38 +28,141 @@ static void mj_store_u32(void* p, uint32_t v)
     memcpy(p, &v, 4);
 }
 
-static void mj_index_add(RIFFFILE* rf, uint32_t offset, uint32_t size)
+/* Make room for more index records.  The writer reserves before the
+ * FIO write, so an index allocation failure cannot leave written data without
+ * index entries. */
+static int mj_index_reserve(RIFFFILE* rf, uint32_t entries)
 {
     if (!rf || !rf->index)
-        return;
+        return 0;
 
-    if (rf->index_curpos + 16 > rf->index_size)
+    uint64_t need64 = (uint64_t)rf->index_curpos + (uint64_t)entries * 16;
+    if (need64 > 0x7FFFFFFFu)
+        return 0;
+    uint32_t need = (uint32_t)need64;
+    if (need <= rf->index_size)
+        return 1;
+
+    uint32_t new_size = rf->index_size ? rf->index_size * 2 : 0x1000;
+    while (new_size < need)
     {
-        uint32_t new_size = rf->index_size ? rf->index_size * 2 : 0x1000;
-        while (new_size < rf->index_curpos + 16)
-            new_size *= 2;
-
-        unsigned char* ni = (unsigned char*)malloc(new_size);
-        if (!ni)
-        {
-            MJ_TRACE("index grow failed size=%d", (int)new_size);
-            return;
-        }
-        memcpy(ni, rf->index, rf->index_curpos);
-        free(rf->index);
-        rf->index = ni;
-        rf->pindex_real_size = (uint32_t*)(rf->index + 4);
-        rf->index_size = new_size;
+        if (new_size > 0x40000000u)
+            return 0;
+        new_size *= 2;
     }
+
+    unsigned char* ni = (unsigned char*)malloc(new_size);
+    if (!ni)
+    {
+        MJ_TRACE("index grow failed size=%d need=%d", (int)new_size, (int)need);
+        return 0;
+    }
+    memcpy(ni, rf->index, rf->index_curpos);
+    free(rf->index);
+    rf->index = ni;
+    rf->pindex_real_size = (uint32_t*)(rf->index + 4);
+    rf->index_size = new_size;
+    return 1;
+}
+
+static int mj_index_add(RIFFFILE* rf, uint32_t offset, uint32_t size)
+{
+    if (!rf || !rf->index || !mj_index_reserve(rf, 1))
+        return 0;
 
     struct AVIIndexChunk* e =
         (struct AVIIndexChunk*)(rf->index + rf->index_curpos);
-    e->ckID = 0x63643030;       /* "00dc" */
+    e->ckID = MJ_AVI_CHUNK_ID;
     e->flags = 0x10;            /* AVIIF_KEYFRAME */
     e->offset = offset;
     e->size = size;
     rf->index_curpos += 16;
     *rf->pindex_real_size = rf->index_curpos - 8;
+    return 1;
+}
+
+/* Walk the AVI chunks in one capture buffer.  The hook builds consecutive
+ * "00dc" chunks; parsing them here is what lets the writer commit index
+ * entries only after the buffer has actually reached the card. */
+static int mj_buffer_walk(const char* buf, uint32_t size, uint32_t* nframes,
+                          int* max_frame)
+{
+    if (!buf)
+        return 0;
+
+    uint32_t pos = 0;
+    uint32_t n = 0;
+    int max = 0;
+
+    while (pos < size)
+    {
+        if (pos + 8 > size)
+            return 0;
+
+        uint32_t id, sz;
+        memcpy(&id, buf + pos, 4);
+        memcpy(&sz, buf + pos + 4, 4);
+        if (id != MJ_AVI_CHUNK_ID || sz < 4 || sz > MJ_MAX_JPEG)
+            return 0;
+
+        uint32_t need = 8 + ((sz + 1) & ~1u);
+        if (pos + need > size)
+            return 0;
+
+        if ((int)sz > max)
+            max = (int)sz;
+        n++;
+        pos += need;
+    }
+
+    if (pos != size)
+        return 0;
+
+    if (nframes)
+        *nframes = n;
+    if (max_frame && max > *max_frame)
+        *max_frame = max;
+    return 1;
+}
+
+static uint64_t mj_final_size(RIFFFILE* rf, uint32_t data_size,
+                              uint32_t nframes)
+{
+    /* pFileSize already includes the 8-byte idx1 header reserved at create;
+     * index_curpos also starts with that header.  Adding the two gives the
+     * final file size after close, plus the new data and index entries. */
+    return (uint64_t)*rf->pFileSize + (uint64_t)data_size +
+           (uint64_t)rf->index_curpos + (uint64_t)nframes * 16;
+}
+
+/* Commit index entries and frame counters after a successful FIO write. */
+static int mj_buffer_commit(RIFFFILE* rf, const char* buf, uint32_t size)
+{
+    uint32_t pos = 0;
+
+    while (pos < size)
+    {
+        uint32_t id, sz;
+        memcpy(&id, buf + pos, 4);
+        memcpy(&sz, buf + pos + 4, 4);
+        if (id != MJ_AVI_CHUNK_ID || sz < 4 || sz > MJ_MAX_JPEG)
+            return 0;
+
+        uint32_t need = 8 + ((sz + 1) & ~1u);
+        if (pos + need > size)
+            return 0;
+
+        if (!mj_index_add(rf, mj_rec_movi_pos, sz))
+            return 0;
+        if ((int)sz > max_frame_size)
+            max_frame_size = (int)sz;
+
+        mj_rec_movi_pos += need;
+        rf->frames++;
+        mj_rec_total_written++;
+        pos += need;
+    }
+    return pos == size;
 }
 
 void* mjpegCreateFile(const char* fname)
@@ -281,10 +387,13 @@ int mjpegCloseFile(void* p)
         return 0;
 
     int res = 1;
-    /* write index */
-    if (rf->index)
+    /* Write the index only if every committed frame has a valid entry.  After
+     * a short write the file may end in a partial chunk; skip idx1 rather than
+     * claiming data that is not there. */
+    if (rf->index && !mj_rec_write_partial)
     {
-        if (FIO_WriteFile(rf->fd, rf->index, *rf->pindex_real_size + 8) != *rf->pindex_real_size + 8)
+        int index_len = (int)(*rf->pindex_real_size + 8);
+        if (FIO_WriteFile(rf->fd, rf->index, index_len) != index_len)
             res = 0;
         else
             *rf->pFileSize += *rf->pindex_real_size;
@@ -323,6 +432,63 @@ void mj_mark_full(int idx)
     FioBufFull[idx] = 1;
 }
 
+/* Finish the current AVI and start the next one.  Called only by the writer
+ * task, so the pending capture buffer can be written to the new file without
+ * losing the frame that crossed the size cap.  Returns the new RIFFFILE or 0
+ * on failure. */
+static RIFFFILE* mj_split_file(RIFFFILE* old)
+{
+    if (!old)
+        return 0;
+
+    uint32_t old_size = (uint32_t)(*old->pFileSize + old->index_curpos);
+    int old_frames = (int)old->frames;
+
+    /* The final header fields are normally set at Stop; set them now so the
+     * file being closed gets a complete header and INFO block. */
+    mjpegSetup(old, mj_rec_active_w, mj_rec_active_h,
+               (double)mj_rec_active_fps, 10000);
+    mjpegSetMaxChunkSize(old, max_frame_size);
+    mj_rec_avi_set_info(old);
+
+    /* Hide the old pointer before close frees it.  The hook no longer needs
+     * mjpeg; the poll task prints a zero size until the new file exists. */
+    mjpeg = 0;
+    MJ_BARRIER();
+    int close_ret = mjpegCloseFile(old);
+    if (!close_ret)
+    {
+        mj_rec_fail_reason = MJ_REC_FAIL_CLOSE;
+        MJ_TRACE("split: close failed size=%u frames=%d", old_size, old_frames);
+        mj_logf("split: close failed size=%u frames=%d", old_size, old_frames);
+        return 0;
+    }
+
+    char* filename = mj_rec_get_next_name();
+    void* next = mjpegCreateFile(filename);
+    if (!next)
+    {
+        mj_rec_fail_reason = MJ_REC_FAIL_SPLIT;
+        MJ_TRACE("split: create failed name=%s", filename);
+        mj_logf("split: create failed name=%s", filename);
+        return 0;
+    }
+
+    mjpeg = next;
+    mjpegSetup(next, mj_rec_active_w, mj_rec_active_h,
+               (double)mj_rec_active_fps, 10000);
+    mj_rec_avi_set_info(next);
+    mj_rec_movi_pos = 4;
+    max_frame_size = 0;
+    mj_rec_fail_reason = MJ_REC_FAIL_NONE;
+
+    MJ_TRACE("split: old size=%u frames=%d new=%s",
+             old_size, old_frames, filename);
+    mj_logf("split: old size=%u frames=%d new=%s",
+            old_size, old_frames, filename);
+    return (RIFFFILE*)next;
+}
+
 void mj_rec_writer_task(void* unused)
 {
     uint32_t last_trace_snapshot = 0;
@@ -332,6 +498,25 @@ void mj_rec_writer_task(void* unused)
 
     while (!mj_rec_quit)
     {
+        /* A cap stop or write error is final for this clip.  Discard any
+         * buffers the hook already filled instead of writing more data into a
+         * file that is at its limit or a card that just failed. */
+        if (mj_rec_limit_hit || mj_rec_write_error)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                if (FioBufFull[i])
+                {
+                    chunk_size[i] = 0;
+                    pFioBuf[i] = fiobuf[i];
+                    FioBufFull[i] = 0;
+                }
+            }
+            write_done = 1;
+            msleep(10);
+            continue;
+        }
+
         /* Persist the ML trace while recording.  The core snapshot task is
          * gated by job_state_ready_to_take_pic(), which can be false in LV,
          * so without this the [MJREC] lines stay in RAM until the user toggles
@@ -360,26 +545,113 @@ void mj_rec_writer_task(void* unused)
 
             MJ_BARRIER();
             RIFFFILE* rf = (RIFFFILE*)mjpeg;
+            char* buf = fiobuf[idx];
             int write_size = chunk_size[idx];
             int wrote = 0;
-            if (rf && fiobuf[idx] && write_size > 0)
-                wrote = FIO_WriteFile(rf->fd, fiobuf[idx], write_size);
+
+            if (rf && buf && write_size > 0)
+            {
+                uint32_t nframes = 0;
+                if (!mj_buffer_walk(buf, (uint32_t)write_size, &nframes, NULL))
+                {
+                    mj_rec_write_error = 1;
+                    mj_rec_fail_reason = MJ_REC_FAIL_WRITE;
+                    MJ_TRACE("buffer malformed idx=%d size=%d", idx, write_size);
+                    mj_logf("buffer malformed idx=%d size=%d", idx, write_size);
+                }
+                else
+                {
+                    if (mj_final_size(rf, (uint32_t)write_size, nframes) >
+                        mj_rec_filecap_bytes())
+                    {
+                        if (!mj_rec_started)
+                        {
+                            /* Stop was requested while the writer was busy. */
+                            mj_rec_limit_hit = 1;
+                            MJ_TRACE("file cap while stopping idx=%d size=%d", idx, write_size);
+                            mj_logf("file cap while stopping idx=%d size=%d", idx, write_size);
+                        }
+                        else
+                        {
+                            MJ_TRACE("file cap: splitting idx=%d next=%d frames=%d written=%d file=%u index=%u cap=%u",
+                                     idx, write_size, FrameCount, (int)rf->frames,
+                                     (unsigned)(*rf->pFileSize + rf->index_curpos),
+                                     (unsigned)rf->index_curpos,
+                                     (unsigned)mj_rec_filecap_bytes());
+                            mj_logf("file cap: splitting idx=%d next=%d frames=%d written=%d file=%u index=%u cap=%u",
+                                    idx, write_size, FrameCount, (int)rf->frames,
+                                    (unsigned)(*rf->pFileSize + rf->index_curpos),
+                                    (unsigned)rf->index_curpos,
+                                    (unsigned)mj_rec_filecap_bytes());
+                            rf = mj_split_file(rf);
+                            if (!rf)
+                            {
+                                mj_rec_write_error = 1;
+                            }
+                            else if (mj_final_size(rf, (uint32_t)write_size, nframes) >
+                                     mj_rec_filecap_bytes())
+                            {
+                                mj_rec_write_error = 1;
+                                mj_rec_fail_reason = MJ_REC_FAIL_SPLIT;
+                                MJ_TRACE("split: buffer still over cap size=%d cap=%u",
+                                         write_size, (unsigned)mj_rec_filecap_bytes());
+                                mj_logf("split: buffer still over cap size=%d cap=%u",
+                                        write_size, (unsigned)mj_rec_filecap_bytes());
+                            }
+                        }
+                    }
+
+                    if (rf && !mj_rec_limit_hit && !mj_rec_write_error)
+                    {
+                        if (!mj_index_reserve(rf, nframes))
+                        {
+                            mj_rec_write_error = 1;
+                            mj_rec_fail_reason = MJ_REC_FAIL_WRITE;
+                            MJ_TRACE("index reserve failed entries=%u", (unsigned)nframes);
+                            mj_logf("index reserve failed entries=%u", (unsigned)nframes);
+                        }
+                        else
+                        {
+                            wrote = FIO_WriteFile(rf->fd, buf, write_size);
+                        }
+                    }
+                }
+            }
 
             FioTime = get_ms_clock_value() - OldFioTime;
             mj_last_write_size = write_size;
             MJ_TRACE("write idx=%d size=%d wrote=%d dt=%dms free=%d/%d",
                      idx, write_size, wrote, FioTime,
                      GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
-            if (rf && wrote == write_size)
+
+            if (rf && wrote == write_size && write_size > 0)
             {
                 len += write_size;
                 *rf->pDataSize += write_size;
                 *rf->pFileSize += write_size;
+                if (!mj_buffer_commit(rf, buf, (uint32_t)write_size))
+                {
+                    mj_rec_write_error = 1;
+                    mj_rec_fail_reason = MJ_REC_FAIL_WRITE;
+                    MJ_TRACE("index commit failed idx=%d size=%d", idx, write_size);
+                    mj_logf("index commit failed idx=%d size=%d", idx, write_size);
+                }
             }
-            else
+            else if (rf && write_size > 0 && !mj_rec_limit_hit &&
+                     !mj_rec_write_error)
             {
-                MJ_TRACE("write SHORT idx=%d wanted=%d wrote=%d",
-                         idx, write_size, wrote);
+                mj_rec_write_error = 1;
+                mj_rec_fail_reason = MJ_REC_FAIL_WRITE;
+                if (wrote > 0 && wrote != write_size)
+                    mj_rec_write_partial = 1;
+                MJ_TRACE("write SHORT idx=%d wanted=%d wrote=%d file=%u index=%u written=%d",
+                         idx, write_size, wrote,
+                         (unsigned)(*rf->pFileSize + rf->index_curpos),
+                         (unsigned)rf->index_curpos, (int)rf->frames);
+                mj_logf("write SHORT idx=%d wanted=%d wrote=%d file=%u index=%u written=%d",
+                        idx, write_size, wrote,
+                        (unsigned)(*rf->pFileSize + rf->index_curpos),
+                        (unsigned)rf->index_curpos, (int)rf->frames);
             }
 
             chunk_size[idx] = 0;
@@ -413,8 +685,15 @@ void mj_rec_writer_task(void* unused)
  * one 320 KB LV JPEG into a 512 KB buffer. */
 void mj_rec_append_frame(char* src, uint32_t size, int use_dma)
 {
-    RIFFFILE* rf = (RIFFFILE*)mjpeg;
-    if (!rf || !fiobuf[0] || !fiobuf[1])
+    /* mjpeg may be temporarily NULL while the writer closes the old AVI and
+     * creates the next one.  Keep filling the capture buffers: the writer
+     * will write them to the new file as soon as the split completes. */
+    if (!fiobuf[0] || !fiobuf[1])
+        return;
+
+    /* The writer has declared this clip finished.  Do not fill more buffers
+     * that will only be discarded. */
+    if (mj_rec_limit_hit || mj_rec_write_error)
         return;
 
     if (!src || size < 4 || size > MJ_MAX_JPEG)
@@ -510,7 +789,7 @@ void mj_rec_append_frame(char* src, uint32_t size, int use_dma)
     }
 
     char* dst = pFioBuf[CurrentBufIndex];
-    uint32_t hdr_id = 0x63643030u;      /* "00dc" */
+    uint32_t hdr_id = MJ_AVI_CHUNK_ID;  /* "00dc" */
     uint32_t hdr_sz = size;
     memcpy(dst, &hdr_id, 4);
     memcpy(dst + 4, &hdr_sz, 4);
@@ -536,20 +815,16 @@ void mj_rec_append_frame(char* src, uint32_t size, int use_dma)
 
     pFioBuf[CurrentBufIndex] += need;
     chunk_size[CurrentBufIndex] += (int)need;
-    if (max_frame_size < (int)size)
-        max_frame_size = size;
-    rf->frames++;
     FrameCount++;
 
-    /* AVI 1.0 index entry: offset is relative to the 'movi' fourcc. */
-    mj_index_add(rf, mj_rec_movi_pos, size);
-    mj_rec_movi_pos += need;
+    /* The writer commits the idx1 entry only after this buffer reaches the
+     * card.  It also updates mj_rec_movi_pos, rf->frames and max_frame_size. */
 
     if (now - mj_rec_last_flush >= 500)
         mj_rec_last_flush = now;
 
     if (FrameCount < 8)
-        MJ_TRACE("cap frame=%d size=%d dma=%d cur=%d chunk=%d/%d frames=%d",
+        MJ_TRACE("cap frame=%d size=%d dma=%d cur=%d chunk=%d/%d",
                  FrameCount, (int)size, use_dma, CurrentBufIndex,
-                 chunk_size[0], chunk_size[1], rf->frames);
+                 chunk_size[0], chunk_size[1]);
 }

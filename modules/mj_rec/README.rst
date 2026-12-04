@@ -35,6 +35,14 @@ Settings (Movie -> Start recording):
 * Buffer: 512 KB, 1 MB (default), 1.5 MB or 2 MB for each of the two FIO
   buffers.  Applied on the next Start.  If the heap is tight at Start, 384 KB
   is forced automatically.
+* File size cap: 1 GB, 2 GB (default), 3 GB or 4 GB (decimal).  This is the
+  auto-split size.  The writer checks the final AVI size (data plus `idx1`)
+  before each buffer write; when the next buffer would exceed the cap it closes
+  the current AVI, creates the next `MJxxxxxx.AVI`, and writes the buffer
+  there.  Recording continues without a Start/Stop.  The 4 GB option leaves a
+  safe margin below the FAT32 4 GiB limit.  Use 1-2 GB for normal AVI 1.0
+  files; 3-4 GB are test options because AVI 1.0 is only practical to about
+  2 GB.
 * Hook: On (ROM, default) patches `0xFFAD586C` for per-frame capture.  The
   module checks that a BL from the ROM can actually reach its callback: with
   a small module set the callback is in the small heap and a direct BL works;
@@ -45,6 +53,27 @@ Settings (Movie -> Start recording):
   (`MEM(0x8304)/MEM(0x8308)`); it is slower and may drop frames, but avoids
   the ROM patch and cache lock.
 * Log: Off by default.  On writes `B:/ML/LOGS/MJREC.LOG`; keep it off for normal use.
+
+File-size cap, auto-split and write errors:
+
+* The idx1 entries are committed only after the corresponding buffer has been
+  written successfully.  A dropped buffer therefore does not leave index
+  entries pointing at data that is not on the card.
+* A split is clean: the old AVI is closed with its `idx1` and header, the next
+  file is created, and the buffer that crossed the cap is written to the new
+  file.  The filename is shown on screen and logged.  The hook keeps filling
+  the other capture buffer during the split; if both buffers fill before the
+  close/create finishes, the affected frames are dropped, so a short gap at
+  the split is possible.  Larger buffers reduce that risk.
+* A short `FIO_WriteFile()` stops the recording instead of being ignored.  The
+  pending buffers are discarded and the file is closed.  If the short write
+  left a partial chunk, `idx1` is skipped; the AVI is then unfinalized but the
+  written JPEG chunks remain on the card for PC recovery.
+* A split or write failure sets a persistent status-bar message such as
+  `MJ-rec: split failed` or `MJ-rec: card write failed`, and also shows an
+  immediate on-screen notice.  A Start clears the previous MJ-rec status-bar
+  error.  The status strip is hidden while LiveView is active, so the message
+  becomes visible when returning to photo mode.
 
 Heap guard:
 

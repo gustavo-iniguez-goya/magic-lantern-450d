@@ -13,6 +13,7 @@ CONFIG_INT( "mj.rec.lvq", mj_rec_lvq_index, 0 );   /* 0=Canon, 1..8 = 87..17 */
 CONFIG_INT( "mj.rec.hook", mj_rec_hook_enabled, 1 ); /* 1=patch 0xFFAD586C, 0=polling */
 CONFIG_INT( "mj.rec.delay", mj_rec_delay_index, 1 ); /* 1=2s */
 CONFIG_INT( "mj.rec.log", mj_rec_log_enabled, 0 );
+CONFIG_INT( "mj.rec.filecap", mj_rec_filecap_index, FILECAP_IDX_1GB ); /* 0=1GB 1=2GB 2=3GB 3=4GB */
 
 int mj_rec_get_delay(void)
 {
@@ -48,6 +49,60 @@ int mj_rec_buf_size(void)
     return sizes[i] * 1024;
 }
 
+/* Target maximum final AVI size, including the idx1 chunk.  These are decimal
+ * GB, the same units used for card capacity and the file size the user sees.
+ * The 4 GB option leaves about 294 MB below the FAT32 4 GiB per-file limit,
+ * so the data write and the final idx1 both fit. */
+uint32_t mj_rec_filecap_bytes(void)
+{
+    static const uint32_t caps[] = {
+        1000000000u, 2000000000u, 3000000000u, 4000000000u
+    };
+    int i = mj_rec_filecap_index;
+    if (i < FILECAP_IDX_1GB || i > FILECAP_IDX_4GB) i = FILECAP_IDX_2GB;
+    return caps[i];
+}
+
+/* Set only while mj_rec owns the shared status-bar error line, so a later
+ * Start does not clear another module's error. */
+static int mj_rec_statusbar_error_shown;
+
+const char* mj_rec_fail_message(void)
+{
+    switch (mj_rec_fail_reason)
+    {
+        case MJ_REC_FAIL_WRITE:   return "MJ-rec: card write failed";
+        case MJ_REC_FAIL_SPLIT:   return "MJ-rec: split failed";
+        case MJ_REC_FAIL_CLOSE:   return "MJ-rec: AVI close failed";
+        case MJ_REC_FAIL_TIMEOUT: return "MJ-rec: stop timeout";
+        case MJ_REC_FAIL_START:   return "MJ-rec: start failed";
+        default:                  return "MJ-rec: recording failed";
+    }
+}
+
+static void mj_rec_report_failure(void)
+{
+    statusbar_error_msg(mj_rec_fail_message());
+    mj_rec_statusbar_error_shown = 1;
+}
+
+static void mj_rec_clear_failure(void)
+{
+    if (mj_rec_statusbar_error_shown)
+    {
+        statusbar_error_clear();
+        mj_rec_statusbar_error_shown = 0;
+    }
+}
+
+/* mj_rec.c owns the generated module_strings.h; keep that include out of the
+ * other module objects (it has a section definition). */
+void mj_rec_avi_set_info(void* p)
+{
+    mjpegSetInfo(p, "Magic Lantern",
+                 "Motion JPEG Movie recorder module", __module_string_f_value);
+}
+
 void mj_rec_get_size(int* w, int* h)
 {
     if (mj_rec_size == 2)      { *w = 1280; *h = 720; }
@@ -69,6 +124,10 @@ uint32_t mj_rec_start_time;
 
 volatile int mj_rec_started;
 volatile int mj_rec_lowmem;
+volatile int mj_rec_limit_hit;
+volatile int mj_rec_write_error;
+volatile int mj_rec_write_partial;
+volatile int mj_rec_fail_reason;
 volatile int write_done;
 
 volatile int mj_rec_quit;
@@ -82,6 +141,7 @@ uint32_t lvsize;
 char* pFioBuf[2];
 char* fiobuf[2];
 int FrameCount;
+int mj_rec_total_written;
 int max_frame_size;
 int chunk_size[2];
 int CurrentBufIndex;
@@ -314,6 +374,14 @@ int mj_rec_start(int force)
         return 0;
     }
 
+    /* The previous clip's stop reason is no longer relevant.  Reset it after
+     * prepare so the writer cannot process a stale full buffer while prepare
+     * is freeing or reallocating the buffers. */
+    mj_rec_limit_hit = 0;
+    mj_rec_write_error = 0;
+    mj_rec_write_partial = 0;
+    mj_rec_fail_reason = MJ_REC_FAIL_NONE;
+
     /* initial delay */
     if (mj_rec_active_delay > 0){
         bmp_printf(FONT_MED, 10, 10, "Wait...                       ");
@@ -358,6 +426,7 @@ int mj_rec_start(int force)
     pFioBuf[0] = fiobuf[0];
     pFioBuf[1] = fiobuf[1];
     FrameCount = 0;
+    mj_rec_total_written = 0;
     DropCount = 0;
     len = 0;
     chunk_size[0] = 0;
@@ -380,15 +449,16 @@ int mj_rec_start(int force)
     mj_rec_lvq_apply();
 
     mj_rec_started = 1;
-    MJ_TRACE("recording started hook=%d patched=%d lvq=%d/%d fps=%d bufsz=%d free=%d/%d",
+    mj_rec_clear_failure();
+    MJ_TRACE("recording started hook=%d patched=%d lvq=%d/%d fps=%d bufsz=%d cap=%u free=%d/%d",
              mj_rec_hook_enabled, mj_rec_patched,
              mj_rec_lvq_value(), mj_rec_lvq_instr_patched, fps,
-             mj_rec_active_bufsz,
+             mj_rec_active_bufsz, (unsigned)mj_rec_filecap_bytes(),
              GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
-    mj_logf("recording started t=%d hook=%d patched=%d lvq=%d/%d fps=%d bufsz=%d free=%d/%d",
+    mj_logf("recording started t=%d hook=%d patched=%d lvq=%d/%d fps=%d bufsz=%d cap=%u free=%d/%d",
             (int)get_ms_clock_value(), mj_rec_hook_enabled, mj_rec_patched,
             mj_rec_lvq_value(), mj_rec_lvq_instr_patched, fps,
-            mj_rec_active_bufsz,
+            mj_rec_active_bufsz, (unsigned)mj_rec_filecap_bytes(),
             GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
     bmp_printf(FONT_MED, 0, 60, "MJ-rec: recording");
     if (ml_trace_enabled())
@@ -439,12 +509,25 @@ void mj_rec_stop(void)
         return;
     }
 
-    /* Flush the last partially filled buffer, then wait for the writer. */
-    if (chunk_size[CurrentBufIndex] > 0 && !FioBufFull[CurrentBufIndex])
+    /* Flush the last partially filled buffer, then wait for the writer.
+     * The writer has already stopped accepting new frames (mj_rec_started is
+     * 0), so it will apply the cap to this buffer instead of splitting. */
+    int pending = chunk_size[CurrentBufIndex];
+    if (mj_rec_limit_hit || mj_rec_write_error)
+    {
+        chunk_size[CurrentBufIndex] = 0;
+        pFioBuf[CurrentBufIndex] = fiobuf[CurrentBufIndex];
+        MJ_TRACE("stop discard pending idx=%d chunk=%d limit=%d err=%d",
+                 CurrentBufIndex, pending, mj_rec_limit_hit,
+                 mj_rec_write_error);
+        mj_logf("stop discard pending idx=%d chunk=%d limit=%d err=%d",
+                CurrentBufIndex, pending, mj_rec_limit_hit,
+                mj_rec_write_error);
+    }
+    else if (pending > 0 && !FioBufFull[CurrentBufIndex])
     {
         mj_mark_full(CurrentBufIndex);
-        MJ_TRACE("stop flush idx=%d chunk=%d",
-                 FioBufIndex, chunk_size[FioBufIndex]);
+        MJ_TRACE("stop flush idx=%d chunk=%d", CurrentBufIndex, pending);
     }
 
     int waited = 0;
@@ -459,7 +542,9 @@ void mj_rec_stop(void)
                  write_done, FioBufFull[0], FioBufFull[1]);
         mj_logf("stop flush TIMEOUT written=%d full=%d/%d",
                 write_done, FioBufFull[0], FioBufFull[1]);
-        bmp_printf(FONT_MED, 0, 60, "MJ-rec: stop timeout");
+        mj_rec_fail_reason = MJ_REC_FAIL_TIMEOUT;
+        mj_rec_report_failure();
+        bmp_printf(FONT_MED, 0, 60, "%s", mj_rec_fail_message());
         return;     /* do not free buffers while the writer may use them */
     }
 
@@ -467,18 +552,37 @@ void mj_rec_stop(void)
     int h = mj_rec_active_h;
     int fps = mj_rec_active_fps;
 
+    RIFFFILE* rf = (RIFFFILE*)mjpeg;
+    int file_written = rf ? (int)rf->frames : 0;
+    int written = mj_rec_total_written;
+    if (rf)
+    {
+        uint64_t final_size = (uint64_t)*rf->pFileSize +
+                              (uint64_t)rf->index_curpos;
+        MJ_TRACE("stop size file=%u index=%u final=%u cap=%u frames=%d written=%d curframes=%d limit=%d err=%d partial=%d",
+                 (unsigned)*rf->pFileSize, (unsigned)rf->index_curpos,
+                 (unsigned)final_size, (unsigned)mj_rec_filecap_bytes(),
+                 FrameCount, written, file_written, mj_rec_limit_hit,
+                 mj_rec_write_error, mj_rec_write_partial);
+        mj_logf("stop size file=%u index=%u final=%u cap=%u frames=%d written=%d curframes=%d limit=%d err=%d partial=%d",
+                (unsigned)*rf->pFileSize, (unsigned)rf->index_curpos,
+                (unsigned)final_size, (unsigned)mj_rec_filecap_bytes(),
+                FrameCount, written, file_written, mj_rec_limit_hit,
+                mj_rec_write_error, mj_rec_write_partial);
+    }
+
     mjpegSetup(mjpeg, w, h, (double)fps, 10000);
     mjpegSetMaxChunkSize(mjpeg, max_frame_size);
     mjpegSetInfo(mjpeg, "Magic Lantern", "Motion JPEG Movie recorder module", __module_string_f_value);
     int close_ret = mjpegCloseFile(mjpeg);
     mjpeg = 0;
 
-    MJ_TRACE("stopped frames=%d fps=%d size=%dx%d maxframe=%d close=%d free=%d/%d",
-             FrameCount, fps, w, h, max_frame_size, close_ret,
+    MJ_TRACE("stopped frames=%d written=%d fps=%d size=%dx%d maxframe=%d close=%d free=%d/%d",
+             FrameCount, written, fps, w, h, max_frame_size, close_ret,
              GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
-    mj_logf("stopped t=%d frames=%d fps=%d size=%dx%d maxframe=%d close=%d free=%d/%d",
-            (int)get_ms_clock_value(), FrameCount, fps, w, h, max_frame_size,
-            close_ret,
+    mj_logf("stopped t=%d frames=%d written=%d fps=%d size=%dx%d maxframe=%d close=%d free=%d/%d",
+            (int)get_ms_clock_value(), FrameCount, written, fps, w, h,
+            max_frame_size, close_ret,
             GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
 
     mj_rec_free_buffers();
@@ -487,7 +591,18 @@ void mj_rec_stop(void)
     mj_logf("buffers freed free=%d/%d",
             GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
 
-    bmp_printf(FONT_MED, 0, 60, "MJ-rec: saved %d frames", FrameCount);
+    if (close_ret && !mj_rec_write_error && mj_rec_fail_reason == MJ_REC_FAIL_NONE)
+    {
+        bmp_printf(FONT_MED, 0, 60, "MJ-rec: saved %d frames", written);
+    }
+    else
+    {
+        if (mj_rec_fail_reason == MJ_REC_FAIL_NONE)
+            mj_rec_fail_reason = mj_rec_write_error ? MJ_REC_FAIL_WRITE
+                                                    : MJ_REC_FAIL_CLOSE;
+        mj_rec_report_failure();
+        bmp_printf(FONT_MED, 0, 60, "%s", mj_rec_fail_message());
+    }
     if (ml_trace_enabled())
         ml_trace_snapshot();
 }
@@ -559,10 +674,18 @@ static unsigned int mj_rec_polling_cbr(unsigned int ctx)
         MJ_TRACE("start requested (menu)");
 
         if (mj_rec_enter_lv())
-            mj_rec_start(1);
+        {
+            if (!mj_rec_start(1))
+            {
+                mj_rec_fail_reason = MJ_REC_FAIL_START;
+                mj_rec_report_failure();
+            }
+        }
         else
         {
             MJ_TRACE("start aborted: LV not entered");
+            mj_rec_fail_reason = MJ_REC_FAIL_START;
+            mj_rec_report_failure();
             bmp_printf(FONT_MED, 10, 10,
                        "MJ-rec: cannot enter LV (state=%d mode=%d)   ",
                        gui_state, CURRENT_GUI_MODE);
@@ -608,7 +731,11 @@ static unsigned int mj_rec_polling_cbr(unsigned int ctx)
                 }
             }
 
-            mj_rec_start(1);
+            if (!mj_rec_start(1))
+            {
+                mj_rec_fail_reason = MJ_REC_FAIL_START;
+                mj_rec_report_failure();
+            }
         }
     }
 
@@ -653,7 +780,45 @@ static void mj_rec_poll_task(void* unused)
                 ml_trace_snapshot();
 
             mj_rec_stop();
+            statusbar_message("MJ-rec: low memory stop", 5000);
             bmp_printf(FONT_MED, 0, 60, "MJ-rec: low memory, stopped");
+            msleep(1000);
+            continue;
+        }
+
+        /* A card write error or a failed split stops the clip.  Auto-split
+         * itself does not reach this block. */
+        if (mj_rec_started && (mj_rec_limit_hit || mj_rec_write_error))
+        {
+            int limit = mj_rec_limit_hit;
+            MJ_TRACE("file %s: stopping frames=%d limit=%d err=%d reason=%d",
+                     limit ? "cap" : "write error", FrameCount,
+                     mj_rec_limit_hit, mj_rec_write_error, mj_rec_fail_reason);
+            mj_logf("file %s: stopping frames=%d limit=%d err=%d reason=%d",
+                    limit ? "cap" : "write error", FrameCount,
+                    mj_rec_limit_hit, mj_rec_write_error, mj_rec_fail_reason);
+
+            if (gui_menu_shown())
+            {
+                gui_stop_menu();
+                for (int i = 0; i < 20 && gui_menu_shown(); i++)
+                    msleep(50);
+            }
+
+            if (ml_trace_enabled())
+                ml_trace_snapshot();
+
+            mj_rec_stop();
+            if (mj_rec_write_error || mj_rec_fail_reason != MJ_REC_FAIL_NONE)
+            {
+                mj_rec_report_failure();
+                bmp_printf(FONT_MED, 0, 60, "%s", mj_rec_fail_message());
+            }
+            else
+            {
+                statusbar_message("MJ-rec: size cap", 3000);
+                bmp_printf(FONT_MED, 0, 60, "MJ-rec: size cap");
+            }
             msleep(1000);
             continue;
         }
@@ -696,12 +861,18 @@ static void mj_rec_poll_task(void* unused)
                  * FIO open/append during recording showed a steadily falling
                  * malloc counter on hardware.  Debug -> DebugMsg Log still
                  * captures this line through the ML trace ring. */
-                MJ_TRACE("rec frames=%d drop=%d lvsize=%d cur=%d fio=%d chunk=%d/%d full=%d/%d patched=%d bufsz=%d wdt=%d wsize=%d free=%d/%d",
+                uint32_t level = cli();
+                RIFFFILE* rf = (RIFFFILE*)mjpeg;
+                uint32_t file_size = rf ? *rf->pFileSize + rf->index_curpos : 0;
+                sei(level);
+                MJ_TRACE("rec frames=%d drop=%d lvsize=%d cur=%d fio=%d chunk=%d/%d full=%d/%d patched=%d bufsz=%d wdt=%d wsize=%d file=%u cap=%u free=%d/%d",
                          FrameCount, DropCount, (int)lvsize,
                          CurrentBufIndex, FioBufIndex,
                          chunk_size[0], chunk_size[1],
                          FioBufFull[0], FioBufFull[1], mj_rec_patched,
                          mj_rec_active_bufsz, FioTime, mj_last_write_size,
+                         (unsigned)file_size,
+                         (unsigned)mj_rec_filecap_bytes(),
                          GetFreeMemForMalloc(), GetFreeMemForAllocateMemory());
             }
         }
@@ -789,6 +960,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(mj_rec_lvq_index)
     MODULE_CONFIG(mj_rec_hook_enabled)
     MODULE_CONFIG(mj_rec_log_enabled)
+    MODULE_CONFIG(mj_rec_filecap_index)
 MODULE_CONFIGS_END()
 
 /* No property handlers: the old PROP_ISO/PROP_SHUTTER registration corrupted
