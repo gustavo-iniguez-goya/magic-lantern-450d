@@ -20,14 +20,16 @@ image.  It does not replace Hugin/PTGui/ICE.
 
 ## Why multi-frame / models
 
-Single-row horizontal pans of 2-6 frames are supported.  Consecutive frames
-are measured pairwise, so no global bundle adjustment is needed.  Two models
-are available:
+Single-row pans of 2-6 frames are supported in four directions: L to R,
+R to L, Up to Down and Down to Up.  Consecutive frames are measured pairwise,
+so no global bundle adjustment is needed.  Two models are available:
 
 - **Translation**: the original shift-and-feather path.  It is the default
-  and the safe fallback for non-nodal or handheld captures.
+  and the safe fallback for non-nodal or handheld captures.  It handles both
+  horizontal and vertical pans.
 - **Cylindrical**: a rotation about the vertical axis through the nodal
-  point.  It needs a level tripod and a known focal length.
+  point.  It needs a level tripod and a known focal length.  Horizontal only;
+  a vertical direction forces Translation.
 
 Cylindrical geometry:
 
@@ -51,8 +53,8 @@ largest common uncovered range after all frames are placed.
 ## Portrait orientation
 
 The 450D usually stores a portrait shot as a landscape pixel array with an
-EXIF `Orientation` tag (6 or 8).  `pano` reads the tag, rotates the decoded
-frame to the displayed orientation, and keeps the pan horizontal.
+EXIF `Orientation` tag (6 or 8).  `pano` reads the tag and rotates the decoded
+frame to the displayed orientation before measuring the pan.
 
 - Orientations 6/8 (and transpose 5/7) swap the image axes.  The rotated
   frame width then corresponds to the short sensor side, so cylindrical
@@ -280,7 +282,38 @@ pointer and payload are line-private as well.
   frame before blending so the exclusive region matches too.
 - **Crop**: `Crop = Auto` finds the largest common vertical range that is
   covered in every column and drops the rest.  It also removes uncovered
-  strips from a vertically shifted translation merge.
+  strips from a horizontally shifted translation merge.  A vertical pan is
+  already rectangular, so crop is skipped there (the ROM encoder needs a
+  contiguous row stride, so trimming columns would mean copying the canvas).
+
+## Vertical pans
+
+`Direction = Up to Down` or `Down to Up` makes Y the main axis.  The scene
+layout is always composited top to bottom: Down to Up reverses the frame
+order (like R to L does for horizontal pans), so frame 0 is the topmost frame
+and `Y[k]` increases.
+
+- **Alignment**: full-resolution frames are never transposed.  The step-4
+  luma is built as `T(u,v) = I(v,u)`, so the vertical advance becomes a
+  regular horizontal `dx` in the search, the six parallax bands become six
+  vertical scene strips, and the whole coarse/medium/background search is
+  reused unchanged.  The result is converted back with
+  `dx = T-y`, `dy = T-x` on the way out.
+- **Full-resolution refine**: `pano_sad_yuv_v()`/`pano_ncc_yuv_v()` compare
+  `a[y][x]` with `b[y-dy][x-dx]` for `dy > 0`; the perpendicular `dx` may be
+  zero or negative, which the horizontal helpers reject.
+- **Compositor**: seam, alpha and gain are measured per row rather than per
+  column; `alpha[y]` is one value for the whole row, so the copy path is a
+  row copy (groups when the frame's x offset is a multiple of 4).  The
+  coverage mask is still one bit per pixel.
+- **Canvas**: `out_h = h + maxY - minY`, `out_w = w + maxX - minX`.  Only
+  left/right fringes can be uncovered; they are cleared before compositing.
+- **Model**: cylindrical is a yaw model, so a vertical direction forces
+  Translation and shows a menu notice.
+- **Memory estimate and 1/2 probe**: the vertical canvas grows in height, so
+  `pano_estimate_peak()` and the 1/4 probe sum `dy` and use
+  `canvas_h = dh + sum`.  Without that, a 1/2 attempt could overrun the shoot
+  pool and slide into srm.
 
 The 450D sensor width is 22.3 mm.  A wrong focal length still produces a
 wrong cylinder scale even if the angle is refined.
@@ -343,8 +376,9 @@ wrong cylinder scale even if the angle is refined.
 14. **Pairwise drift.**  Multi-frame placement is a chain of consecutive
     measurements.  Adjacent seams are aligned directly, but absolute
     positions can drift; 6 frames is a proof image, not a survey.
-15. **Single row / one direction.**  Multi-row, vertical pans and a change
-    of pan direction in the middle of a sequence are not supported.
+15. **Single row / one direction.**  Horizontal and vertical single-row pans
+    are supported, but a multi-row matrix or a change of pan direction in the
+    middle of a sequence is not.  A vertical pan is Translation only.
 
 ## Test plan
 
@@ -375,7 +409,18 @@ wrong cylinder scale even if the angle is refined.
     translation pair.
 11. Test a deliberate vertical offset; confirm `dy` is reported and the
     cylindrical vertical bow is applied.
-12. Test 18, 35 and 55 mm; confirm the seam scale changes with `focal` and
+12. Take a vertical pair with `Direction = Up to Down`; confirm `pair v
+    dx=.. dy=..` reports the main shift in `dy`, the canvas is taller
+    (`out_h ≈ h + dy`), and the seam is a horizontal band with no duplicated
+    edge.  Repeat with `Down to Up`: the same canvas should come out, with
+    the newest frame as the reference.
+13. Repeat the vertical pair with `Align plane = Background` and confirm the
+    `plane` line picks the far scene; compare `Foreground`.
+14. Test vertical with 4 frames at 1/2 (probe path) and 6 frames at 1/4;
+    confirm the memory estimate uses the taller canvas and stays out of srm.
+15. Select `Model = Cylindrical` with a vertical direction; confirm the
+    notice and that the log says translation is used.
+16. Test 18, 35 and 55 mm; confirm the seam scale changes with `focal` and
     that `Focal = Auto` shows the EXIF value.
 13. Test a manual lens with no EXIF; confirm the module refuses cylindrical
     until `Focal` is set.

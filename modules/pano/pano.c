@@ -139,7 +139,8 @@ static void pano_free_frames(pano_image_t* frames, int count)
  * writes beyond its nominal buffer and is not safe. */
 static int pano_probe_half_dx(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
                                int count, int orientation,
-                               int model, int focal_mm, int sensor_um,
+                               int model, int vertical,
+                               int focal_mm, int sensor_um,
                                long* out_sum)
 {
     *out_sum = 0;
@@ -186,7 +187,7 @@ static int pano_probe_half_dx(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
                              focal_mm, sensor_um,
                              model == P2_MODEL_TRANSLATION
                                  ? pano_plane : P2_PLANE_FOREGROUND,
-                             pair, &min_match);
+                             vertical, pair, &min_match);
     if (r)
     {
         pano_logf("probe align failed r=%d", r);
@@ -204,7 +205,7 @@ static int pano_probe_half_dx(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
             pano_free_frames(frames, count);
             return 0;
         }
-        sum4 += pair[i].dx;
+        sum4 += vertical ? pair[i].dy : pair[i].dx;
     }
 
     long sum = sum4 * (P2_SCALE_QUARTER / P2_SCALE_HALF);
@@ -255,7 +256,7 @@ static int pano_decode_all(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
 
 static int pano_attempt(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
                          int count, int scale, int orientation,
-                         int focal, int sensor_um,
+                         int model, int vertical, int focal, int sensor_um,
                          pano_image_t* out, pano_geom_t* geom)
 {
     pano_image_t frames[P2_MAX_FRAMES];
@@ -276,9 +277,9 @@ static int pano_attempt(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
     pano_aligning = 1;
     memset(geom, 0, sizeof(*geom));
     uint32_t ts0 = get_ms_clock_value();
-    r = pano_stitch(frames, count, pano_model, pano_overlap_percent(),
+    r = pano_stitch(frames, count, model, pano_overlap_percent(),
                      pano_align, focal, sensor_um, pano_seam,
-                     pano_crop, out, geom);
+                     pano_crop, vertical, out, geom);
     uint32_t stitch_ms = get_ms_clock_value() - ts0;
     pano_aligning = 0;
 
@@ -313,6 +314,7 @@ static void pano_reverse_frames(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
  * the configured overlap or a measured sum_dx (>= 0).  Used to avoid the 1/2
  * attempt that exhausts the shoot pool and slides into srm. */
 static long pano_estimate_peak(int count, int scale, int orientation,
+                                int vertical,
                                 int pixel_w, int pixel_h,
                                 int overlap_percent, long sum_dx)
 {
@@ -340,30 +342,56 @@ static long pano_estimate_peak(int count, int scale, int orientation,
     long frames = frame * count;
     long temp_rgb = (long)dw * dh * 3;
 
-    long canvas_w;
+    long canvas_w = dw;
+    long canvas_h = dh;
 
-    if (sum_dx >= 0)
+    if (vertical)
     {
-        /* Measured by the 1/8 probe: sum_dx is already in output pixels. */
-        canvas_w = (long)dw + sum_dx;
+        long sum;
+
+        if (sum_dx >= 0)
+        {
+            /* Measured by the probe: already in output pixels. */
+            sum = sum_dx;
+        }
+        else
+        {
+            int ov = overlap_percent;
+            if (ov < 5) ov = 5;
+            if (ov > 95) ov = 95;
+            sum = (long)(count - 1) * dh * (100 - ov) / 100;
+        }
+
+        canvas_h = (long)dh + sum;
     }
     else
     {
-        int ov = overlap_percent;
-        if (ov < 5) ov = 5;
-        if (ov > 95) ov = 95;
+        if (sum_dx >= 0)
+        {
+            /* Measured by the 1/8 probe: sum_dx is in output pixels. */
+            canvas_w = (long)dw + sum_dx;
+        }
+        else
+        {
+            int ov = overlap_percent;
+            if (ov < 5) ov = 5;
+            if (ov > 95) ov = 95;
 
-        canvas_w = (long)dw +
-                   (long)(count - 1) * dw * (100 - ov) / 100;
+            canvas_w = (long)dw +
+                       (long)(count - 1) * dw * (100 - ov) / 100;
+        }
     }
 
     if (canvas_w < dw) canvas_w = dw;
+    if (canvas_h < dh) canvas_h = dh;
     if (canvas_w > P2_MAX_CANVAS_DIM)
         canvas_w = P2_MAX_CANVAS_DIM;
+    if (canvas_h > P2_MAX_CANVAS_DIM)
+        canvas_h = P2_MAX_CANVAS_DIM;
 
     long canvas_stride = (((long)canvas_w + 3) & ~3L) * 3 / 2;
-    long canvas = canvas_stride * dh;
-    long cover = ((long)((canvas_w + 7) / 8)) * dh;
+    long canvas = canvas_stride * canvas_h;
+    long cover = ((long)((canvas_w + 7) / 8)) * canvas_h;
 
     /* ROM landscape: the decoder's YUV is copied straight into the cacheable
      * frame, so the decode peak is one source plus the new frame.  Keep the
@@ -397,7 +425,8 @@ static void pano_run(void)
     pano_clear_warning();
 
     int count = pano_frame_count();
-
+    int vertical = pano_direction_vertical();
+    int model = pano_model;
 
     char paths[P2_MAX_FRAMES][P2_MAX_PATH];
     char names[P2_MAX_FRAMES][P2_MAX_NAME];
@@ -433,7 +462,7 @@ static void pano_run(void)
         goto out;
     }
 
-    if (pano_direction == P2_DIR_RL)
+    if (pano_direction_reversed())
         pano_reverse_frames(paths, names, count);
 
     for (int i = 0; i < count; i++)
@@ -460,7 +489,15 @@ static void pano_run(void)
             sensor_um = P2_SENSOR_HEIGHT_UM;
     }
 
-    if (pano_model == P2_MODEL_CYLINDRICAL && focal <= 0)
+    /* Cylindrical is a yaw model, so a vertical pan uses translation. */
+    if (vertical && model == P2_MODEL_CYLINDRICAL)
+    {
+        pano_logf("vertical pan: cylindrical unsupported; using translation");
+        pano_set_warning(MENU_WARN_INFO, "Vertical pan uses Translation.");
+        model = P2_MODEL_TRANSLATION;
+    }
+
+    if (model == P2_MODEL_CYLINDRICAL && focal <= 0)
     {
         pano_set_status("set Focal (mm)");
         pano_statusbar("Pano: set Focal (mm)");
@@ -468,10 +505,11 @@ static void pano_run(void)
         goto out;
     }
 
-    pano_logf("model=%s frames=%d orientation=%d focal=%dmm exif=%d "
+    pano_logf("model=%s frames=%d axis=%s orientation=%d focal=%dmm exif=%d "
                "lens=%d sensor=%dum decoder=%s",
-               pano_model == P2_MODEL_CYLINDRICAL ? "cyl" : "trans",
-               count, orientation, focal, pano_exif_focal_mm,
+               model == P2_MODEL_CYLINDRICAL ? "cyl" : "trans",
+               count, vertical ? "v" : "h",
+               orientation, focal, pano_exif_focal_mm,
                (int)lens_info.focal_len, sensor_um, pano_decoder_name());
 
     int scale = P2_SCALE_QUARTER;
@@ -500,7 +538,7 @@ static void pano_run(void)
 
     if (scale == P2_SCALE_HALF)
     {
-        long est = pano_estimate_peak(count, scale, orientation,
+        long est = pano_estimate_peak(count, scale, orientation, vertical,
                                        pano_exif_pixel_w,
                                        pano_exif_pixel_h,
                                        pano_overlap_percent(), -1);
@@ -512,10 +550,11 @@ static void pano_run(void)
         {
             long probe_sum = 0;
 
-            if (pano_probe_half_dx(paths, count, orientation, pano_model,
-                                    focal, sensor_um, &probe_sum))
+            if (pano_probe_half_dx(paths, count, orientation, model,
+                                    vertical, focal, sensor_um, &probe_sum))
             {
                 long est2 = pano_estimate_peak(count, scale, orientation,
+                                                vertical,
                                                 pano_exif_pixel_w,
                                                 pano_exif_pixel_h,
                                                 pano_overlap_percent(),
@@ -558,7 +597,8 @@ static void pano_run(void)
     memset(&out, 0, sizeof(out));
     memset(&geom, 0, sizeof(geom));
 
-    int r = pano_attempt(paths, count, scale, orientation, focal, sensor_um, &out, &geom);
+    int r = pano_attempt(paths, count, scale, orientation, model, vertical,
+                          focal, sensor_um, &out, &geom);
 
     if (r == P2_ERR_NO_MEMORY && scale == P2_SCALE_HALF)
     {
@@ -566,8 +606,8 @@ static void pano_run(void)
         pano_set_warning(MENU_WARN_ADVICE,
                           "1/2 did not fit; saving at 1/4.");
         scale = P2_SCALE_QUARTER;
-        r = pano_attempt(paths, count, scale, orientation, focal, sensor_um,
-                          &out, &geom);
+        r = pano_attempt(paths, count, scale, orientation, model, vertical,
+                          focal, sensor_um, &out, &geom);
     }
 
     if (r == P2_ERR_NO_MEMORY && scale == P2_SCALE_QUARTER)
@@ -582,8 +622,8 @@ static void pano_run(void)
             pano_set_warning(MENU_WARN_ADVICE,
                               "1/4 did not fit; saving at 1/8.");
             scale = P2_SCALE_EIGHTH;
-            r = pano_attempt(paths, count, scale, orientation, focal,
-                              sensor_um, &out, &geom);
+            r = pano_attempt(paths, count, scale, orientation, model, vertical,
+                              focal, sensor_um, &out, &geom);
         }
     }
 
@@ -597,10 +637,11 @@ static void pano_run(void)
         goto out;
     }
 
-    pano_logf("canvas %dx%d model=%s frames=%d dx=%d dy=%d theta=%dmdeg "
-               "seam=%d match=%d pct scale=%d",
+    pano_logf("canvas %dx%d model=%s axis=%s frames=%d dx=%d dy=%d "
+               "theta=%dmdeg seam=%d match=%d pct scale=%d",
                out.w, out.h,
                geom.model == P2_MODEL_CYLINDRICAL ? "cyl" : "trans",
+               geom.vertical ? "v" : "h",
                geom.frames, geom.dx, geom.dy, geom.theta_mdeg,
                geom.seam_x, geom.match_pct, scale);
     pano_log_flush();
@@ -612,7 +653,7 @@ static void pano_run(void)
                           geom.match_pct);
     }
 
-    const char* newest = (pano_direction == P2_DIR_RL)
+    const char* newest = pano_direction_reversed()
                        ? paths[0] : paths[count - 1];
 
     int use_jpeg = (pano_output != P2_OUTPUT_BMP);
@@ -666,6 +707,12 @@ static void pano_run(void)
                              out.w, out.h, geom.frames,
                              geom.theta_mdeg / 1000,
                              (geom.theta_mdeg % 1000) / 100,
+                             (int)(get_ms_clock_value() - t0));
+        }
+        else if (geom.vertical)
+        {
+            pano_set_status("saved %dx%d %dfr dy=%d %dms",
+                             out.w, out.h, geom.frames, geom.dy,
                              (int)(get_ms_clock_value() - t0));
         }
         else

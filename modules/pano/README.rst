@@ -26,20 +26,23 @@ The menu is under ``Shoot -> Pano``:
 * ``Stitch last N`` - process the newest N JPEGs under ``B:/DCIM``.
   Close the ML menu and leave LiveView; the worker runs in photo mode and
   the blue LED blinks while the frames are aligned and composited.
-* ``Frames`` - 2, 3, 4, 5 or 6 frames, newest first.  Single-row horizontal
-  pans only.
+* ``Frames`` - 2, 3, 4, 5 or 6 frames, newest first.  Single-row pans in any
+  of the four directions.
 * ``Overlap`` - your real overlap (20/25/33/50/60/70/80%).  ``Search``
   measures the shift.  This value is the 1/2 memory-estimate hint; for 4
   frames a 1/4 probe measures the real overlap when the hint says 1/2 will
   not fit.  5-6 frames are capped to 1/4.  ``Overlap only`` uses it as the placement.
-* ``Direction`` - L to R (older frame on the left) or R to L (newer frame on
-  the left).
-* ``Model`` - ``Translation`` or ``Cylindrical``.  Translation is the default.
+* ``Direction`` - L to R, R to L, Up to Down or Down to Up.  The first name is
+  where the older frame sits in the scene; the composite always runs left to
+  right or top to bottom.
+* ``Model`` - ``Translation`` or ``Cylindrical``.  Translation is the default
+  and is the only model for a vertical pan; cylindrical is horizontal only.
 * ``Seam`` - ``Full`` feathers the whole overlap; ``Auto`` searches for the
-  column with the lowest mismatch and uses a narrow feather there.  Auto is
-  the default and helps with foreground parallax.
+  column (row for a vertical pan) with the lowest mismatch and uses a narrow
+  feather there.  Auto is the default and helps with foreground parallax.
 * ``Crop`` - ``Auto`` removes the cylindrical black top/bottom corners and
-  any uncovered strips; ``OFF`` keeps the full height.
+  any uncovered strips; ``OFF`` keeps the full height.  A vertical pan is
+  already rectangular, so ``Crop`` has no effect there.
 * ``Focal`` - focal length in mm for the cylindrical projection.  ``Auto``
   uses the source JPEG's EXIF ``FocalLength`` first, then the lens value.
   Set it manually for a manual lens or to override a stale value.
@@ -51,8 +54,9 @@ The menu is under ``Shoot -> Pano``:
 * ``Align`` - ``Search`` finds the real shift/angle from the image over a
   wide range; ``Overlap only`` uses the configured overlap.
 * ``Align plane`` - ``Background`` (default) keeps the far scene sharp when
-  the camera moved sideways instead of rotating; ``Foreground`` keeps the old
-  whole-image placement that favours near, higher-contrast objects.
+  the camera moved instead of rotating; ``Foreground`` keeps the old
+  whole-image placement that favours near, higher-contrast objects.  It
+  applies to both axes.
 * ``Decoder`` - a ROM build defaults to ``ROM``.  ``Auto`` also prefers ROM:
   it claims it when the backend is free and only falls back to picojpeg when
   another module already selected Pico for this boot.  ``Pico`` forces
@@ -66,24 +70,28 @@ Requirements and limits:
 
 * Use JPEG.  CR2 is not decoded by this module.
 * The newest N JPEGs under ``B:/DCIM`` are used, even across folders.  They
-  must have the same size and a consistent single-row pan direction.  The
+  must have the same size and a consistent single-row pan direction (all
+  horizontal or all vertical).  The
   EXIF metadata is read from every selected frame, newest first: orientation,
   focal length and sensor size come from the newest usable record, and the
   merge stops before decoding if two frames report different stored sizes.
   A frame without EXIF is logged and left to the decoder's size check.
 * Portrait frames are supported: the EXIF Orientation tag is applied and the
-  short sensor side is used for the cylindrical focal conversion.  The pan
-  is still horizontal.  This module only stitches; the archived ``pano_old`` LiveView guide does not rotate.
+  short sensor side is used for the cylindrical focal conversion.  A vertical
+  pan works in either stored orientation.  This module only stitches; the
+  archived ``pano_old`` LiveView guide does not rotate.
 * Use M mode, manual focus, fixed WB and the same focal length; a level
   tripod is strongly recommended.  The cylindrical model does not correct
   horizon roll.  With ``Align plane = Background`` (the default) a sideways
-  camera move no longer duplicates the far scene; the near foreground is
-  placed slightly off instead.  Set ``Foreground`` if a near object must be
-  the one that stays aligned.
+  or vertical camera move no longer duplicates the far scene; the near
+  foreground is placed slightly off instead.  Set ``Foreground`` if a near
+  object must be the one that stays aligned.
 * Multi-frame exposure/colour matching is per frame in the overlap, so seams
   do not show brightness steps.
 * Cylindrical output has black top/bottom corners because the valid vertical
   range is narrower at the frame edges.  ``Crop = Auto`` removes them.
+* A vertical pan uses ``Translation`` even if ``Cylindrical`` is selected; the
+  menu shows a notice and the log records the fallback.
 * The cylindrical model needs a focal length.  Auto reads the source EXIF
   first; a manual lens without EXIF needs ``Focal`` set by hand.
 * 1/2 quality is for 2-4 frames.  5-6 frames use 1/4 because six 1/2 frames

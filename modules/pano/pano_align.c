@@ -22,7 +22,7 @@
 #define P2_MIN_GOOD_SAMPLES         64
 
 static uint8_t* pano_make_luma(const pano_image_t* img, int step,
-                                int* lw, int* lh);
+                                int transpose, int* lw, int* lh);
 
 static void pano_free_lumas(uint8_t** med, uint8_t** crs, int count)
 {
@@ -45,6 +45,7 @@ static void pano_free_lumas(uint8_t** med, uint8_t** crs, int count)
  * level is a 4x4 subsample of it (step 16), so no second pass over the
  * uncached frame is needed. */
 static int pano_build_lumas(const pano_image_t* frames, int count,
+                             int vertical,
                              uint8_t** med, uint8_t** crs,
                              int* mw_out, int* mh_out,
                              int* cw_out, int* ch_out)
@@ -54,7 +55,8 @@ static int pano_build_lumas(const pano_image_t* frames, int count,
     for (int i = 0; i < count; i++)
     {
         int w = 0, h = 0;
-        med[i] = pano_make_luma(&frames[i], P2_MEDIUM_STEP, &w, &h);
+        med[i] = pano_make_luma(&frames[i], P2_MEDIUM_STEP, vertical,
+                                 &w, &h);
         if (!med[i])
         {
             pano_logf("luma %d/%d %dx%d failed", i + 1, count, w, h);
@@ -108,28 +110,48 @@ static int pano_build_lumas(const pano_image_t* frames, int count,
 }
 
 static uint8_t* pano_make_luma(const pano_image_t* img, int step,
-                                int* lw, int* lh)
+                                int transpose, int* lw, int* lh)
 {
     if (!img || !img->rgb || img->fmt != P2_FMT_YUV12 ||
         !lw || !lh || step < 1)
         return 0;
 
-    int w = (img->w + step - 1) / step;
-    int h = (img->h + step - 1) / step;
-    if (w <= 0 || h <= 0)
+    int sw = (img->w + step - 1) / step;
+    int sh = (img->h + step - 1) / step;
+    if (sw <= 0 || sh <= 0)
         return 0;
+
+    int w = transpose ? sh : sw;
+    int h = transpose ? sw : sh;
 
     uint8_t* out = tmp_malloc((size_t)w * h);
     if (!out)
         return 0;
 
-    for (int y = 0; y < h; y++)
+    if (!transpose)
     {
-        const uint8_t* row = pano_yuv_row(img, y * step);
-        uint8_t* dst = out + (size_t)y * w;
+        for (int y = 0; y < h; y++)
+        {
+            const uint8_t* row = pano_yuv_row(img, y * step);
+            uint8_t* dst = out + (size_t)y * w;
 
-        for (int x = 0; x < w; x++)
-            dst[x] = (uint8_t)pano_yuv_y_at(row, x * step);
+            for (int x = 0; x < w; x++)
+                dst[x] = (uint8_t)pano_yuv_y_at(row, x * step);
+        }
+    }
+    else
+    {
+        /* T(u,v) = I(v,u): u is the source row.  The inner loop walks the
+         * source x axis within one source row, so the row pointer is fixed
+         * and the grid is small (about h/4 x w/4). */
+        for (int u = 0; u < w; u++)
+        {
+            const uint8_t* row = pano_yuv_row(img, u * step);
+
+            for (int v = 0; v < h; v++)
+                out[(size_t)v * w + u] =
+                    (uint8_t)pano_yuv_y_at(row, v * step);
+        }
     }
 
     *lw = w;
@@ -257,6 +279,108 @@ static float pano_ncc_yuv(const pano_image_t* a, const pano_image_t* b,
         const uint8_t* br = pano_yuv_row(b, y - dy);
 
         for (int x = xs; x < w; x += sx)
+        {
+            int A = pano_yuv_y_at(ar, x);
+            int B = pano_yuv_y_at(br, x - dx);
+
+            sa += A;
+            sb += B;
+            sab += (long long)A * B;
+            saa += (long long)A * A;
+            sbb += (long long)B * B;
+            n++;
+        }
+    }
+
+    if (n < min_count)
+        return -2.0f;
+
+    float nf = (float)n;
+    float num = nf * (float)sab - (float)sa * (float)sb;
+    float va = nf * (float)saa - (float)sa * (float)sa;
+    float vb = nf * (float)sbb - (float)sb * (float)sb;
+
+    if (va <= 0.0f || vb <= 0.0f)
+        return 0.0f;
+
+    return num / sqrtf(va * vb);
+}
+
+/* Vertical-pan counterparts used for the full-resolution refinement and the
+ * final NCC.  The main shift is dy (> 0) while the perpendicular dx may be
+ * zero or negative, so the generic helpers above (which require dx > 0)
+ * cannot be used directly.  a[y][x] is compared with b[y-dy][x-dx]. */
+static uint32_t pano_sad_yuv_v(const pano_image_t* a, const pano_image_t* b,
+                               int dx, int dy, int sx, int sy, int* out_n)
+{
+    if (!a || !b || a->fmt != P2_FMT_YUV12 || b->fmt != P2_FMT_YUV12 ||
+        a->w != b->w || a->h != b->h || dy <= 0 || dy >= a->h ||
+        sx < 1 || sy < 1)
+        return P2_SAD_MAX;
+
+    int w = a->w;
+    int h = a->h;
+
+    int x0 = dx > 0 ? dx : 0;
+    int x1 = dx < 0 ? w + dx : w;
+    if (x0 >= x1)
+        return P2_SAD_MAX;
+
+    uint32_t sad = 0;
+    int n = 0;
+
+    int ys = ((dy + sy - 1) / sy) * sy;
+    int xs = ((x0 + sx - 1) / sx) * sx;
+
+    for (int y = ys; y < h; y += sy)
+    {
+        const uint8_t* ar = pano_yuv_row(a, y);
+        const uint8_t* br = pano_yuv_row(b, y - dy);
+
+        for (int x = xs; x < x1; x += sx)
+        {
+            int d = pano_yuv_y_at(ar, x) - pano_yuv_y_at(br, x - dx);
+            if (d < 0) d = -d;
+            sad += (uint32_t)d;
+            n++;
+        }
+    }
+
+    if (n < P2_MIN_SEARCH_SAMPLES)
+        return P2_SAD_MAX;
+
+    if (out_n) *out_n = n;
+    return sad;
+}
+
+static float pano_ncc_yuv_v(const pano_image_t* a, const pano_image_t* b,
+                            int dx, int dy, int sx, int sy, int min_count)
+{
+    if (!a || !b || a->fmt != P2_FMT_YUV12 || b->fmt != P2_FMT_YUV12 ||
+        a->w != b->w || a->h != b->h || dy <= 0 || dy >= a->h ||
+        sx < 1 || sy < 1)
+        return -2.0f;
+
+    int w = a->w;
+    int h = a->h;
+
+    int x0 = dx > 0 ? dx : 0;
+    int x1 = dx < 0 ? w + dx : w;
+    if (x0 >= x1)
+        return -2.0f;
+
+    long long sa = 0, sb = 0, sab = 0, saa = 0, sbb = 0;
+    long n = 0;
+
+    int ys = ((dy + sy - 1) / sy) * sy;
+    int xs = ((x0 + sx - 1) / sx) * sx;
+
+    for (int y = ys; y < h; y += sy)
+    {
+        const uint8_t* ar = pano_yuv_row(a, y);
+        const uint8_t* br = pano_yuv_row(b, y - dy);
+
+        for (int x = xs; x < x1; x += sx)
         {
             int A = pano_yuv_y_at(ar, x);
             int B = pano_yuv_y_at(br, x - dx);
@@ -704,7 +828,7 @@ static int pano_find_shift_luma(const uint8_t* a16, const uint8_t* b16,
                                  int w4, int h4,
                                  const pano_image_t* fa,
                                  const pano_image_t* fb,
-                                 int plane,
+                                 int plane, int vertical,
                                  int* out_dx, int* out_dy, int* out_pct)
 {
     pano_cand_t cand[P2_MAX_CANDIDATES];
@@ -776,9 +900,15 @@ static int pano_find_shift_luma(const uint8_t* a16, const uint8_t* b16,
 
     int fcx = best_x * P2_MEDIUM_STEP;
     int fcy = best_y * P2_MEDIUM_STEP;
+
+    /* The coarse/medium stages run on the transposed luma for a vertical
+     * pan: T-x is the original y axis and T-y is the original x axis. */
+    int bx0 = vertical ? fcy : fcx;
+    int by0 = vertical ? fcx : fcy;
+
     uint32_t fsad = P2_SAD_MAX;
-    int fx = fcx;
-    int fy = fcy;
+    int rx = bx0;
+    int ry = by0;
     int fn = 0;
 
     for (int ddy = -2; ddy <= 2; ddy++)
@@ -786,8 +916,11 @@ static int pano_find_shift_luma(const uint8_t* a16, const uint8_t* b16,
         for (int ddx = -2; ddx <= 2; ddx++)
         {
             int n = 0;
-            uint32_t sad = pano_sad_yuv(fa, fb, fcx + ddx, fcy + ddy,
-                                        4, 8, &n);
+            int tdx = bx0 + ddx;
+            int tdy = by0 + ddy;
+            uint32_t sad = vertical
+                         ? pano_sad_yuv_v(fa, fb, tdx, tdy, 4, 8, &n)
+                         : pano_sad_yuv(fa, fb, tdx, tdy, 4, 8, &n);
             if (sad == P2_SAD_MAX)
                 continue;
 
@@ -796,8 +929,8 @@ static int pano_find_shift_luma(const uint8_t* a16, const uint8_t* b16,
                 (uint64_t)fsad * (uint64_t)n)
             {
                 fsad = sad;
-                fx = fcx + ddx;
-                fy = fcy + ddy;
+                rx = tdx;
+                ry = tdy;
                 fn = n;
             }
         }
@@ -807,15 +940,33 @@ static int pano_find_shift_luma(const uint8_t* a16, const uint8_t* b16,
         return 0;
 
     if (plane == P2_PLANE_BACKGROUND)
-        pano_pick_background(a4, b4, w4, h4, fx, fy, &fx, &fy);
+    {
+        int pgx = vertical ? ry : rx;
+        int pgy = vertical ? rx : ry;
 
-    float ncc = pano_ncc_yuv(fa, fb, fx, fy, 4, 8, P2_MIN_SEARCH_SAMPLES);
+        pano_pick_background(a4, b4, w4, h4, pgx, pgy, &pgx, &pgy);
+
+        if (vertical)
+        {
+            rx = pgy;
+            ry = pgx;
+        }
+        else
+        {
+            rx = pgx;
+            ry = pgy;
+        }
+    }
+
+    float ncc = vertical
+              ? pano_ncc_yuv_v(fa, fb, rx, ry, 4, 8, P2_MIN_SEARCH_SAMPLES)
+              : pano_ncc_yuv(fa, fb, rx, ry, 4, 8, P2_MIN_SEARCH_SAMPLES);
     int pct = (int)(ncc * 100.0f + (ncc >= 0.0f ? 0.5f : -0.5f));
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
 
-    *out_dx = fx;
-    *out_dy = fy;
+    *out_dx = rx;
+    *out_dy = ry;
     if (out_pct)
         *out_pct = pct;
     return 1;
@@ -950,16 +1101,21 @@ static int pano_refine_theta(const uint8_t* la, const uint8_t* lb,
 
 int pano_align_plan(const pano_image_t* frames, int count,
                     int model, int overlap_percent, int refine,
-                    int focal_mm, int sensor_um, int plane,
+                    int focal_mm, int sensor_um, int plane, int vertical,
                     pano_pair_t* pair, int* min_match)
 {
     int w = frames[0].w;
     int h = frames[0].h;
-    int overlap = w * overlap_percent / 100;
+    int axis_len = vertical ? h : w;
+    int overlap = axis_len * overlap_percent / 100;
 
     if (overlap < P2_MIN_OVERLAP_PX) overlap = P2_MIN_OVERLAP_PX;
-    if (overlap > w - P2_MIN_OVERLAP_PX)
-        overlap = w - P2_MIN_OVERLAP_PX;
+    if (overlap > axis_len - P2_MIN_OVERLAP_PX)
+        overlap = axis_len - P2_MIN_OVERLAP_PX;
+
+    /* Cylindrical is a yaw model; a vertical pan is handled as translation. */
+    if (vertical)
+        model = P2_MODEL_TRANSLATION;
 
     float f_px = 0.0f;
     float phi_half = 0.0f;
@@ -988,7 +1144,7 @@ int pano_align_plan(const pano_image_t* frames, int count,
 
     if (refine)
     {
-        have_luma = pano_build_lumas(frames, count, med, crs,
+        have_luma = pano_build_lumas(frames, count, vertical, med, crs,
                                       &mw, &mh, &cw, &ch);
         if (!have_luma)
         {
@@ -999,8 +1155,8 @@ int pano_align_plan(const pano_image_t* frames, int count,
 
     for (int i = 1; i < count; i++)
     {
-        pair[i - 1].dx = w - overlap;
-        pair[i - 1].dy = 0;
+        pair[i - 1].dx = vertical ? 0 : axis_len - overlap;
+        pair[i - 1].dy = vertical ? axis_len - overlap : 0;
         pair[i - 1].match = 0;
         pair[i - 1].theta = (1.0f - (float)overlap_percent * 0.01f) *
                             (2.0f * phi_half);
@@ -1016,11 +1172,13 @@ int pano_align_plan(const pano_image_t* frames, int count,
                                             &frames[i - 1], &frames[i],
                                             (model == P2_MODEL_TRANSLATION)
                                                 ? plane : P2_PLANE_FOREGROUND,
-                                            &sx, &sy, &match);
+                                            vertical, &sx, &sy, &match);
             find_ms = (int)(get_ms_clock_value() - tf0);
 
-            if (got && sx > P2_MIN_OVERLAP_PX &&
-                sx < w - P2_MIN_OVERLAP_PX)
+            int main_shift = vertical ? sy : sx;
+
+            if (got && main_shift > P2_MIN_OVERLAP_PX &&
+                main_shift < axis_len - P2_MIN_OVERLAP_PX)
             {
                 pair[i - 1].dx = sx;
                 pair[i - 1].dy = sy;
@@ -1059,16 +1217,29 @@ int pano_align_plan(const pano_image_t* frames, int count,
                     (float)overlap_percent * 0.01f) * (2.0f * phi_half);
         }
 
-        if (pair[i - 1].dx < P2_MIN_OVERLAP_PX)
-            pair[i - 1].dx = P2_MIN_OVERLAP_PX;
-        if (pair[i - 1].dx > w - P2_MIN_OVERLAP_PX)
-            pair[i - 1].dx = w - P2_MIN_OVERLAP_PX;
-        if (pair[i - 1].dy < -h / 8) pair[i - 1].dy = -h / 8;
-        if (pair[i - 1].dy > h / 8) pair[i - 1].dy = h / 8;
+        if (vertical)
+        {
+            if (pair[i - 1].dx < -w / 8) pair[i - 1].dx = -w / 8;
+            if (pair[i - 1].dx > w / 8) pair[i - 1].dx = w / 8;
+            if (pair[i - 1].dy < P2_MIN_OVERLAP_PX)
+                pair[i - 1].dy = P2_MIN_OVERLAP_PX;
+            if (pair[i - 1].dy > h - P2_MIN_OVERLAP_PX)
+                pair[i - 1].dy = h - P2_MIN_OVERLAP_PX;
+        }
+        else
+        {
+            if (pair[i - 1].dx < P2_MIN_OVERLAP_PX)
+                pair[i - 1].dx = P2_MIN_OVERLAP_PX;
+            if (pair[i - 1].dx > w - P2_MIN_OVERLAP_PX)
+                pair[i - 1].dx = w - P2_MIN_OVERLAP_PX;
+            if (pair[i - 1].dy < -h / 8) pair[i - 1].dy = -h / 8;
+            if (pair[i - 1].dy > h / 8) pair[i - 1].dy = h / 8;
+        }
 
-        pano_logf("pair %d/%d dx=%d dy=%d theta=%d.%dmdeg match=%d pct "
+        pano_logf("pair %d/%d %s dx=%d dy=%d theta=%d.%dmdeg match=%d pct "
                   "find=%dms theta=%dms",
-                   i, count - 1, pair[i - 1].dx, pair[i - 1].dy,
+                   i, count - 1, vertical ? "v" : "h",
+                   pair[i - 1].dx, pair[i - 1].dy,
                    (int)(pair[i - 1].theta * 180000.0f / P2_PI) / 1000,
                    ((int)(pair[i - 1].theta * 180000.0f / P2_PI) % 1000) / 100,
                    pair[i - 1].match, find_ms, theta_ms);

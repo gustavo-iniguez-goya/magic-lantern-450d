@@ -317,13 +317,605 @@ static void pano_cover_row_set_range(uint8_t* row, int x0, int x1)
 }
 
 /* ------------------------------------------------------------------------- */
+/* vertical translation stitch                                               */
+/* ------------------------------------------------------------------------- */
+
+/* A vertical pan is the same shift-and-feather model with Y as the main
+ * axis.  Frames keep their normal YUV12 layout: nothing is transposed at
+ * full resolution.  The seam runs across rows, so alpha is one value per
+ * row and the whole row is copied or blended at once.  Both vertical
+ * directions compose top to bottom after the direction-based frame
+ * reversal, exactly like both horizontal directions compose left to right. */
+static int pano_stitch_vertical(const pano_image_t* frames, int count,
+                                 int overlap_percent, int refine,
+                                 int seam_mode, int crop_mode,
+                                 pano_image_t* out, pano_geom_t* geom)
+{
+    int w = frames[0].w;
+    int h = frames[0].h;
+
+    pano_pair_t pair[P2_MAX_FRAMES];
+    int X[P2_MAX_FRAMES];
+    int Y[P2_MAX_FRAMES];
+
+    memset(pair, 0, sizeof(pair));
+    memset(X, 0, sizeof(X));
+    memset(Y, 0, sizeof(Y));
+
+    int min_match = 100;
+    uint32_t tp0 = get_ms_clock_value();
+    int r = pano_align_plan(frames, count, P2_MODEL_TRANSLATION,
+                             overlap_percent, refine, 0, 0,
+                             pano_plane, 1, pair, &min_match);
+    uint32_t plan_ms = get_ms_clock_value() - tp0;
+    pano_log_flush();
+    if (r)
+        return r;
+
+    for (int i = 1; i < count; i++)
+    {
+        X[i] = X[i - 1] + pair[i - 1].dx;
+        Y[i] = Y[i - 1] + pair[i - 1].dy;
+    }
+
+    int minX = X[0], maxX = X[0];
+    int minY = Y[0], maxY = Y[0];
+
+    for (int i = 1; i < count; i++)
+    {
+        if (X[i] < minX) minX = X[i];
+        if (X[i] > maxX) maxX = X[i];
+        if (Y[i] < minY) minY = Y[i];
+        if (Y[i] > maxY) maxY = Y[i];
+    }
+
+    int out_w = w + maxX - minX;
+    int out_h = h + maxY - minY;
+
+    if (out_w <= 0 || out_h <= 0 ||
+        out_w > P2_MAX_CANVAS_DIM || out_h > P2_MAX_CANVAS_DIM)
+        return P2_ERR_CANVAS;
+
+    int stride = (int)yuv12_stride(out_w);
+    long canvas_bytes = (long)stride * out_h;
+    if (canvas_bytes + 1024 >= P2_SRM_MIN_ALLOC_BYTES)
+    {
+        pano_logf("canvas %dx%d %dMB reaches srm; use a lower scale",
+                   out_w, out_h, (int)(canvas_bytes >> 20));
+        return P2_ERR_NO_MEMORY;
+    }
+
+    long frames_bytes = (long)count * frames[0].stride * h;
+    long cover_bytes = (long)((out_w + 7) / 8) * out_h;
+    long need = frames_bytes + canvas_bytes + cover_bytes +
+                P2_MEM_MARGIN_BYTES + P2_MODULE_HEADROOM_BYTES;
+    if (need > P2_SHOOT_BUDGET_BYTES)
+    {
+        pano_logf("stitch needs %dMB, budget %dMB; use a lower scale",
+                   (int)(need >> 20),
+                   (int)(P2_SHOOT_BUDGET_BYTES >> 20));
+        return P2_ERR_NO_MEMORY;
+    }
+
+    uint8_t* rgb = 0;
+    uint8_t* cover = 0;
+    int cover_stride = 0;
+    r = pano_canvas_alloc(out_w, out_h, &rgb, &stride, &cover,
+                           &cover_stride);
+    if (r)
+        return r;
+
+    for (int k = 0; k < count; k++)
+    {
+        if (pano_ranges_overlap(rgb, canvas_bytes,
+                                 frames[k].rgb,
+                                 (size_t)frames[k].stride * h))
+        {
+            pano_logf("canvas overlaps frame %d: canvas=%x frame=%x",
+                       k + 1, (unsigned)(uintptr_t)rgb,
+                       (unsigned)(uintptr_t)frames[k].rgb);
+            clean_d_cache();
+            tmp_free(cover);
+            pano_rgb_free(rgb);
+            return P2_ERR_NO_MEMORY;
+        }
+    }
+
+    /* Only the left/right fringes can be uncovered.  A pure vertical pan has
+     * none; with horizontal drift, clear outside the common column range.
+     * Rounding out to whole 6-byte groups may clear a few covered pixels,
+     * but the compositor rewrites every covered pixel. */
+    int have = 0;
+    int common_l = 0;
+    int common_r = 0;
+
+    for (int y = 0; y < out_h; y++)
+    {
+        int first = out_w;
+        int last = -1;
+
+        for (int k = 0; k < count; k++)
+        {
+            int yo = Y[k] - minY;
+            if (y < yo || y >= yo + h)
+                continue;
+
+            int xo = X[k] - minX;
+            if (xo < first) first = xo;
+            if (xo + w - 1 > last) last = xo + w - 1;
+        }
+
+        if (last >= first)
+        {
+            if (!have)
+            {
+                common_l = first;
+                common_r = last;
+                have = 1;
+            }
+            else
+            {
+                if (first > common_l) common_l = first;
+                if (last < common_r) common_r = last;
+            }
+        }
+    }
+
+    if (!have)
+    {
+        memset(rgb, 0, (size_t)stride * out_h);
+    }
+    else if (common_l > 0 || common_r + 1 < out_w)
+    {
+        int lb = (common_l / 4) * 6;
+        int rb = (((common_r + 1) + 3) / 4) * 6;
+
+        for (int y = 0; y < out_h; y++)
+        {
+            uint8_t* row = rgb + (size_t)y * stride;
+
+            if (lb > 0)
+                memset(row, 0, (size_t)lb);
+            if (rb < stride)
+                memset(row + rb, 0, (size_t)(stride - rb));
+        }
+    }
+
+    uint16_t* alpha = tmp_malloc((size_t)out_h * sizeof(uint16_t));
+    uint16_t* err = tmp_malloc((size_t)out_h * sizeof(uint16_t));
+
+    if (!alpha || !err)
+    {
+        clean_d_cache();
+        if (alpha) free(alpha);
+        if (err) free(err);
+        tmp_free(cover);
+        pano_rgb_free(rgb);
+        return P2_ERR_NO_MEMORY;
+    }
+
+    memset(alpha, 0, (size_t)out_h * sizeof(uint16_t));
+    memset(err, 0, (size_t)out_h * sizeof(uint16_t));
+
+    int last_seam = 0;
+
+    uint32_t tc0 = get_ms_clock_value();
+    for (int k = 0; k < count; k++)
+    {
+        int yo = Y[k] - minY;
+        int xo = X[k] - minX;
+
+        int gy = 256, gu = 256, gv = 256;
+
+        if (k > 0)
+        {
+            int prev_top = Y[k - 1] - minY;
+            int prev_bottom = prev_top + h - 1;
+
+            int ov_t = yo > prev_top ? yo : prev_top;
+            int ov_b = (yo + h - 1) < prev_bottom
+                     ? (yo + h - 1) : prev_bottom;
+
+            if (ov_t < 0) ov_t = 0;
+            if (ov_b >= out_h) ov_b = out_h - 1;
+
+            if (ov_t > ov_b)
+            {
+                r = P2_ERR_NO_OVERLAP;
+                goto done_v;
+            }
+
+            int pxo = X[k - 1] - minX;
+            int ov_l = xo > pxo ? xo : pxo;
+            int ov_r = (xo < pxo ? xo : pxo) + w - 1;
+
+            if (ov_l < 0) ov_l = 0;
+            if (ov_r >= out_w) ov_r = out_w - 1;
+
+            if (ov_l > ov_r)
+            {
+                r = P2_ERR_NO_OVERLAP;
+                goto done_v;
+            }
+
+            /* Exposure/colour means over the vertical overlap. */
+            long long sy_sum = 0, su_sum = 0, sv_sum = 0;
+            long long cy_sum = 0, cu_sum = 0, cv_sum = 0;
+            int samples = 0;
+
+            for (int y = ov_t; y <= ov_b; y += 4)
+            {
+                int fy = y - yo;
+                if (fy < 0 || fy >= h)
+                    continue;
+
+                const uint8_t* frow = pano_yuv_row(&frames[k], fy);
+                const uint8_t* crow = rgb + (size_t)y * stride;
+
+                for (int x = ov_l; x <= ov_r; x += 4)
+                {
+                    if (!pano_cover_get(cover, cover_stride, x, y))
+                        continue;
+
+                    int fx = x - xo;
+                    if (fx < 0 || fx >= w)
+                        continue;
+
+                    sy_sum += pano_yuv_y_at(frow, fx);
+                    su_sum += pano_yuv_u_at(frow, fx);
+                    sv_sum += pano_yuv_v_at(frow, fx);
+                    cy_sum += pano_yuv_y_at(crow, x);
+                    cu_sum += pano_yuv_u_at(crow, x);
+                    cv_sum += pano_yuv_v_at(crow, x);
+                    samples++;
+                }
+            }
+
+            if (samples > 16)
+            {
+                int fy_mean = (int)(sy_sum / samples);
+                int fu_mean = (int)(su_sum / samples);
+                int fv_mean = (int)(sv_sum / samples);
+                int my_mean = (int)(cy_sum / samples);
+                int mu_mean = (int)(cu_sum / samples);
+                int mv_mean = (int)(cv_sum / samples);
+
+                if (fy_mean > 0) gy = (my_mean * 256) / fy_mean;
+
+                if (fu_mean > 8 || fu_mean < -8)
+                    if ((fu_mean > 0) == (mu_mean > 0))
+                        gu = (mu_mean * 256) / fu_mean;
+                if (fv_mean > 8 || fv_mean < -8)
+                    if ((fv_mean > 0) == (mv_mean > 0))
+                        gv = (mv_mean * 256) / fv_mean;
+
+                if (gy < P2_GAIN_MIN_Q8) gy = P2_GAIN_MIN_Q8;
+                if (gy > P2_GAIN_MAX_Q8) gy = P2_GAIN_MAX_Q8;
+                if (gu < P2_GAIN_MIN_Q8) gu = P2_GAIN_MIN_Q8;
+                if (gu > P2_GAIN_MAX_Q8) gu = P2_GAIN_MAX_Q8;
+                if (gv < P2_GAIN_MIN_Q8) gv = P2_GAIN_MIN_Q8;
+                if (gv > P2_GAIN_MAX_Q8) gv = P2_GAIN_MAX_Q8;
+            }
+
+            pano_logf("frame %d gain Y=%d U=%d V=%d rows=%d..%d",
+                       k + 1, gy, gu, gv, ov_t, ov_b);
+            pano_log_flush();
+
+            if (seam_mode == P2_SEAM_AUTO)
+            {
+                for (int y = ov_t; y <= ov_b; y++)
+                {
+                    uint32_t sum = 0;
+                    int count2 = 0;
+
+                    int fy = y - yo;
+                    if (fy < 0 || fy >= h)
+                    {
+                        err[y] = 0xFFFF;
+                        continue;
+                    }
+
+                    const uint8_t* frow = pano_yuv_row(&frames[k], fy);
+                    const uint8_t* crow = rgb + (size_t)y * stride;
+
+                    for (int x = ov_l; x <= ov_r; x += 4)
+                    {
+                        if (!pano_cover_get(cover, cover_stride, x, y))
+                            continue;
+
+                        int fx = x - xo;
+                        if (fx < 0 || fx >= w)
+                            continue;
+
+                        int d = pano_yuv_y_at(crow, x) -
+                                pano_yuv_y_at(frow, fx);
+                        if (d < 0) d = -d;
+                        sum += (uint32_t)d;
+                        count2++;
+                    }
+
+                    err[y] = count2 ? (uint16_t)(sum / (uint32_t)count2)
+                                    : 0xFFFF;
+                }
+
+                int seam = pano_choose_seam(err, ov_t, ov_b);
+                pano_fill_seam_alpha(alpha, out_h, ov_t, ov_b,
+                                      P2_SEAM_AUTO, seam);
+                last_seam = seam;
+            }
+            else
+            {
+                pano_fill_seam_alpha(alpha, out_h, ov_t, ov_b,
+                                      P2_SEAM_FULL, 0);
+            }
+        }
+
+        uint8_t lY[256], lU[256], lV[256];
+        const uint8_t* lutY = 0;
+        const uint8_t* lutU = 0;
+        const uint8_t* lutV = 0;
+
+        if (gy != 256 || gu != 256 || gv != 256)
+        {
+            if (gy != 256)
+            {
+                pano_build_gain_lut(lY, gy, 0, 255, 0);
+                lutY = lY;
+            }
+            if (gu != 256)
+            {
+                pano_build_gain_lut(lU, gu, -128, 127, 1);
+                lutU = lU;
+            }
+            if (gv != 256)
+            {
+                pano_build_gain_lut(lV, gv, -128, 127, 1);
+                lutV = lV;
+            }
+        }
+
+        for (int y = yo; y < yo + h && y < out_h; y++)
+        {
+            if ((y & P2_SHUTDOWN_CHECK_MASK) == 0 && pano_shutdown)
+            {
+                r = P2_ERR_CANCELLED;
+                goto done_v;
+            }
+
+            int fy = y - yo;
+            const uint8_t* frow = pano_yuv_row(&frames[k], fy);
+            uint8_t* drow = rgb + (size_t)y * stride;
+            uint8_t* crow = cover + (size_t)y * cover_stride;
+
+            int al = (k == 0) ? P2_ALPHA_SCALE : alpha[y];
+
+            if (al <= 0)
+            {
+                /* Keep the earlier frame where it already covered; fill only
+                 * the fringe this frame adds. */
+                for (int x = xo; x < xo + w; x++)
+                {
+                    if (pano_cover_row_get(crow, x))
+                        continue;
+
+                    int fx = x - xo;
+                    pano_store_y(drow, x,
+                        pano_gain_y(lutY, pano_yuv_y_at(frow, fx)));
+                    if ((x & 3) == 0 || x == xo)
+                    {
+                        pano_store_uv(drow, x,
+                            pano_gain_uv(lutU, pano_yuv_u_at(frow, fx)),
+                            pano_gain_uv(lutV, pano_yuv_v_at(frow, fx)));
+                    }
+                    pano_cover_row_set(crow, x);
+                }
+            }
+            else if (al >= P2_ALPHA_SCALE)
+            {
+                if (!lutY && !lutU && !lutV && ((xo & 3) == 0))
+                {
+                    int groups = w >> 2;
+
+                    if (groups > 0)
+                        pano_copy_groups(frow,
+                                          drow + (size_t)(xo >> 2) * 6,
+                                          groups);
+
+                    int x = groups << 2;
+                    if (x < w)
+                    {
+                        int yv = pano_yuv_y_at(frow, x);
+                        pano_store_y(drow, xo + x, yv);
+                        pano_store_uv(drow, xo + x,
+                                       pano_yuv_u_at(frow, x),
+                                       pano_yuv_v_at(frow, x));
+                        for (x++; x < w; x++)
+                        {
+                            yv = pano_yuv_y_at(frow, x);
+                            pano_store_y(drow, xo + x, yv);
+                        }
+                    }
+                }
+                else
+                {
+                    /* Gain and/or an x offset that is not group aligned.
+                     * Write the unaligned head byte-wise, then whole groups
+                     * with 16-bit stores (the canvas is uncached), then the
+                     * short tail. */
+                    int x = 0;
+
+                    while (x < w && ((xo + x) & 3))
+                    {
+                        int dx = xo + x;
+                        int yv = pano_gain_y(lutY,
+                                              pano_yuv_y_at(frow, x));
+                        pano_store_y(drow, dx, yv);
+
+                        if (x == 0)
+                        {
+                            pano_store_uv(drow, dx,
+                                pano_gain_uv(lutU, pano_yuv_u_at(frow, x)),
+                                pano_gain_uv(lutV, pano_yuv_v_at(frow, x)));
+                        }
+                        x++;
+                    }
+
+                    for (; x + 3 < w; x += 4)
+                    {
+                        int y0 = pano_gain_y(lutY, pano_yuv_y_at(frow, x));
+                        int y1 = pano_gain_y(lutY, pano_yuv_y_at(frow, x + 1));
+                        int y2 = pano_gain_y(lutY, pano_yuv_y_at(frow, x + 2));
+                        int y3 = pano_gain_y(lutY, pano_yuv_y_at(frow, x + 3));
+                        int u = pano_gain_uv(lutU, pano_yuv_u_at(frow, x));
+                        int v = pano_gain_uv(lutV, pano_yuv_v_at(frow, x));
+
+                        pano_store_group(drow, xo + x, y0, y1, y2, y3, u, v);
+                    }
+
+                    if (x < w)
+                    {
+                        int dx = xo + x;
+                        int yv = pano_gain_y(lutY,
+                                              pano_yuv_y_at(frow, x));
+                        pano_store_y(drow, dx, yv);
+                        pano_store_uv(drow, dx,
+                            pano_gain_uv(lutU, pano_yuv_u_at(frow, x)),
+                            pano_gain_uv(lutV, pano_yuv_v_at(frow, x)));
+                        for (x++; x < w; x++)
+                        {
+                            yv = pano_gain_y(lutY,
+                                              pano_yuv_y_at(frow, x));
+                            pano_store_y(drow, xo + x, yv);
+                        }
+                    }
+                }
+
+                pano_cover_row_set_range(crow, xo, xo + w - 1);
+            }
+            else
+            {
+                int inv = P2_ALPHA_SCALE - al;
+
+                for (int x = 0; x < w; x++)
+                {
+                    int dx = xo + x;
+                    int sy = pano_gain_y(lutY, pano_yuv_y_at(frow, x));
+
+                    if (!pano_cover_row_get(crow, dx))
+                    {
+                        pano_store_y(drow, dx, sy);
+                        if ((dx & 3) == 0 || x == 0)
+                        {
+                            pano_store_uv(drow, dx,
+                                pano_gain_uv(lutU,
+                                             pano_yuv_u_at(frow, x)),
+                                pano_gain_uv(lutV,
+                                             pano_yuv_v_at(frow, x)));
+                        }
+                        pano_cover_row_set(crow, dx);
+                    }
+                    else
+                    {
+                        uint8_t* dp = drow + (size_t)(dx >> 2) * 6;
+                        int yi = pano_yuv_y_index(dx);
+
+                        dp[yi] = (uint8_t)((dp[yi] * inv + sy * al +
+                                            P2_ALPHA_ROUND) >>
+                                            P2_ALPHA_SHIFT);
+
+                        if ((dx & 3) == 0 || x == 0)
+                        {
+                            int su = pano_gain_uv(lutU,
+                                                  pano_yuv_u_at(frow, x));
+                            int sv = pano_gain_uv(lutV,
+                                                  pano_yuv_v_at(frow, x));
+                            int cu = (int8_t)dp[0];
+                            int cv = (int8_t)dp[2];
+                            int nu = (cu * inv + su * al +
+                                      P2_ALPHA_ROUND) >> P2_ALPHA_SHIFT;
+                            int nv = (cv * inv + sv * al +
+                                      P2_ALPHA_ROUND) >> P2_ALPHA_SHIFT;
+
+                            if (nu < -128) nu = -128;
+                            if (nu > 127) nu = 127;
+                            if (nv < -128) nv = -128;
+                            if (nv > 127) nv = 127;
+                            dp[0] = (uint8_t)(int8_t)nu;
+                            dp[2] = (uint8_t)(int8_t)nv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Pad to the 4-column width the hardware encoder reads. */
+    int w4 = (out_w + 3) & ~3;
+    if (w4 != out_w)
+    {
+        int last = out_w - 1;
+        int li = pano_yuv_y_index(last);
+
+        for (int y = 0; y < out_h; y++)
+        {
+            uint8_t* row = rgb + (size_t)y * stride;
+            uint8_t* g = row + (size_t)(last >> 2) * 6;
+            int yv = g[li];
+
+            for (int x = out_w; x < w4; x++)
+                g[pano_yuv_y_index(x)] = (uint8_t)yv;
+        }
+    }
+
+    uint32_t comp_ms = get_ms_clock_value() - tc0;
+
+    if (crop_mode == P2_CROP_AUTO)
+        pano_logf("vertical: crop not applied");
+
+    pano_logf("phases plan=%dms compose=%dms crop=skipped",
+              (int)plan_ms, (int)comp_ms);
+    pano_log_flush();
+
+    r = 0;
+
+done_v:
+    clean_d_cache();
+    free(err);
+    free(alpha);
+    tmp_free(cover);
+
+    if (r)
+    {
+        pano_rgb_free(rgb);
+        return r;
+    }
+
+    out->rgb = rgb;
+    out->w = out_w;
+    out->h = out_h;
+    out->stride = stride;
+    out->fmt = P2_FMT_YUV12;
+    out->top = 0;
+
+    geom->model = P2_MODEL_TRANSLATION;
+    geom->frames = count;
+    geom->dx = X[count - 1];
+    geom->dy = Y[count - 1];
+    geom->theta_mdeg = 0;
+    geom->seam_x = last_seam;
+    geom->match_pct = (min_match == 100) ? 0 : min_match;
+    geom->vertical = 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /* public                                                                    */
 /* ------------------------------------------------------------------------- */
 
 int pano_stitch(const pano_image_t* frames, int count,
                  int model, int overlap_percent, int refine,
                  int focal_mm, int sensor_um, int seam_mode, int crop_mode,
-                 pano_image_t* out, pano_geom_t* geom)
+                 int vertical, pano_image_t* out, pano_geom_t* geom)
 {
     if (!frames || !out || !geom || count < P2_MIN_FRAMES ||
         count > P2_MAX_FRAMES)
@@ -344,6 +936,10 @@ int pano_stitch(const pano_image_t* frames, int count,
     if (overlap_percent < 5) overlap_percent = 5;
     if (overlap_percent > 95) overlap_percent = 95;
 
+    if (vertical)
+        return pano_stitch_vertical(frames, count, overlap_percent, refine,
+                                     seam_mode, crop_mode, out, geom);
+
     pano_pair_t pair[P2_MAX_FRAMES];
     int X[P2_MAX_FRAMES];
     int Y[P2_MAX_FRAMES];
@@ -360,7 +956,7 @@ int pano_stitch(const pano_image_t* frames, int count,
                              focal_mm, sensor_um,
                              model == P2_MODEL_TRANSLATION
                                  ? pano_plane : P2_PLANE_FOREGROUND,
-                             pair, &min_match);
+                             0, pair, &min_match);
     uint32_t plan_ms = get_ms_clock_value() - tp0;
     pano_log_flush();
     if (r)
@@ -1272,6 +1868,7 @@ done:
                      : 0;
     geom->seam_x = last_seam;
     geom->match_pct = (min_match == 100) ? 0 : min_match;
+    geom->vertical = 0;
     return 0;
 }
 

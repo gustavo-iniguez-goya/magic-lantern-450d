@@ -56,6 +56,21 @@ int pano_frame_count(void)
     return P2_MIN_FRAMES + idx;
 }
 
+/* A vertical pan stacks frames along Y: Up to Down and Down to Up. */
+int pano_direction_vertical(void)
+{
+    return pano_direction == P2_DIR_UP_DOWN ||
+           pano_direction == P2_DIR_DOWN_UP;
+}
+
+/* Down to Up is the only vertical direction whose capture order is the
+ * reverse of the top-to-bottom composite order. */
+int pano_direction_reversed(void)
+{
+    return pano_direction == P2_DIR_RL ||
+           pano_direction == P2_DIR_DOWN_UP;
+}
+
 int pano_exif_focal_mm;
 int pano_exif_sensor_um;
 int pano_exif_orientation;
@@ -676,7 +691,8 @@ int pano_scan_last(int want,
     }
 
     /* list[0] is the newest.  The output arrays are oldest first so a
-     * left-to-right pan is composited in capture order. */
+     * left-to-right or top-to-bottom pan is composited in capture order;
+     * pano_run() reverses the arrays for the other two directions. */
     for (int i = 0; i < want; i++)
     {
         const pano_candidate_t* c = &list[i];

@@ -128,6 +128,9 @@ extern const int pano_overlap_values[];
 
 #define P2_DIR_LR                   0
 #define P2_DIR_RL                   1
+#define P2_DIR_UP_DOWN              2
+#define P2_DIR_DOWN_UP              3
+#define P2_DIR_COUNT                4
 
 #define P2_MODEL_TRANSLATION        0
 #define P2_MODEL_CYLINDRICAL        1
@@ -173,8 +176,9 @@ typedef struct
     int dx;
     int dy;
     int theta_mdeg;
-    int seam_x;
+    int seam_x;     /* seam column; seam row for a vertical pan */
     int match_pct;
+    int vertical;   /* 1 when the main axis is Y */
 } pano_geom_t;
 
 /* One frame's EXIF metadata, collected before decoding.  The scan order is
@@ -219,6 +223,8 @@ extern volatile int pano_warn_level;
 /* pano_config.c */
 int pano_overlap_percent(void);
 int pano_frame_count(void);
+int pano_direction_vertical(void);
+int pano_direction_reversed(void);
 int pano_effective_focal_mm(void);
 int pano_effective_sensor_um(void);
 int pano_collect_exif_meta(char paths[P2_MAX_FRAMES][P2_MAX_PATH],
@@ -251,7 +257,7 @@ int pano_decoder_is_rom(void);
 int pano_stitch(const pano_image_t* frames, int count,
                  int model, int overlap_percent, int refine,
                  int focal_mm, int sensor_um, int seam_mode, int crop_mode,
-                 pano_image_t* out, pano_geom_t* geom);
+                 int vertical, pano_image_t* out, pano_geom_t* geom);
 int pano_write_jpeg(const char* path, pano_image_t* img);
 int pano_write_bmp(const char* path, const pano_image_t* img);
 

@@ -11,7 +11,15 @@ static MENU_UPDATE_FUNC(pano_overlap_display)
 
 static MENU_UPDATE_FUNC(pano_direction_display)
 {
-    MENU_SET_VALUE("%s", pano_direction == P2_DIR_RL ? "R to L" : "L to R");
+    static const char* names[P2_DIR_COUNT] = {
+        "L to R", "R to L", "Up to Down", "Down to Up"
+    };
+
+    int v = pano_direction;
+    if (v < 0 || v >= P2_DIR_COUNT)
+        v = P2_DIR_LR;
+
+    MENU_SET_VALUE("%s", names[v]);
 }
 
 static MENU_UPDATE_FUNC(pano_model_display)
@@ -107,6 +115,10 @@ static MENU_UPDATE_FUNC(pano_status_display)
         MENU_SET_WARNING(MENU_WARN_INFO, "Working; do not open the menu.");
     else if (lv)
         MENU_SET_WARNING(MENU_WARN_INFO, "Exit LiveView before stitching.");
+    else if (pano_direction_vertical() &&
+             pano_model == P2_MODEL_CYLINDRICAL)
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Vertical pan uses the Translation model.");
     else if (pano_model == P2_MODEL_CYLINDRICAL &&
              pano_effective_focal_mm() <= 0)
         MENU_SET_WARNING(MENU_WARN_ADVICE,
@@ -143,7 +155,7 @@ static struct menu_entry pano_menu[] = {
                 .choices = CHOICES("2", "3", "4", "5", "6"),
                 .update = pano_frames_display,
                 .help = "Number of newest JPEGs to merge.",
-                .help2 = "Horizontal pan only. 1/2 for 2-4; 5-6 use 1/4.",
+                .help2 = "2-6 frames; 1/2 for 2-4, 5-6 use 1/4.",
             },
             {
                 .name = "Overlap",
@@ -156,11 +168,12 @@ static struct menu_entry pano_menu[] = {
             {
                 .name = "Direction",
                 .priv = &pano_direction,
-                .max = 1,
-                .choices = CHOICES("L to R", "R to L"),
+                .max = P2_DIR_COUNT - 1,
+                .choices = CHOICES("L to R", "R to L",
+                                   "Up to Down", "Down to Up"),
                 .update = pano_direction_display,
-                .help = "Pan direction between the two shots.",
-                .help2 = "Older frame left (L to R) or newer left (R to L).",
+                .help = "Pan direction between the shots.",
+                .help2 = "Older frame left/right/top/bottom of the pan.",
             },
             {
                 .name = "Model",
@@ -169,7 +182,7 @@ static struct menu_entry pano_menu[] = {
                 .choices = CHOICES("Translation", "Cylindrical"),
                 .update = pano_model_display,
                 .help = "Translation is the original shift-and-feather merge.",
-                .help2 = "Cylindrical needs focal and a level tripod.",
+                .help2 = "Horizontal only; needs focal and a level tripod.",
             },
             {
                 .name = "Seam",
@@ -178,7 +191,7 @@ static struct menu_entry pano_menu[] = {
                 .choices = CHOICES("Full", "Auto"),
                 .update = pano_seam_display,
                 .help = "Feather the whole overlap or choose a narrow seam.",
-                .help2 = "Auto finds the lowest-mismatch column; Full blends all.",
+                .help2 = "Auto finds the lowest-mismatch column/row; Full blends.",
             },
             {
                 .name = "Crop",
@@ -186,8 +199,8 @@ static struct menu_entry pano_menu[] = {
                 .max = P2_CROP_COUNT - 1,
                 .choices = CHOICES("OFF", "Auto"),
                 .update = pano_crop_display,
-                .help = "Crop uncovered top/bottom rows.",
-                .help2 = "Auto trims uncovered rows; Off keeps full height.",
+                .help = "Crop uncovered edges.",
+                .help2 = "Auto trims uncovered edges; Off keeps them.",
             },
             {
                 .name = "Focal",
@@ -220,8 +233,8 @@ static struct menu_entry pano_menu[] = {
                 .max = P2_PLANE_COUNT - 1,
                 .choices = CHOICES("Background", "Foreground"),
                 .update = pano_plane_display,
-                .help = "Depth kept sharp when the camera moved sideways.",
-                .help2 = "Translation only: far scene vs near objects.",
+                .help = "Depth kept sharp when the camera moved, not rotated.",
+                .help2 = "Translation only: far scene behind near objects.",
             },
             {
                 .name = "Decoder",

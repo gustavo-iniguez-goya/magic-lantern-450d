@@ -17,7 +17,7 @@ typedef struct
 
 int pano_align_plan(const pano_image_t* frames, int count,
                     int model, int overlap_percent, int refine,
-                    int focal_mm, int sensor_um, int plane,
+                    int focal_mm, int sensor_um, int plane, int vertical,
                     pano_pair_t* pair, int* min_match);
 
 #endif
