@@ -5,6 +5,8 @@ on:
     paths:
       - 'src/*.c'
       - 'src/*.h'
+      - 'modules/*/*.c'
+      - 'modules/*/*.h'
       - 'platform/450D.110/*.c'
       - 'platform/450D.110/*.h'
       - '.github/workflows/*.yml'
