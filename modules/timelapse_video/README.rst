@@ -42,6 +42,11 @@ back to TIMELAPSES at the card root, then to the stills folder.  If DCIM exists
 but DCIM/TIMELAPSES cannot be created, the module uses the stills folder and
 does not create a second root-level TIMELAPSES.
 
+"Split size" caps each AVI.  The default 4000 MB is the card limit; 0 means
+no split and also stops at 4 GB.  Parts above 2 GB can be copied off and
+converted on a PC, but the camera's player cannot seek/play them; use 1-2 GB
+parts if on-camera playback matters.
+
 By default the source JPEGs are kept.  "Delete stills" can remove them after
 an AVI part is finalized, every 100 MB, or immediately after each frame.
 Immediate deletion saves the most space but removes the recovery source before

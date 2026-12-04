@@ -22,10 +22,11 @@ uint32_t tl_video_split_bytes(int split_mb)
     if (split_mb <= 0)
         return 0;
 
-    /* FIO_SeekSkipFile() is int32_t-based on this port.  Even with a larger
-     * user setting, splitting safely before 2 GB is the only reliable choice. */
-    if (split_mb > TL_SAFE_LIMIT_MB)
-        split_mb = TL_SAFE_LIMIT_MB;
+    /* FIO_SeekSkipFile() is int32_t-based on this port, but the AVI writer
+     * never seeks past 2 GB (see tl_video_avi.c), so the split can use the
+     * full 4 GB card limit.  The cap also keeps the 32-bit RIFF sizes valid. */
+    if (split_mb > TL_MAX_SPLIT_MB)
+        split_mb = TL_MAX_SPLIT_MB;
 
     return (uint32_t)split_mb * 1024ul * 1024ul;
 }

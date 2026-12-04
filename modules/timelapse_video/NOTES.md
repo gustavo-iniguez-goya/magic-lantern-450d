@@ -54,7 +54,7 @@ Shoot
                     B:/DCIM/TL_VIDEO
                     B:/ML/VIDEO
                     B:/DCIM/TIMELAPSES
-      Split size:   1900 MB        (0 = no split)
+      Split size:   4000 MB        (0 = no split; 4 GB card limit)
       Delete stills: OFF / After part / Every 100 MB / Immediately
       Log:          OFF / ON
       Status:       idle / waiting / 12/100 / done
@@ -294,37 +294,43 @@ the bytes into the AVI without a read-back. That cuts card traffic by one
 third and removes the wait-for-file logic, but requires reverse-engineering the
 450D still-JPEG path and is much riskier. Not for the first version.
 
-### File-size limit: 2 GB, not 4 GB
+### File-size limit: 4 GB card, 2 GB seek
 
-FAT32 allows a 4 GiB − 1 byte file, but the practical limit here is lower:
+FAT32 allows a 4 GiB − 1 byte file, and the card accepts files up to that
+limit.  Two lower limits still matter:
 
-- **AVI 1.0**: the writer produces a single `movi` list and a normal `idx1`,
-  without OpenDML (`AVIX`/`indx`). AVI 1.0 is effectively limited to ~2 GB in
-  common players.
 - **450D FIO**: `FIO_SeekFile()` takes an `int32_t position` on this port, and
   `FIO_SeekSkipFile()` casts its `int64_t` argument down to `int32_t`. Any seek
   beyond 2 GiB − 1 cannot be represented.
-- **FAT16** (possible on old ≤ 2 GB SD cards) also caps a file at 2 GiB.
-- The module’s `uint32_t` size fields can represent 4 GiB, but they do not
-  override the above.
+- **AVI 1.0**: the writer produces a single `movi` list and a normal `idx1`,
+  without OpenDML (`AVIX`/`indx`).  The 32-bit RIFF/`movi` sizes are valid up
+  to 4 GiB − 1.
+- **FAT16** (possible on old ≤ 2 GB SD cards) caps a file at 2 GiB.
+- On-camera playback (`mjplay`) rejects files above `0x7FFFFFFF` and its seeks
+  are 32-bit too, so parts above 2 GB are for the PC.
 
-So treat **1.9 GB** as the safe split point, not 4 GB.
+The writer therefore never seeks past 2 GiB: `idx1` is written at the current
+position, the final header patch only seeks to 0, and the periodic header
+rewrite (Direct mode) stops above 2 GiB.  The split check includes the index
+bytes, so a 4000 MB limit stays below the 4 GiB card limit.  Parts can
+therefore exceed 2 GB; only playback/seeking inside an individual part is
+limited to 2 GB.
 
 ### Split size
 
-Config integer in MB, default **1900**, range 0–4000:
+Config integer in MB, default **4000**, range 0–4000:
 
 - **> 0**: split. Before appending a frame, if
-  `current_size + frame_size > split_mb * 1MB`, finalize the current AVI and
+  `current_size + frame + index > split_mb * 1MB`, finalize the current AVI and
   open `TL_xxxx_2.AVI`, `_3`, etc.
-- **<= 0**: no split. When the AVI reaches the ~1.9 GB safe limit, finalize and
-  stop, and warn the user.
+- **<= 0**: no split. When the AVI reaches the 4 GB limit, finalize and stop,
+  and warn the user.
 - Menu warnings:
-  - `<= 0`: “No split — output stops at ~1.9 GB.”
-  - `> 1900`: “AVI 1.0 may fail above 2 GB; 1900 MB recommended.”
+  - `<= 0`: “No split — output stops at ~4 GB.”
+  - `> 4000`: “Capped at 4000 MB (card limit).”
 
 Splitting is much simpler and safer than implementing OpenDML AVI 2.0 for this
-camera.
+camera.  Use 1–2 GB parts if the video must also play on the camera.
 
 ## Mode B: After sequence details
 
@@ -408,9 +414,9 @@ Required fixes for stills:
 
 ## Full-res vs smaller images
 
-450D JPEG sizes and approximate frame counts at the 1.9 GB split:
+450D JPEG sizes and approximate frame counts at the 2 GB playback limit:
 
-| Size | Pixels | Approx. JPEG | Frames per 1.9 GB |
+| Size | Pixels | Approx. JPEG | Frames per 2 GB |
 |---|---|---|---|
 | L | 4272 × 2848 | 3–5 MB | ~400–600 |
 | M | 3088 × 2056 | 1.5–2.5 MB | ~800–1200 |
@@ -458,7 +464,7 @@ this module must not depend on it.
 5. **Output dir**: test all five choices; confirm folders are created and the
    fallback works when creation fails.
 6. **Split**: set 10–20 MB for a quick multi-file test; confirm `_2`, `_3`
-   files are valid. Set 0 and confirm the no-split warning and stop at ~1.9 GB.
+   files are valid. Set 0 and confirm the no-split warning and stop at ~4 GB.
 7. **Mode A**: 10 shots, interval 5 s, S Fine. Confirm the AVI is complete at
    stop and the stills are intact.
 8. **Mode A, short interval**: 10 shots, interval 1 s. Check for queue

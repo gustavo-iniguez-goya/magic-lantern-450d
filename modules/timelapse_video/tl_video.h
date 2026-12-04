@@ -22,8 +22,11 @@
 #define TL_COPY_BUF_SIZE        (1024 * 1024)
 #define TL_MAX_QUEUE            64
 #define TL_MAX_DCIM_FOLDERS     16
-#define TL_SAFE_LIMIT_MB        1900
-#define TL_SAFE_LIMIT_BYTES     (TL_SAFE_LIMIT_MB * 1024ul * 1024ul)
+/* FAT32 allows a 4 GiB - 1 file.  4000 MB leaves room for the AVI header
+ * and idx1 while staying below the 32-bit RIFF/movi fields.  The writer
+ * avoids seeking past 2 GiB (FIO_SeekFile is 32-bit); see tl_video_avi.c. */
+#define TL_MAX_SPLIT_MB         4000
+#define TL_MAX_SPLIT_BYTES      (TL_MAX_SPLIT_MB * 1024ul * 1024ul)
 
 #define TL_MODE_AFTER           0
 #define TL_MODE_DIRECT          1

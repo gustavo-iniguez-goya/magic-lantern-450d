@@ -44,8 +44,8 @@ static MENU_UPDATE_FUNC(tl_split_display)
 {
     if (tl_video_split_mb <= 0)
         MENU_SET_VALUE("no split");
-    else if (tl_video_split_mb > TL_SAFE_LIMIT_MB)
-        MENU_SET_VALUE("%d MB (capped)", TL_SAFE_LIMIT_MB);
+    else if (tl_video_split_mb > TL_MAX_SPLIT_MB)
+        MENU_SET_VALUE("%d MB (capped)", TL_MAX_SPLIT_MB);
     else
         MENU_SET_VALUE("%d MB", tl_video_split_mb);
 }
@@ -107,10 +107,10 @@ static MENU_UPDATE_FUNC(tl_status_display)
                          "the AVI may be inconsistent.");
     else if (tl_video_split_mb <= 0)
         MENU_SET_WARNING(MENU_WARN_ADVICE,
-                         "No split - output stops at ~1.9 GB.");
-    else if (tl_video_split_mb > TL_SAFE_LIMIT_MB)
+                         "No split - output stops at ~4 GB.");
+    else if (tl_video_split_mb > TL_MAX_SPLIT_MB)
         MENU_SET_WARNING(MENU_WARN_ADVICE,
-                         "Capped at 1900 MB for AVI 1.0.");
+                         "Capped at 4000 MB (card limit).");
     else if (tl_video_delete_stills == TL_DELETE_IMMEDIATE)
         MENU_SET_WARNING(MENU_WARN_ADVICE,
                          "Delete immediately: JPEGs are removed before the AVI is finalized.");
@@ -337,7 +337,7 @@ static struct menu_entry tl_video_menu[] = {
                 .unit = UNIT_DEC,
                 .update = tl_split_display,
                 .help = "Split into TL_xxxx_2.AVI, _3 ... at this size.",
-                .help2 = "0 = no split. Values above 1900 MB are capped.",
+                .help2 = "0 = no split. Up to 4000 MB (card limit).",
             },
             {
                 .name = "Delete stills",

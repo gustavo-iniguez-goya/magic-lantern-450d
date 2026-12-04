@@ -8,7 +8,7 @@
 CONFIG_INT("tl.video.enabled", tl_video_enabled, 0);
 CONFIG_INT("tl.video.mode", tl_video_mode, TL_MODE_AFTER);
 CONFIG_INT("tl.video.output_dir", tl_video_output_dir, 0);   /* same as stills */
-CONFIG_INT("tl.video.split_mb", tl_video_split_mb, TL_SAFE_LIMIT_MB);
+CONFIG_INT("tl.video.split_mb", tl_video_split_mb, TL_MAX_SPLIT_MB);
 CONFIG_INT("tl.video.fps", tl_video_fps_index, 0);           /* index, see tl_video_get_fps */
 CONFIG_INT("tl.video.delete_stills", tl_video_delete_stills, TL_DELETE_OFF);
 CONFIG_INT("tl.video.log", tl_video_log_enabled, 0);

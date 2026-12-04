@@ -109,6 +109,9 @@ struct tl_avi
     uint32_t width;
     uint32_t height;
     int fps;
+    /* Set when a frame write failed midway; the file position is then past
+     * file_size and idx1 must not be written. */
+    int partial;
 };
 
 /* Byte-safe little-endian store.  Never use a 32-bit pointer store for AVI
@@ -159,7 +162,11 @@ static int tl_avi_set_info(tl_avi_t* avi,
     return 1;
 }
 
-static int tl_avi_write_header(tl_avi_t* avi, int with_index)
+/* Patch the 4 KB AVI header at offset 0.  return_to_end asks to resume
+ * appending at file_size: that seek is 32-bit, so it is only possible below
+ * 2 GiB.  The final patch (return_to_end = 0) needs no seek back, which is
+ * what makes parts above 2 GiB work on this port (PITFALLS 7.4). */
+static int tl_avi_write_header(tl_avi_t* avi, int with_index, int return_to_end)
 {
     if (!avi || !avi->fd || !avi->header || !avi->aviheader ||
         !avi->avistreamheader || !avi->avistreamformat)
@@ -208,8 +215,15 @@ static int tl_avi_write_header(tl_avi_t* avi, int with_index)
 
     int ok = FIO_WriteFile(avi->fd, avi->header, TL_HEADER_BYTES) == TL_HEADER_BYTES;
 
-    if (ok && FIO_SeekSkipFile(avi->fd, avi->file_size, SEEK_SET) < 0)
-        ok = 0;
+    if (ok && return_to_end)
+    {
+        /* FIO_SeekFile() takes int32_t; file_size above 2 GiB cannot be
+         * passed.  Callers only ask for this below that limit. */
+        if (avi->file_size > 0x7FFFFFFFu)
+            ok = 0;
+        else if (FIO_SeekSkipFile(avi->fd, avi->file_size, SEEK_SET) < 0)
+            ok = 0;
+    }
 
     return ok;
 }
@@ -352,7 +366,7 @@ tl_avi_t* tl_avi_create(const char* path, int fps)
     tl_avi_set_info(avi, "Magic Lantern tl_video",
                     "Timelapse stills to MJPEG AVI", "");
 
-    if (!tl_avi_write_header(avi, 0))
+    if (!tl_avi_write_header(avi, 0, 1))
     {
         TL_TRACE("cannot write initial header");
         FIO_CloseFile(avi->fd);
@@ -486,6 +500,7 @@ int tl_avi_append_jpeg(tl_avi_t* avi, const char* path,
 
     if (FIO_WriteFile(avi->fd, chunk, 8) != 8)
     {
+        avi->partial = 1;
         FIO_CloseFile(in);
         return TL_APPEND_ERROR;
     }
@@ -538,6 +553,7 @@ int tl_avi_append_jpeg(tl_avi_t* avi, const char* path,
         {
             if (FIO_WriteFile(avi->fd, tl_copy_buf, n) != n)
             {
+                avi->partial = 1;
                 FIO_CloseFile(in);
                 return TL_APPEND_ERROR;
             }
@@ -551,6 +567,7 @@ int tl_avi_append_jpeg(tl_avi_t* avi, const char* path,
             memset(tl_copy_buf, 0, pad);
             if (FIO_WriteFile(avi->fd, tl_copy_buf, pad) != (int)pad)
             {
+                avi->partial = 1;
                 FIO_CloseFile(in);
                 return TL_APPEND_ERROR;
             }
@@ -564,7 +581,10 @@ int tl_avi_append_jpeg(tl_avi_t* avi, const char* path,
     {
         unsigned char zero = 0;
         if (FIO_WriteFile(avi->fd, &zero, 1) != 1)
+        {
+            avi->partial = 1;
             return TL_APPEND_ERROR;
+        }
     }
 
     uint32_t chunk_bytes = 8 + jpeg_size + (jpeg_size & 1);
@@ -585,9 +605,12 @@ int tl_avi_append_jpeg(tl_avi_t* avi, const char* path,
         TL_TRACE("short read in %s (padded to %d)", path, jpeg_size);
 
     /* Rewrite the header periodically in Direct mode so a power loss leaves
-     * a partially playable AVI instead of a 4 KB placeholder. */
-    if (direct && (avi->frames % 10) == 0 && tl_wait_menu_closed())
-        tl_avi_write_header(avi, 0);
+     * a partially playable AVI instead of a 4 KB placeholder.  The seek back
+     * to file_size is 32-bit, so stop doing this once the part passes 2 GiB;
+     * the final patch in tl_avi_finish() needs no seek back. */
+    if (direct && (avi->frames % 10) == 0 && tl_wait_menu_closed() &&
+        avi->file_size <= 0x7FFFFFFFu)
+        tl_avi_write_header(avi, 0, 1);
 
     return TL_APPEND_OK;
 }
@@ -607,9 +630,14 @@ int tl_avi_finish(tl_avi_t* avi)
     if (avi->frames > 0 && !avi->index)
         ok = 0;
 
-    if (FIO_SeekSkipFile(avi->fd, avi->file_size, SEEK_SET) < 0)
+    /* A failed write leaves the position past file_size; do not append an
+     * index that claims data which is not there (mj_rec does the same). */
+    if (avi->partial)
         ok = 0;
 
+    /* Write idx1 at the current position.  Do not seek to file_size: the
+     * 32-bit FIO seek cannot reach it above 2 GiB, and the last append left
+     * the position exactly there. */
     if (ok)
     {
         unsigned char hdr[8];
@@ -627,14 +655,15 @@ int tl_avi_finish(tl_avi_t* avi)
         }
     }
 
-    if (ok && !tl_avi_write_header(avi, 1))
+    if (ok && !tl_avi_write_header(avi, 1, 0))
         ok = 0;
 
     if (!ok)
     {
         TL_TRACE("finalize failed for %s (frames=%d)", avi->path, avi->frames);
-        /* Try to leave a header without index claims. */
-        tl_avi_write_header(avi, 0);
+        /* Try to leave a header without index claims.  No seek back: the
+         * file is closed next and may be above 2 GiB. */
+        tl_avi_write_header(avi, 0, 0);
     }
 
     FIO_CloseFile(avi->fd);
@@ -652,8 +681,8 @@ uint32_t tl_avi_frames(const tl_avi_t* avi)
 
 void tl_avi_flush_header(tl_avi_t* avi)
 {
-    if (avi)
-        tl_avi_write_header(avi, 0);
+    if (avi && avi->file_size <= 0x7FFFFFFFu)
+        tl_avi_write_header(avi, 0, 1);
 }
 
 const char* tl_avi_path(const tl_avi_t* avi)

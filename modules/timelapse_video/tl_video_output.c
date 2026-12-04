@@ -254,7 +254,7 @@ int tl_output_append(tl_output_t* out, tl_avi_t** pavi,
         return TL_APPEND_ERROR;
 
     uint32_t split = tl_video_split_bytes(out->job->split_mb);
-    uint32_t limit = split ? split : TL_SAFE_LIMIT_BYTES;
+    uint32_t limit = split ? split : TL_MAX_SPLIT_BYTES;
 
     if (tl_avi_frames(avi) > 0)
     {
@@ -290,7 +290,7 @@ int tl_output_append(tl_output_t* out, tl_avi_t** pavi,
 
             if (!split)
             {
-                tl_set_status("stopped at 1.9 GB (no split)");
+                tl_set_status("stopped at 4 GB (no split)");
                 return TL_APPEND_LIMIT;
             }
 
