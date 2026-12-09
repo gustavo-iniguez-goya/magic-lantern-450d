@@ -257,6 +257,10 @@ Tungsten, Fluor., Flash and Custom.  The ROM1 preset table and the valid mode
 set are documented in
 `../../platform/450D.110/docs/investigations/white-balance/README.md`.
 * `Apply to last JPEG` - processes the newest JPG in `DCIM/NNNNCANON`.
+  It scans every Canon still folder, then picks the highest-numbered folder
+  that contains a JPEG and the highest file number inside it.  Folder numbers
+  are compared, not raw file numbers, because Canon can reset file numbering
+  when it starts a new folder.  `DCIM/PSTYLE` is never scanned.
   The output name is `DCIM/PSTYLE/NAME_CODE.JPG` (for example
   `DCIM/PSTYLE/IMG_1234_GOLD.JPG`).
 * `Status` - last result.

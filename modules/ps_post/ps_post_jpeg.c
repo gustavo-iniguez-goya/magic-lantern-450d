@@ -969,6 +969,11 @@ decode_done:
 /* newest JPEG scan                                                          */
 /* ------------------------------------------------------------------------- */
 
+/* Highest number of Canon folders collected before the tree scan.  The
+ * oldest entries are dropped if a card has more, so the newest folders are
+ * always considered. */
+#define PS_SCAN_MAX_FOLDERS 64
+
 /* Canon still folders are exactly three digits followed by CANON, e.g.
  * 100CANON.  DCIM/PSTYLE is deliberately not included. */
 static int ps_is_canon_dir_name(const char *name)
@@ -1005,6 +1010,38 @@ static int ps_is_canon_dir(const char *dir)
     const char *base = strrchr(dir, '/');
     base = base ? base + 1 : dir;
     return ps_is_canon_dir_name(base);
+}
+
+/* "100CANON" -> 100, or -1 if the name is not a Canon still folder. */
+static int ps_canon_dir_number(const char *name)
+{
+    if (!ps_is_canon_dir_name(name))
+        return -1;
+
+    return (name[0] - '0') * 100 + (name[1] - '0') * 10 + (name[2] - '0');
+}
+
+/* Some Canon/VxWorks builds accept a directory path only with a trailing
+ * slash.  Try the path as given, then the other form. */
+static struct fio_dirent *ps_find_first(const char *dir, struct fio_file *file)
+{
+    if (!dir || !dir[0] || !file)
+        return 0;
+
+    struct fio_dirent *dirent = FIO_FindFirstEx(dir, file);
+    if (!IS_ERROR(dirent) && dirent)
+        return dirent;
+
+    int len = (int)strlen(dir);
+    if (len <= 0 || dir[len - 1] == '/')
+        return dirent;
+
+    char alt[64];
+    int n = snprintf(alt, sizeof(alt), "%s/", dir);
+    if (n <= 0 || n >= (int)sizeof(alt))
+        return dirent;
+
+    return FIO_FindFirstEx(alt, file);
 }
 
 static int ps_parse_jpg_name(const char *name, int *fn)
@@ -1058,7 +1095,7 @@ static int ps_scan_dir(const char *dir, char *path, int path_len, int *best_fn)
     best_name[0] = 0;
 
     struct fio_file file;
-    struct fio_dirent *dirent = FIO_FindFirstEx(scan, &file);
+    struct fio_dirent *dirent = ps_find_first(scan, &file);
     if (IS_ERROR(dirent) || !dirent)
         return 0;
 
@@ -1103,11 +1140,113 @@ int ps_scan_newest_jpeg(char *path, int path_len)
 
     path[0] = 0;
 
-    const char *dir = get_dcim_dir();
     struct card_info *card = get_shooting_card();
+    const char *drive = (card && card->drive_letter && card->drive_letter[0])
+                      ? card->drive_letter : "B";
 
-    /* Fast path: the expected last-shot name, but only inside a real Canon
-     * folder.  A stale get_dcim_dir() or DCIM/PSTYLE must not be used. */
+    char dcim[16];
+    int dr = snprintf(dcim, sizeof(dcim), "%s:/DCIM", drive);
+    if (dr <= 0 || dr >= (int)sizeof(dcim))
+        return 0;
+
+    /* Pass 1: collect the Canon folder names and close the DCIM handle.
+     * Some 450D FIO builds share directory-iteration state, so opening a
+     * subfolder while the parent listing is still open can skip entries. */
+    char names[PS_SCAN_MAX_FOLDERS][9];
+    int nnames = 0;
+    int capped = 0;
+
+    struct fio_file file;
+    struct fio_dirent *dirent = ps_find_first(dcim, &file);
+    if (!IS_ERROR(dirent) && dirent)
+    {
+        do
+        {
+            file.name[sizeof(file.name) - 1] = 0;
+            if (file.name[0] == 0 || file.name[0] == '.')
+                continue;
+
+            /* Accept NNNNCANON even when this FAT build reports directory
+             * entries without ATTR_DIRECTORY (mode 0x22); the name is
+             * unambiguous. */
+            if (ps_canon_dir_number(file.name) < 0)
+                continue;
+
+            if (nnames < PS_SCAN_MAX_FOLDERS)
+            {
+                snprintf(names[nnames], sizeof(names[nnames]), "%s",
+                         file.name);
+                nnames++;
+                continue;
+            }
+
+            /* Keep the highest-numbered folders on overflow. */
+            capped = 1;
+
+            int low = 0;
+            for (int i = 1; i < nnames; i++)
+                if (ps_canon_dir_number(names[i]) <
+                    ps_canon_dir_number(names[low]))
+                    low = i;
+
+            if (ps_canon_dir_number(file.name) >
+                ps_canon_dir_number(names[low]))
+                snprintf(names[low], sizeof(names[low]), "%s", file.name);
+        }
+        while (FIO_FindNextEx(dirent, &file) == 0);
+
+        FIO_FindClose(dirent);
+    }
+
+    /* Pass 2: scan each folder.  Prefer the highest-numbered folder that
+     * contains a JPEG; Canon can reset file numbers when it starts a new
+     * folder, so file numbers must not be compared across folders. */
+    int best_folder = -1;
+    int best_fn = -1;
+    char best_path[128];
+    best_path[0] = 0;
+
+    for (int i = 0; i < nnames; i++)
+    {
+        int fnum = ps_canon_dir_number(names[i]);
+
+        char sub[128];
+        int r = snprintf(sub, sizeof(sub), "%s/%s", dcim, names[i]);
+        if (r <= 0 || r >= (int)sizeof(sub))
+            continue;
+
+        char cand[128];
+        int cfn = 0;
+        if (!ps_scan_dir(sub, cand, sizeof(cand), &cfn))
+            continue;
+
+        if (fnum > best_folder || (fnum == best_folder && cfn > best_fn))
+        {
+            best_folder = fnum;
+            best_fn = cfn;
+            snprintf(best_path, sizeof(best_path), "%s", cand);
+        }
+    }
+
+    if (best_folder >= 0)
+    {
+        snprintf(path, path_len, "%s", best_path);
+        ps_log("scan pick %s%s", path, capped ? " (folder list capped)" : "");
+        return 1;
+    }
+
+    /* Fallback: the current folder.  This port's get_dcim_dir() can be
+     * stale, so it is only used when the tree scan found nothing. */
+    const char *dir = get_dcim_dir();
+
+    int fn = 0;
+    if (dir && ps_scan_dir(dir, path, path_len, &fn))
+    {
+        ps_log("scan pick current %s", path);
+        return 1;
+    }
+
+    /* Last resort: the camera's expected last-shot name. */
     if (dir && ps_is_canon_dir(dir) && card)
     {
         const char *prefix = get_file_prefix();
@@ -1119,70 +1258,15 @@ int ps_scan_newest_jpeg(char *path, int path_len)
             {
                 uint32_t size = 0;
                 if (FIO_GetFileSize(path, &size) == 0 && size > 0)
+                {
+                    ps_log("scan pick expected %s", path);
                     return 1;
+                }
             }
         }
     }
-
-    /* The current folder can be stale.  Scan DCIM and accept only
-     * NNNNCANON directories; PSTYLE is excluded by the name check. */
-    const char *drive = (card && card->drive_letter && card->drive_letter[0])
-                      ? card->drive_letter : "B";
-    char dcim[16];
-    int dr = snprintf(dcim, sizeof(dcim), "%s:/DCIM", drive);
-    if (dr <= 0 || dr >= (int)sizeof(dcim))
-    {
-        path[0] = 0;
-        return 0;
-    }
-
-    int best = -1;
-    char best_path[128];
-    best_path[0] = 0;
-
-    struct fio_file file;
-    struct fio_dirent *dirent = FIO_FindFirstEx(dcim, &file);
-    if (!IS_ERROR(dirent) && dirent)
-    {
-        do
-        {
-            file.name[sizeof(file.name) - 1] = 0;
-            if (file.name[0] == 0 || file.name[0] == '.')
-                continue;
-            if (!(file.mode & ATTR_DIRECTORY))
-                continue;
-            if (!ps_is_canon_dir_name(file.name))
-                continue;
-
-            char sub[128];
-            int r = snprintf(sub, sizeof(sub), "%s/%s", dcim, file.name);
-            if (r <= 0 || r >= (int)sizeof(sub))
-                continue;
-
-            char cand[128];
-            int cfn = 0;
-            if (ps_scan_dir(sub, cand, sizeof(cand), &cfn) && cfn > best)
-            {
-                best = cfn;
-                snprintf(best_path, sizeof(best_path), "%s", cand);
-            }
-        }
-        while (FIO_FindNextEx(dirent, &file) == 0);
-
-        FIO_FindClose(dirent);
-    }
-
-    if (best >= 0)
-    {
-        snprintf(path, path_len, "%s", best_path);
-        return 1;
-    }
-
-    /* Last resort: the current folder, if it is a Canon folder. */
-    int fn = 0;
-    if (dir && ps_scan_dir(dir, path, path_len, &fn))
-        return 1;
 
     path[0] = 0;
+    ps_log("scan none in %s", dcim);
     return 0;
 }

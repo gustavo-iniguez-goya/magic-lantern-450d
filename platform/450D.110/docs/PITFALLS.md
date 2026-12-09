@@ -2262,10 +2262,41 @@ fields are word aligned by construction.
 - the 450D's `FIO_SeekFile()` takes an `int32_t`, and `FIO_SeekSkipFile()`
   casts `int64_t` down to `int32_t`, so seeks beyond 2 GiB - 1 are impossible.
 
-**Rule:** split at ~1.9 GB. Do not try to write a single >2 GB AVI without
-OpenDML support.  `mj_rec` does not implement the automatic split yet; a long
-recording must be stopped before ~1.9 GB.  At 24 fps that is about 7 minutes at
-Canon quality, ~14 minutes at q=50 and ~30 minutes at q=17 (17.1).
+**Rule:** split at ~1.9 GB unless the writer can avoid seeking past 2 GiB.
+`mj_rec` and `tl_video` now do: `idx1` is written at the current position, the
+final header patch only seeks to 0, and periodic header rewrites stop above
+2 GiB.  `mj_rec` auto-splits via menu **File size cap** (1, 2, 3 or 4 GB,
+decimal bytes; default 2 GB): when the next buffer would make the final AVI
+(data plus `idx1`) exceed the cap, the current file is closed and the next
+`MJxxxxxx.AVI` is created without stopping the recording.
+
+`tl_video` uses the same close sequence and menu **Split size** 0-4000 MB
+(default 4000).  Its split check includes the index bytes, so a 4000 MB limit
+stays below the FAT32 limit.  In Direct mode the periodic header rewrite is
+skipped once the part passes 2 GiB; the final patch still runs.  A frame write
+that fails midway sets a `partial` flag and `idx1` is skipped (the header
+describes only the committed frames).
+
+The 4 GB options leave a safe margin below the FAT32 limit so the index fits.
+Use 1-2 GB for parts that must also play on the camera; 3-4 GB are PC-only
+because `mjplay` rejects files above `0x7FFFFFFF`.  At 24 fps 1.9 GB is about
+7 minutes at Canon quality, ~14 minutes at q=50 and ~30 minutes at q=17
+(17.1).
+
+**Observed failure at the wall:** a 16 GB card with 11 GB free produced a
+4,294,934,338-byte AVI.  The next 384 KB buffer no longer fit in the 32,957
+bytes left before 4 GiB - 1.  `FIO_WriteFile()` failed, the Canon LV screen
+went black, the user pressed SET, and the module's `close` returned 0 because
+the 891 KB `idx1` could not fit either.  The Canon settings menu and ML menu
+kept working, and the heap was healthy.  The write failure is the trigger; do
+not rely on handling it after the fact.  Check the remaining file space before
+the write and stop/split first.  `mj_rec` now auto-splits at the configured
+cap, treats a short `FIO_WriteFile()` as fatal, discards pending buffers, and
+skips `idx1` if the file may end in a partial chunk.  Index entries are
+committed only after a successful write, so a dropped buffer does not leave
+`idx1` pointing at missing data.  A split or write failure posts a persistent
+status-bar message (`MJ-rec: split failed`, `MJ-rec: card write failed`, ...);
+the strip is hidden in LiveView and appears on return to photo mode.
 
 ### 7.5 CFS path limits: 20 chars per component, 254 total
 
@@ -2396,6 +2427,16 @@ Observed on this port:
 **Rule:** for post-sequence scanners, walk `B:/DCIM/*` yourself, parse names as
 `<prefix><4 digits>.JPG`, keep a per-folder baseline, and never rely on those
 helpers alone.
+
+Directory enumeration has three more traps on this port:
+
+- opening a subfolder while the parent listing is still open can skip entries
+  (450D FIO builds share iteration state).  Collect the folder names, close
+  the parent handle, then scan each folder;
+- a directory path can require a trailing slash.  Try the path as given, then
+  `<path>/`;
+- some FAT builds report directory entries with `mode 0x22` instead of
+  `ATTR_DIRECTORY`.  For Canon stills the `NNNNCANON` name is enough.
 
 ### 8A.3 Do not decode full JPEGs for thumbnails
 
@@ -2781,7 +2822,9 @@ folder boundary needs a new baseline/path.
 
 - FAT32: 4 GiB - 1 byte per file.
 - FAT16: 2 GiB per file.
-- AVI 1.0 as written here: ~2 GB practical.
+- AVI 1.0 as written here: 32-bit RIFF/`movi`/`idx1` fields, so 4 GiB - 1;
+  `tl_video`/`mj_rec` avoid seeks past 2 GiB when closing the file (7.4).
+- `mjplay` rejects files above `0x7FFFFFFF`; parts above 2 GB are PC-only.
 - `FIO_SeekFile()` on this port is `int32_t`; never seek past 2 GiB - 1.
 
 ### 14.7 Directory creation
@@ -3808,11 +3851,16 @@ shot waits 15 s + margin.  The actual exposure cap is a separate feature.
   no reachable trampoline can be allocated it does not patch at all and records
   by polling from the first frame.  See 15.5.  The trace logs
   `hook dest=... tramp=... target=... new=...`.
-- AVI writer is AVI 1.0 with a real `idx1` index; split before 1.9 GB.  The
-  automatic split is not implemented yet.  At 24 fps the card rate is about
-  4.5 MB/s at Canon quality (~190 KB per frame), 2.2 MB/s at q=50 and 1.0 MB/s
-  at q=17, so a 1.9 GB file arrives in about 7 minutes at native quality,
-  ~14 minutes at q=50 and ~30 minutes at q=17.
+- AVI writer is AVI 1.0 with a real `idx1` index; split before 1.9 GB.  Menu
+  **File size cap** selects 1, 2, 3 or 4 GB (decimal, default 2 GB) and the
+  writer auto-splits: when the next buffer would make the final AVI (data plus
+  `idx1`) exceed the cap, it closes the current file, creates the next
+  `MJxxxxxx.AVI`, and continues with the same buffer.  The 4 GB option leaves a
+  safe margin below the FAT32 limit.  Use 1-2 GB for normal files; 3-4 GB are
+  test options.  At 24 fps the card rate is about 4.5 MB/s at Canon
+  quality (~190 KB per frame), 2.2 MB/s at q=50 and 1.0 MB/s at q=17, so a
+  1.9 GB file arrives in about 7 minutes at native quality, ~14 minutes at
+  q=50 and ~30 minutes at q=17.
 - Capture copy: the ROM-hook path uses `edmac_memcpy()` into the uncacheable
   FIO buffers; the polling path uses a CPU `memcpy` and also requires an EOI
   marker (the hook trusts the completed frame).  `src/edmac-memcpy.c` warns
@@ -3826,7 +3874,10 @@ shot waits 15 s + margin.  The actual exposure cap is a separate feature.
   below 512 KB `AllocateMemory` free or when the malloc reserve is gone.  The
   FIO buffers usually come from `shoot_malloc`, so `AllocateMemory` free is
   not a hard gate before the allocation is attempted.  The initial AVI index
-  is 4 KB and grows on demand.  This turns a hard Err99 into a short clip; it
+  is 4 KB and grows on demand, but only in the writer task; the LV hook no
+  longer allocates or adds index entries.  Index entries are committed after a
+  buffer has been written, so a dropped buffer cannot leave `idx1` pointing at
+  data that is not on the card.  This turns a hard Err99 into a short clip; it
   was added after a 9-module run reached `m=-416684/M=107592` and crashed.
   An earlier 10-module run with both 384 KB buffers allocated and
   `m=679948/M=1204224` crashed later in `mj_rec_prepare`, before the first
@@ -3840,6 +3891,12 @@ shot waits 15 s + margin.  The actual exposure cap is a separate feature.
   also bracket Start, each FIO allocation, `mj_rec_prepare`, AVI create and
   the hook patch.  The ML trace ring is 16 KB on this port instead of 64 KB
   because of the small malloc pool.
+- Recording failures set the shared status-bar error line: short write/card
+  error, split close/create failure, stop timeout, AVI close failure and start
+  failure.  The same text is shown immediately with `bmp_printf`.  The 450D
+  status strip is hidden while `lv` is active, so the persistent message
+  becomes visible when returning to photo mode.  A successful Start clears the
+  MJ-rec-owned error.
 - **Hook = Off (polling)** skips `patch_instruction(0xFFAD586C)` and uses
   `MEM(0x8304)/MEM(0x8308)`.  It is slower and may drop frames.  It is no
   longer needed just because many modules are loaded: Hook=On checks the BL
@@ -3892,6 +3949,11 @@ shot waits 15 s + margin.  The actual exposure cap is a separate feature.
 - No S2/S3 on the 450D; L/M/S only.
 - Keep stills unless the user explicitly enables deletion after successful AVI
   append.
+- **Split size** is 0-4000 MB (default 4000; 0 stops at the 4 GB limit).  The
+  split check includes the `idx1` bytes.  Finalization writes `idx1` at the
+  current position and patches the header without seeking back, so a part can
+  exceed 2 GB; the periodic Direct-mode rewrite stops above 2 GB (7.4).
+  On-camera playback still rejects parts above `0x7FFFFFFF`.
 - AVI header size fields are written with `tl_put_u32()` (byte-safe).  A plain
   `*(uint32_t*)` store at `ICMT`/`ICRD` is an ARMv5 unaligned store: it
   overwrites the chunk ID and ffmpeg reports `tag se s has size ...` (7.3).
@@ -4692,7 +4754,8 @@ Before testing a new build:
       re-applied on every LV repaint).
 - [ ] `junkie_mode` is off (`menu_mode` bit 16 is clear, tabs/layout normal).
 - [ ] The ML menu does not flicker over Canon's menu after opening it.
-- [ ] For AVI output, split before 1.9 GB and keep path components <= 20 chars (see 7.5).
+- [ ] For AVI output, split before 4 GB (4000 MB) and keep path components
+      <= 20 chars (see 7.5); parts above 2 GB are PC-only for playback.
 - [ ] Module `.mo` files were rebuilt after the last header change.
 - [ ] Each module that uses picojpeg has no local `picojpeg.c` and its
       `picojpeg.d` points at `../3rdparty/picojpeg2/picojpeg.c`.
