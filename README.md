@@ -1,4 +1,4 @@
-Magic Lantern
+Magic Lantern for Canon 450D / Rebel XSi / Kiss X2 Digital
 =============
 
 Magic Lantern (ML) is a software enhancement that offers increased
@@ -18,3 +18,9 @@ functionality such as: HDR images and video, timelapse, motion
 detection, focus assist tools, manual audio controls much more.
 
 For more details on Magic Lantern please see [http://www.magiclantern.fm/](http://www.magiclantern.fm/)
+
+Forum discussion: https://www.magiclantern.fm/forum/index.php?topic=8119.0
+
+---
+
+Installation notes, FAQs and examples: https://github.com/gustavo-iniguez-goya/magic-lantern-450d/discussions
