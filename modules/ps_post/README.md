@@ -28,16 +28,30 @@ array is generated from the same files with `build_styles.py --html`.
 
 The post path skips identity gains and saturation exactly.  The tone curve is
 always applied because its 64ths interpolation is not exactly identity at 255
-(the nominal curve maps 253..255 to 253..254).
+(the nominal curve maps 253..255 to 253..254).  Split toning is precomputed
+into three signed luma deltas, so the pixel loop adds one LUT value per
+channel instead of doing the shadow/highlight multiply per pixel.
 
 The 450D's native ROM decoder can replace picojpeg for the post path in a
 native build (`ML_JPEG_DECODER=rom`).  A ROM build defaults `Hardware JPEG`
-to `ON` (`ps_post.hw_jpeg=1`); set it to `0` to use picojpeg.  The default cap is `ps_post.hw_max_kb=12288`: S-size
-stays full resolution (2256x1504), M and L are decoded at scale 2
-(1544x1028 / 2136x1424).  Full L is rejected.  The native path decodes to
-packed YUV, converts one row at a time to RGB for the existing style
-transform, then re-encodes with the ROM encoder.  It does not mix with
-picojpeg in one boot; reboot to switch.
+to `ON` (`ps_post.hw_jpeg=1`); set it to `0` to use picojpeg.  With the
+default cap `ps_post.hw_max_kb=12288`, S and M fit at full size (2256x1504
+and 3088x2056); L decodes at scale 2 (2136x1424) and full L is rejected.
+`Post scale` can force 1/2 or 1/4 for speed.  The native path decodes to
+packed YUV, converts each 4-pixel group to RGB inside the style loop (there
+is no RGB row buffer), then re-encodes with the ROM encoder.  The post loop
+has separate colour, mono plus tone, and mono without tone variants, with
+four explicit pixel calls (measured faster than a rolled loop).  Mono
+without tone writes Y directly and skips chroma.  The helper returns packed
+RGB so the compiler does not spill channel values to the stack.  The
+sharpening loop processes four interior pixels per iteration.  It does not
+mix with picojpeg in one boot; reboot to switch.
+
+`Post model = YUV fast` replaces the RGB style pass with the capture hook's
+model: a Q12 YUV matrix (with gains folded in), the five-point curve on Y,
+saturation/vibrance/split in YUV, and a horizontal sharpen per row.  It is
+much faster and matches the capture hook, but it is not identical to the PC
+editor's per-channel RGB maths.
 
 ## Capture hook (off by default)
 
@@ -91,13 +105,35 @@ How it works on the 450D:
 Do not run `Apply to last JPEG` on a shot taken with the capture hook on, or
 the style is applied twice.
 
-Measured on a 450D, M size, same shot:
+Measured on a 450D, M size, same shot (capture rows):
 
 ```text
 hook off                    ~2 s
 capture hook, style applied ~11 s
-Apply to last JPEG          ~40 s
 ```
+
+Apply to last JPEG is a full decode/transform/encode, so its time is no
+longer a single fixed number.  It logs one stage line to `PSTYLE.LOG`:
+
+```text
+timing hw=1 model=0 3088x2056 read=... dec=... style=... sharp=... enc=... write=...
+```
+
+With `hw=1`, `read` is only the size-stability wait; the card read is inside
+`dec` because the native path decodes the file directly.  With `hw=0`,
+`read` is the full file read and `dec+style` is the fused picojpeg
+decode/transform loop.  `model=1` is the fast YUV path; its `style` time
+includes the horizontal sharpen and `sharp` is 0.
+
+and the status line shows `done <ms> ms`.  The earlier ~40 s figure was the
+picojpeg decode on M; the native ROM decoder is much faster.
+
+The ROM decoder returns its frame through the uncached DMA alias.  The post
+path snapshots it with `ml_dma_snapshot()` and runs the style and sharpen
+passes through the cacheable alias, then commits before the encoder reads it.
+Reading and writing the whole frame uncached costs about 0.36 s/MB
+(PITFALLS 3.20), which used to be most of the post-path time.  The capture
+hook cannot use that alias: its frame is live and written by the Canon path.
 
 The hook itself finishes in under a second.  The remaining cost is the write
 into the capture frame: roughly 0.36 s per MB written, paid after the hook
@@ -263,6 +299,11 @@ set are documented in
   when it starts a new folder.  `DCIM/PSTYLE` is never scanned.
   The output name is `DCIM/PSTYLE/NAME_CODE.JPG` (for example
   `DCIM/PSTYLE/IMG_1234_GOLD.JPG`).
+* `Post model` - `RGB` follows the PC editor's per-channel gain, curve,
+  saturation and split maths.  `YUV fast` uses the capture hook's YUV matrix
+  and curve-on-Y model: much faster, but it is not editor-identical.
+* `Post scale` - hardware JPEG only.  `Auto` uses the `hw_max_kb` cap,
+  `1/2` and `1/4` decode a smaller frame for speed.
 * `Status` - last result.
 * `Reload user styles` - rescan `B:/ML/PSTYLES`.
 * `Editor` - create/edit user styles; see above.
@@ -291,9 +332,11 @@ Limits in this milestone:
   Portrait shots may appear rotated in viewers that rely on EXIF.
 * Full-size L images use about 22.4 MB (18.2 MB YUV12 plus a 4 MB JPEG tail).
   Very large JPEG output fails cleanly instead of risking the heap.
-* The source file is read into an `fio_malloc` buffer, cache-snapshotted with
-  `ml_dma_snapshot()`, and checked for a JPEG SOI before decoding; the file
-  size must be stable for about 300 ms first.
+* The hardware path decodes the file directly, so the JPEG is read from the
+  card once; `jpeg_rom_decode_file()` owns that buffer.  The picojpeg path
+  reads the file into an `fio_malloc` buffer, cache-snapshots it with
+  `ml_dma_snapshot()`, and checks for a JPEG SOI.  In both cases the file
+  size must be stable for about 200 ms first.
 * The hardware encoder is busy while playback/menu is active, so the task
   exits playback and waits for the GUI to become idle.
 * The image width is padded to a multiple of four for the ROM encoder.

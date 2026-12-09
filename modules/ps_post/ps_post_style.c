@@ -70,6 +70,29 @@ void ps_build_split_luts(int balance, uint16_t shadow[256],
     }
 }
 
+void ps_build_split_delta(const ps_style_t *style, int16_t lut[3][256])
+{
+    if (!style || !lut)
+        return;
+
+    uint16_t shadow[256];
+    uint16_t highlight[256];
+    ps_build_split_luts(style->split_balance, shadow, highlight);
+
+    for (int y = 0; y < 256; y++)
+    {
+        int ws = shadow[y];
+        int wh = highlight[y];
+
+        lut[0][y] = (int16_t)((style->split_shadow[0] * ws +
+                               style->split_high[0] * wh + 128) >> 8);
+        lut[1][y] = (int16_t)((style->split_shadow[1] * ws +
+                               style->split_high[1] * wh + 128) >> 8);
+        lut[2][y] = (int16_t)((style->split_shadow[2] * ws +
+                               style->split_high[2] * wh + 128) >> 8);
+    }
+}
+
 void ps_build_curve(const ps_style_t *style, uint8_t curve[256])
 {
     if (!style || !curve)
@@ -144,22 +167,54 @@ void ps_sharpen_yuv(uint8_t *yuv, int w, int h, int amount, int threshold)
     ps_get_y_row(yuv, stride, w, 0, r1);
     ps_get_y_row(yuv, stride, w, h > 1 ? 1 : 0, r2);
 
+#define PS_SHARP_ONE(X, LEFT, RIGHT) \
+    do { \
+        int c_ = r1[(X)]; \
+        int blur_ = (4 * c_ + r0[(X)] + r2[(X)] + (LEFT) + (RIGHT) + 4) >> 3; \
+        int delta_ = c_ - blur_; \
+        int v_ = c_; \
+        if (!(threshold > 0 && delta_ > -threshold && delta_ < threshold)) \
+            v_ = c_ + ((delta_ * amount + 128) >> 8); \
+        out[(X)] = (uint8_t)ps_clamp8(v_); \
+    } while (0)
+
     for (int y = 0; y < h; y++)
     {
-        for (int x = 0; x < w; x++)
+        if (w < 4)
         {
-            int c = r1[x];
-            int up = r0[x];
-            int down = r2[x];
-            int left = r1[x > 0 ? x - 1 : 0];
-            int right = r1[x < w - 1 ? x + 1 : w - 1];
+            for (int x = 0; x < w; x++)
+            {
+                int c = r1[x];
+                int up = r0[x];
+                int down = r2[x];
+                int left = r1[x > 0 ? x - 1 : 0];
+                int right = r1[x < w - 1 ? x + 1 : w - 1];
 
-            int blur = (4 * c + up + down + left + right + 4) >> 3;
-            int delta = c - blur;
-            int v = c;
-            if (!(threshold > 0 && delta > -threshold && delta < threshold))
-                v = c + ((delta * amount + 128) >> 8);
-            out[x] = (uint8_t)ps_clamp8(v);
+                int blur = (4 * c + up + down + left + right + 4) >> 3;
+                int delta = c - blur;
+                int v = c;
+                if (!(threshold > 0 && delta > -threshold && delta < threshold))
+                    v = c + ((delta * amount + 128) >> 8);
+                out[x] = (uint8_t)ps_clamp8(v);
+            }
+        }
+        else
+        {
+            PS_SHARP_ONE(0, r1[0], r1[1]);
+
+            int x = 1;
+            for (; x + 3 < w - 1; x += 4)
+            {
+                PS_SHARP_ONE(x + 0, r1[x - 1], r1[x + 1]);
+                PS_SHARP_ONE(x + 1, r1[x + 0], r1[x + 2]);
+                PS_SHARP_ONE(x + 2, r1[x + 1], r1[x + 3]);
+                PS_SHARP_ONE(x + 3, r1[x + 2], r1[x + 4]);
+            }
+
+            for (; x < w - 1; x++)
+                PS_SHARP_ONE(x, r1[x - 1], r1[x + 1]);
+
+            PS_SHARP_ONE(w - 1, r1[w - 2], r1[w - 1]);
         }
 
         ps_put_y_row(yuv, stride, w, y, out);
@@ -174,6 +229,8 @@ void ps_sharpen_yuv(uint8_t *yuv, int w, int h, int amount, int threshold)
             next = h - 1;
         ps_get_y_row(yuv, stride, w, next, r2);
     }
+
+#undef PS_SHARP_ONE
 
     free(rows);
 }

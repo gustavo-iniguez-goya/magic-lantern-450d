@@ -17,4 +17,9 @@ include $(TOP_DIR)/modules/Makefile.modules
 include $(TOP_DIR)/modules/3rdparty/picojpeg2/picojpeg.mk
 include $(TOP_DIR)/modules/3rdparty/jpeg-common/jpeg_common.mk
 
+# Hot pixel loops and the sharpen pass.  The module default is -Os; the
+# platform does the same for jpeg-rom.o.  -mtune is missing from the module
+# flags.
+ps_post_jpeg.o ps_post_style.o: CFLAGS += -O3 -mtune=arm926ej-s
+
 -include $(MODULE_OBJS:.o=.d)

@@ -69,6 +69,39 @@ typedef struct
     int16_t iso;               /* -1 none, 0 auto, 100..1600 */
 } ps_style_t;
 
+/* YUV style context shared with the capture hook.  Built once per image by
+ * ps_yuv_build(); the fast post path and ps_cap_word() both use it. */
+typedef struct
+{
+    int32_t m[9];          /* Q12: Y',Cb',Cr' from Y,Cb,Cr */
+    int32_t mono_row[3];   /* Q12: weighted mono value from Y,Cb,Cr */
+    uint8_t curve[5];
+    int sat;
+    int mono;
+    int vib;
+    int split;
+    int ident;
+    int sharp_thr;
+    int tone;
+    int tone_y, tone_cb, tone_cr;
+    int sh_y, sh_cb, sh_cr;
+    int hi_y, hi_cb, hi_cr;
+} ps_yuv_ctx;
+
+void ps_yuv_build(ps_yuv_ctx *c, const ps_style_t *st);
+
+/* LUTs owned by ps_post_capture.c; shared with the fast post path. */
+extern uint16_t ps_cap_vib_lut[256];
+extern uint16_t ps_cap_ws_lut[256];
+extern uint16_t ps_cap_wh_lut[256];
+extern uint8_t ps_cap_curve_lut[256];
+extern int16_t ps_cap_split_y[256];
+
+/* Post-processing model: 0 = RGB (matches the PC editor), 1 = YUV fast
+ * (matches the capture hook).  Scale: 0 = auto, 1 = 1/2, 2 = 1/4. */
+extern int ps_post_model;
+extern int ps_post_scale;
+
 /* Internal Standard-like default.  Used for parsing fields missing from old
  * .PST files and as the starting point for the in-camera editor.  It is not
  * listed in the Style menu. */
@@ -80,10 +113,18 @@ void ps_build_vibrance_lut(int vibrance, uint16_t lut[256]);
 void ps_build_split_luts(int balance, uint16_t shadow[256],
                          uint16_t highlight[256]);
 
+/* Precompute the split-toning result as a signed per-channel delta indexed by
+ * luma.  The post path then adds one LUT value per channel instead of doing
+ * the shadow/highlight multiply per pixel. */
+void ps_build_split_delta(const ps_style_t *style, int16_t lut[3][256]);
+
 /* Current style index, defined by the CONFIG_INT in ps_post.c. */
 extern int ps_style_idx;
 extern int ps_hw_jpeg;
 extern int ps_hw_max_kb;
+
+/* Elapsed milliseconds of the last Apply to last JPEG run. */
+extern uint32_t ps_last_apply_ms;
 
 /* Loaded user styles.  The name/code pointers point into the static buffers
  * owned by ps_post_store.c. */

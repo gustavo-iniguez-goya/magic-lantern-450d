@@ -47,8 +47,44 @@ static inline int ps_vv(int r, int g, int b)
 
 /* Built once per image.  The pixel loop must not divide (PITFALLS 3.21). */
 static uint16_t ps_post_vib_lut[256];
-static uint16_t ps_post_ws_lut[256];
-static uint16_t ps_post_wh_lut[256];
+static int16_t ps_post_split_lut[3][256];
+
+/* Last Apply to last JPEG run, for the status line and the timing log. */
+uint32_t ps_last_apply_ms;
+
+static uint32_t ps_t_w;
+static uint32_t ps_t_h;
+static uint32_t ps_t_read_ms;
+static uint32_t ps_t_decode_ms;
+static uint32_t ps_t_style_ms;
+static uint32_t ps_t_sharp_ms;
+static uint32_t ps_t_encode_ms;
+static uint32_t ps_t_write_ms;
+
+static void ps_timing_reset(void)
+{
+    ps_t_w = 0;
+    ps_t_h = 0;
+    ps_t_read_ms = 0;
+    ps_t_decode_ms = 0;
+    ps_t_style_ms = 0;
+    ps_t_sharp_ms = 0;
+    ps_t_encode_ms = 0;
+    ps_t_write_ms = 0;
+}
+
+/* Post scale menu: 0 = auto, 1 = 1/2, 2 = 1/4.  The ROM decoder wants the
+ * actual divisor. */
+#ifdef FEATURE_ROM_JPEG_DECODER
+static int ps_decode_scale(void)
+{
+    if (ps_post_scale == 1)
+        return 2;
+    if (ps_post_scale == 2)
+        return 4;
+    return 0;
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* error names                                                               */
@@ -163,7 +199,7 @@ static int ps_wait_file_stable(const char *path, uint32_t *out_size)
         {
             if (size == last)
             {
-                if (++stable >= 3)
+                if (++stable >= 2)
                 {
                     *out_size = size;
                     return 0;
@@ -279,72 +315,98 @@ static int ps_make_output_path(const char *src, const ps_style_t *style,
 /* ------------------------------------------------------------------------- */
 
 #ifdef FEATURE_ROM_JPEG_DECODER
-static void ps_style_pixel(const ps_style_t* style, int r, int g, int b,
-                           const uint8_t curve[256], int has_vib,
-                           int has_split, int has_gain, int has_sat,
-                           int has_tone, int* orr, int* ogg, int* obb)
+
+#define PS_F_GAIN   0x01
+#define PS_F_SAT    0x02
+#define PS_F_VIB    0x04
+#define PS_F_SPLIT  0x08
+#define PS_F_TONE   0x10
+
+typedef struct
 {
-    int rr, gg, bb;
+    const uint8_t *curve;
+    const uint16_t *vib;
+    const int16_t (*split)[256];
+    int r_gain, g_gain, b_gain;
+    int saturation;
+    int mono_r, mono_g, mono_b;
+    int tone_r, tone_g, tone_b;
+    unsigned flags;
+} ps_pixel_ctx;
 
-    if (style->mono)
+static inline uint32_t ps_pack_rgb(int r, int g, int b)
+{
+    return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16);
+}
+
+static inline __attribute__((always_inline))
+uint32_t ps_style_mono(const ps_pixel_ctx *c, int r, int g, int b)
+{
+    int yy = (c->mono_r * r + c->mono_g * g + c->mono_b * b + 128) >> 8;
+    yy = c->curve[ps_clamp8(yy)];
+
+    if (c->flags & PS_F_TONE)
     {
-        int yy = (style->mono_r * r + style->mono_g * g +
-                  style->mono_b * b + 128) >> 8;
-        yy = curve[ps_clamp8(yy)];
-
-        if (has_tone)
-        {
-            rr = ps_clamp8(yy + ((style->mono_tone[0] * yy + 128) >> 8));
-            gg = ps_clamp8(yy + ((style->mono_tone[1] * yy + 128) >> 8));
-            bb = ps_clamp8(yy + ((style->mono_tone[2] * yy + 128) >> 8));
-        }
-        else
-        {
-            rr = gg = bb = yy;
-        }
-    }
-    else
-    {
-        int r2 = r;
-        int g2 = g;
-        int b2 = b;
-
-        if (has_gain)
-        {
-            r2 = (r * style->r_gain + 128) >> 8;
-            g2 = (g * style->g_gain + 128) >> 8;
-            b2 = (b * style->b_gain + 128) >> 8;
-        }
-
-        if (has_sat)
-        {
-            int yy = (77 * r2 + 150 * g2 + 29 * b2 + 128) >> 8;
-            int sat = style->saturation;
-
-            r2 = yy + (((r2 - yy) * sat + 128) >> 8);
-            g2 = yy + (((g2 - yy) * sat + 128) >> 8);
-            b2 = yy + (((b2 - yy) * sat + 128) >> 8);
-        }
-
-        rr = curve[ps_clamp8(r2)];
-        gg = curve[ps_clamp8(g2)];
-        bb = curve[ps_clamp8(b2)];
+        int rr = ps_clamp8(yy + ((c->tone_r * yy + 128) >> 8));
+        int gg = ps_clamp8(yy + ((c->tone_g * yy + 128) >> 8));
+        int bb = ps_clamp8(yy + ((c->tone_b * yy + 128) >> 8));
+        return ps_pack_rgb(rr, gg, bb);
     }
 
-    if (has_vib || has_split)
+    return ps_pack_rgb(yy, yy, yy);
+}
+
+/* Mono without tone: the output is a single luma value, so skip the RGB
+ * packing and the YUV luma conversion entirely. */
+static inline __attribute__((always_inline))
+int ps_style_mono_y(const ps_pixel_ctx *c, int r, int g, int b)
+{
+    int yy = (c->mono_r * r + c->mono_g * g + c->mono_b * b + 128) >> 8;
+    return c->curve[ps_clamp8(yy)];
+}
+
+static inline __attribute__((always_inline))
+uint32_t ps_style_color(const ps_pixel_ctx *c, int r, int g, int b)
+{
+    int r2 = r;
+    int g2 = g;
+    int b2 = b;
+
+    if (c->flags & PS_F_GAIN)
+    {
+        r2 = (r2 * c->r_gain + 128) >> 8;
+        g2 = (g2 * c->g_gain + 128) >> 8;
+        b2 = (b2 * c->b_gain + 128) >> 8;
+    }
+
+    if (c->flags & PS_F_SAT)
+    {
+        int yy = (77 * r2 + 150 * g2 + 29 * b2 + 128) >> 8;
+        int sat = c->saturation;
+
+        r2 = yy + (((r2 - yy) * sat + 128) >> 8);
+        g2 = yy + (((g2 - yy) * sat + 128) >> 8);
+        b2 = yy + (((b2 - yy) * sat + 128) >> 8);
+    }
+
+    int rr = c->curve[ps_clamp8(r2)];
+    int gg = c->curve[ps_clamp8(g2)];
+    int bb = c->curve[ps_clamp8(b2)];
+
+    if (c->flags & (PS_F_VIB | PS_F_SPLIT))
     {
         int r3 = rr;
         int g3 = gg;
         int b3 = bb;
 
-        if (has_vib)
+        if (c->flags & PS_F_VIB)
         {
             int mx = r3 > g3 ? r3 : g3;
             int mn = r3 < g3 ? r3 : g3;
             if (b3 > mx) mx = b3;
             if (b3 < mn) mn = b3;
 
-            int f = ps_post_vib_lut[mx - mn];
+            int f = c->vib[mx - mn];
             int yy = (77 * r3 + 150 * g3 + 29 * b3 + 128) >> 8;
 
             r3 = ps_clamp8(yy + (((r3 - yy) * f + 128) >> 8));
@@ -352,18 +414,13 @@ static void ps_style_pixel(const ps_style_t* style, int r, int g, int b,
             b3 = ps_clamp8(yy + (((b3 - yy) * f + 128) >> 8));
         }
 
-        if (has_split)
+        if (c->flags & PS_F_SPLIT)
         {
             int yy = (77 * r3 + 150 * g3 + 29 * b3 + 128) >> 8;
-            int ws = ps_post_ws_lut[yy];
-            int wh = ps_post_wh_lut[yy];
 
-            r3 = ps_clamp8(r3 + ((style->split_shadow[0] * ws +
-                                  style->split_high[0] * wh + 128) >> 8));
-            g3 = ps_clamp8(g3 + ((style->split_shadow[1] * ws +
-                                  style->split_high[1] * wh + 128) >> 8));
-            b3 = ps_clamp8(b3 + ((style->split_shadow[2] * ws +
-                                  style->split_high[2] * wh + 128) >> 8));
+            r3 = ps_clamp8(r3 + c->split[0][yy]);
+            g3 = ps_clamp8(g3 + c->split[1][yy]);
+            b3 = ps_clamp8(b3 + c->split[2][yy]);
         }
 
         rr = r3;
@@ -371,33 +428,188 @@ static void ps_style_pixel(const ps_style_t* style, int r, int g, int b,
         bb = b3;
     }
 
-    *orr = rr;
-    *ogg = gg;
-    *obb = bb;
+    return ps_pack_rgb(rr, gg, bb);
+}
+
+/* ------------------------------------------------------------------------- */
+/* fast YUV model (same maths as the capture hook)                           */
+/* ------------------------------------------------------------------------- */
+
+/* One row of styled luma, used by the horizontal sharpen pass. */
+static uint8_t ps_fast_yrow[PS_MAX_W];
+
+static void ps_fast_row(uint8_t *row, int w, const ps_yuv_ctx *c, int amt)
+{
+    for (int x = 0; x < w; x += 4)
+    {
+        uint8_t *p = row + (uint32_t)(x / 4) * 6;
+        int cb = (int8_t)p[0];
+        int cr = (int8_t)p[2];
+        int y0 = p[1];
+        int y1 = p[3];
+        int y2 = p[4];
+        int y3 = p[5];
+        int ya = (y0 + y1 + y2 + y3 + 2) >> 2;
+        int yg0, yg1, yg2, yg3;
+        int cbg, crg;
+
+        if (c->mono)
+        {
+            yg0 = ps_cap_curve_lut[ps_clamp8(
+                (c->mono_row[0] * y0 + c->mono_row[1] * cb +
+                 c->mono_row[2] * cr) >> 12)];
+            yg1 = ps_cap_curve_lut[ps_clamp8(
+                (c->mono_row[0] * y1 + c->mono_row[1] * cb +
+                 c->mono_row[2] * cr) >> 12)];
+            yg2 = ps_cap_curve_lut[ps_clamp8(
+                (c->mono_row[0] * y2 + c->mono_row[1] * cb +
+                 c->mono_row[2] * cr) >> 12)];
+            yg3 = ps_cap_curve_lut[ps_clamp8(
+                (c->mono_row[0] * y3 + c->mono_row[1] * cb +
+                 c->mono_row[2] * cr) >> 12)];
+
+            cbg = 0;
+            crg = 0;
+
+            if (c->tone)
+            {
+                int yt = (yg0 + yg1 + yg2 + yg3 + 2) >> 2;
+
+                yg0 = ps_clamp8(yg0 + ((c->tone_y * yg0 + 128) >> 8));
+                yg1 = ps_clamp8(yg1 + ((c->tone_y * yg1 + 128) >> 8));
+                yg2 = ps_clamp8(yg2 + ((c->tone_y * yg2 + 128) >> 8));
+                yg3 = ps_clamp8(yg3 + ((c->tone_y * yg3 + 128) >> 8));
+                cbg = ps_clamp_s8((c->tone_cb * yt + 128) >> 8);
+                crg = ps_clamp_s8((c->tone_cr * yt + 128) >> 8);
+            }
+        }
+        else
+        {
+            if (c->ident)
+            {
+                yg0 = (4095 * y0 - 2 * cb) >> 12;
+                yg1 = (4095 * y1 - 2 * cb) >> 12;
+                yg2 = (4095 * y2 - 2 * cb) >> 12;
+                yg3 = (4095 * y3 - 2 * cb) >> 12;
+                cbg = (4095 * cb - 3 * cr) >> 12;
+                crg = (cb + (cr << 12)) >> 12;
+            }
+            else
+            {
+                yg0 = (c->m[0] * y0 + c->m[1] * cb + c->m[2] * cr) >> 12;
+                yg1 = (c->m[0] * y1 + c->m[1] * cb + c->m[2] * cr) >> 12;
+                yg2 = (c->m[0] * y2 + c->m[1] * cb + c->m[2] * cr) >> 12;
+                yg3 = (c->m[0] * y3 + c->m[1] * cb + c->m[2] * cr) >> 12;
+                cbg = (c->m[3] * ya + c->m[4] * cb + c->m[5] * cr) >> 12;
+                crg = (c->m[6] * ya + c->m[7] * cb + c->m[8] * cr) >> 12;
+            }
+
+            yg0 = ps_cap_curve_lut[ps_clamp8(yg0)];
+            yg1 = ps_cap_curve_lut[ps_clamp8(yg1)];
+            yg2 = ps_cap_curve_lut[ps_clamp8(yg2)];
+            yg3 = ps_cap_curve_lut[ps_clamp8(yg3)];
+
+            if (c->sat != 256)
+            {
+                cbg = (cbg * c->sat) >> 8;
+                crg = (crg * c->sat) >> 8;
+            }
+            cbg = ps_clamp_s8(cbg);
+            crg = ps_clamp_s8(crg);
+        }
+
+        if (c->vib)
+        {
+            int m = cbg < 0 ? -cbg : cbg;
+            int t = crg < 0 ? -crg : crg;
+            if (t > m)
+                m = t;
+
+            int idx = m << 1;
+            if (idx > 255)
+                idx = 255;
+
+            int f = ps_cap_vib_lut[idx];
+            cbg = ps_clamp_s8((cbg * f) >> 8);
+            crg = ps_clamp_s8((crg * f) >> 8);
+        }
+
+        if (c->split)
+        {
+            int ws0 = ps_cap_ws_lut[yg0];
+            int ws1 = ps_cap_ws_lut[yg1];
+            int ws2 = ps_cap_ws_lut[yg2];
+            int ws3 = ps_cap_ws_lut[yg3];
+            int wh0 = ps_cap_wh_lut[yg0];
+            int wh1 = ps_cap_wh_lut[yg1];
+            int wh2 = ps_cap_wh_lut[yg2];
+            int wh3 = ps_cap_wh_lut[yg3];
+
+            yg0 = ps_clamp8(yg0 + ps_cap_split_y[yg0]);
+            yg1 = ps_clamp8(yg1 + ps_cap_split_y[yg1]);
+            yg2 = ps_clamp8(yg2 + ps_cap_split_y[yg2]);
+            yg3 = ps_clamp8(yg3 + ps_cap_split_y[yg3]);
+
+            int wsa = (ws0 + ws1 + ws2 + ws3 + 2) >> 2;
+            int wha = (wh0 + wh1 + wh2 + wh3 + 2) >> 2;
+
+            cbg = ps_clamp_s8(cbg + ((c->sh_cb * wsa + c->hi_cb * wha + 128) >> 8));
+            crg = ps_clamp_s8(crg + ((c->sh_cr * wsa + c->hi_cr * wha + 128) >> 8));
+        }
+
+        p[0] = (uint8_t)(int8_t)cbg;
+        p[1] = (uint8_t)yg0;
+        p[2] = (uint8_t)(int8_t)crg;
+        p[3] = (uint8_t)yg1;
+        p[4] = (uint8_t)yg2;
+        p[5] = (uint8_t)yg3;
+
+        ps_fast_yrow[x + 0] = (uint8_t)yg0;
+        ps_fast_yrow[x + 1] = (uint8_t)yg1;
+        ps_fast_yrow[x + 2] = (uint8_t)yg2;
+        ps_fast_yrow[x + 3] = (uint8_t)yg3;
+    }
+
+    if (amt > 0)
+    {
+        for (int x = 0; x < w; x++)
+        {
+            int yv = ps_fast_yrow[x];
+            int prev = ps_fast_yrow[x > 0 ? x - 1 : 0];
+            int next = ps_fast_yrow[x < w - 1 ? x + 1 : w - 1];
+            int blur = (prev + 2 * yv + next) >> 2;
+            int d = yv - blur;
+
+            if (!(c->sharp_thr > 0 && d > -c->sharp_thr && d < c->sharp_thr))
+                yv = ps_clamp8(yv + ((d * amt) >> 8));
+
+            ps_fast_yrow[x] = (uint8_t)yv;
+        }
+
+        for (int x = 0; x < w; x += 4)
+        {
+            uint8_t *p = row + (uint32_t)(x / 4) * 6;
+            p[1] = ps_fast_yrow[x + 0];
+            p[3] = ps_fast_yrow[x + 1];
+            p[4] = ps_fast_yrow[x + 2];
+            p[5] = ps_fast_yrow[x + 3];
+        }
+    }
 }
 
 static int ps_process_jpeg_native(const char* path,
-                                  const uint8_t* src, uint32_t src_size,
                                   const ps_style_t* style,
-                                  char* out_path, int out_len)
+                                  char* out_path)
 {
-    (void)out_len;
-
-    if (!src || src_size == 0 || !style || !out_path)
+    if (!path || !style || !out_path)
         return -1;
 
+    uint32_t t_decode = get_ms_clock_value();
+
     jpeg_rom_image_t img;
-    int dr;
-    if ((uintptr_t)src & 31u)
-    {
-        ps_log("source not 32-aligned; re-reading through decoder");
+    int dr = jpeg_rom_decode_file(path, ps_decode_scale(), ps_hw_max_kb, &img);
+    if (dr == JPEG_ROM_DECODE_ESCALE)
         dr = jpeg_rom_decode_file(path, 0, ps_hw_max_kb, &img);
-    }
-    else
-    {
-        dr = jpeg_rom_decode_buffer(src, (int)src_size, 0,
-                                    ps_hw_max_kb, &img);
-    }
     if (dr != JPEG_ROM_DECODE_OK)
     {
         ps_log("hardware decode failed: %d", dr);
@@ -417,6 +629,22 @@ static int ps_process_jpeg_native(const char* path,
         return -120;
     }
 
+    ps_t_decode_ms = get_ms_clock_value() - t_decode;
+    ps_t_w = (uint32_t)w;
+    ps_t_h = (uint32_t)h;
+
+    /* The ROM decoder allocates its output with fio_malloc(), i.e. through
+     * the uncached alias.  Reading and writing the whole frame that way is
+     * several times slower than cached access, so snapshot once at the DMA
+     * boundary and do the CPU passes through the cacheable alias.  The
+     * encoder below still gets the original pointer; it flushes the cache
+     * before the hardware job reads the frame. */
+    uint8_t *work = (uint8_t *)ml_dma_snapshot(img.yuv);
+
+    ps_log("frame %dx%d yuv=%x work=%x canon=%d", w, h,
+           (unsigned)(uintptr_t)img.yuv, (unsigned)(uintptr_t)work,
+           (int)img.canon);
+
     uint8_t curve[256];
     ps_build_curve(style, curve);
 
@@ -434,73 +662,129 @@ static int ps_process_jpeg_native(const char* path,
     if (has_vib)
         ps_build_vibrance_lut(style->vibrance, ps_post_vib_lut);
     if (has_split)
-        ps_build_split_luts(style->split_balance,
-                            ps_post_ws_lut, ps_post_wh_lut);
+        ps_build_split_delta(style, ps_post_split_lut);
 
-    uint8_t* rgb = yuv12_alloc((uint32_t)w * 3u + 64u);
-    if (!rgb)
-    {
-        jpeg_rom_decode_free(&img);
-        return -131;
-    }
+    ps_pixel_ctx ctx;
+    ctx.curve = curve;
+    ctx.vib = ps_post_vib_lut;
+    ctx.split = ps_post_split_lut;
+    ctx.r_gain = style->r_gain;
+    ctx.g_gain = style->g_gain;
+    ctx.b_gain = style->b_gain;
+    ctx.saturation = style->saturation;
+    ctx.mono_r = style->mono_r;
+    ctx.mono_g = style->mono_g;
+    ctx.mono_b = style->mono_b;
+    ctx.tone_r = style->mono_tone[0];
+    ctx.tone_g = style->mono_tone[1];
+    ctx.tone_b = style->mono_tone[2];
+    ctx.flags = 0;
+    if (has_gain) ctx.flags |= PS_F_GAIN;
+    if (has_sat) ctx.flags |= PS_F_SAT;
+    if (has_vib) ctx.flags |= PS_F_VIB;
+    if (has_split) ctx.flags |= PS_F_SPLIT;
+    if (has_tone) ctx.flags |= PS_F_TONE;
 
     statusbar_message("PicStyles: styling", 0);
 
-    for (int y = 0; y < h; y++)
-    {
-        if ((y & 31) == 0 && ps_post_cancel)
-        {
-            yuv12_free(rgb);
-            jpeg_rom_decode_free(&img);
-            return -90;
-        }
+    uint32_t t_style = get_ms_clock_value();
 
-        uint8_t* srcrow = img.yuv + (uint32_t)y * (uint32_t)stride;
-        yuv12_row_to_rgb(srcrow, rgb, w);
+    /* Modes: 0 = colour, 1 = mono + tone, 2 = mono without tone.  The mode
+     * is a literal, so the dead branches fold away.  Four explicit pixel
+     * bodies measured faster than a rolled loop on this CPU. */
+#define PS_ONE_PIXEL(MODE, YV, OUT) \
+    do { \
+        int yv_ = (YV); \
+        int r_ = ps_clamp8(yv_ + ((1436 * v) >> 10)); \
+        int g_ = ps_clamp8(yv_ - ((352 * u + 731 * v) >> 10)); \
+        int b_ = ps_clamp8(yv_ + ((1815 * u) >> 10)); \
+        int y_; \
+        if ((MODE) == 2) \
+        { \
+            y_ = ps_style_mono_y(&ctx, r_, g_, b_); \
+        } \
+        else \
+        { \
+            uint32_t pk_ = ((MODE) == 0) ? ps_style_color(&ctx, r_, g_, b_) \
+                                         : ps_style_mono(&ctx, r_, g_, b_); \
+            int rr_ = (int)(pk_ & 0xFF); \
+            int gg_ = (int)((pk_ >> 8) & 0xFF); \
+            int bb_ = (int)((pk_ >> 16) & 0xFF); \
+            y_ = ps_yv(rr_, gg_, bb_); \
+            sr += rr_; \
+            sg += gg_; \
+            sb += bb_; \
+        } \
+        (OUT) = y_; \
+    } while (0)
 
-        for (int x = 0; x < w; x += 4)
-        {
-            int rr[4], gg[4], bb[4];
+#define PS_ROW_LOOP(MODE) \
+    do { \
+        for (int y = 0; y < h; y++) \
+        { \
+            if ((y & 31) == 0 && ps_post_cancel) \
+            { \
+                /* Flush partial styled rows before the buffer returns to \
+                 * the allocator and may be reused for DMA. */ \
+                ml_dma_commit(work); \
+                jpeg_rom_decode_free(&img); \
+                return -90; \
+            } \
+            uint8_t *srcrow = work + (uint32_t)y * (uint32_t)stride; \
+            for (int x = 0; x < w; x += 4) \
+            { \
+                uint8_t *p = srcrow + (uint32_t)(x / 4) * 6; \
+                int u = (int8_t)p[0]; \
+                int v = (int8_t)p[2]; \
+                int sr = 0, sg = 0, sb = 0; \
+                int y0, y1, y2, y3; \
+                PS_ONE_PIXEL(MODE, p[1], y0); \
+                PS_ONE_PIXEL(MODE, p[3], y1); \
+                PS_ONE_PIXEL(MODE, p[4], y2); \
+                PS_ONE_PIXEL(MODE, p[5], y3); \
+                (void)sr; \
+                (void)sg; \
+                (void)sb; \
+                int uo = 0; \
+                int vo = 0; \
+                if ((MODE) != 2) \
+                { \
+                    int ar = (sr + 2) >> 2; \
+                    int ag = (sg + 2) >> 2; \
+                    int ab = (sb + 2) >> 2; \
+                    uo = ps_uv(ar, ag, ab); \
+                    vo = ps_vv(ar, ag, ab); \
+                } \
+                p[0] = (uint8_t)(int8_t)uo; \
+                p[1] = (uint8_t)y0; \
+                p[2] = (uint8_t)(int8_t)vo; \
+                p[3] = (uint8_t)y1; \
+                p[4] = (uint8_t)y2; \
+                p[5] = (uint8_t)y3; \
+            } \
+        } \
+    } while (0)
 
-            for (int i = 0; i < 4; i++)
-            {
-                const uint8_t* p = rgb + (x + i) * 3;
-                ps_style_pixel(style, p[0], p[1], p[2], curve,
-                               has_vib, has_split, has_gain, has_sat,
-                               has_tone, &rr[i], &gg[i], &bb[i]);
-            }
+    if (!style->mono)
+        PS_ROW_LOOP(0);
+    else if (has_tone)
+        PS_ROW_LOOP(1);
+    else
+        PS_ROW_LOOP(2);
 
-            int y0 = ps_yv(rr[0], gg[0], bb[0]);
-            int y1 = ps_yv(rr[1], gg[1], bb[1]);
-            int y2 = ps_yv(rr[2], gg[2], bb[2]);
-            int y3 = ps_yv(rr[3], gg[3], bb[3]);
+#undef PS_ROW_LOOP
+#undef PS_ONE_PIXEL
 
-            int u = 0;
-            int v = 0;
-            if (!style->mono || has_tone)
-            {
-                int ar = (rr[0] + rr[1] + rr[2] + rr[3] + 2) >> 2;
-                int ag = (gg[0] + gg[1] + gg[2] + gg[3] + 2) >> 2;
-                int ab = (bb[0] + bb[1] + bb[2] + bb[3] + 2) >> 2;
-                u = ps_uv(ar, ag, ab);
-                v = ps_vv(ar, ag, ab);
-            }
-
-            uint8_t* p = srcrow + (uint32_t)(x / 4) * 6;
-            p[0] = (uint8_t)(int8_t)u;
-            p[1] = (uint8_t)y0;
-            p[2] = (uint8_t)(int8_t)v;
-            p[3] = (uint8_t)y1;
-            p[4] = (uint8_t)y2;
-            p[5] = (uint8_t)y3;
-        }
-    }
-
-    yuv12_free(rgb);
+    ps_t_style_ms = get_ms_clock_value() - t_style;
 
     statusbar_message("PicStyles: sharpening", 0);
+    uint32_t t_sharp = get_ms_clock_value();
     int amount = (int)style->sharpness * 32;
-    ps_sharpen_yuv(img.yuv, w, h, amount, style->sharp_threshold);
+    ps_sharpen_yuv(work, w, h, amount, style->sharp_threshold);
+    ps_t_sharp_ms = get_ms_clock_value() - t_sharp;
+
+    /* Make the styled frame visible to the hardware encoder. */
+    ml_dma_commit(work);
 
     statusbar_message("PicStyles: encoding", 0);
     uint8_t* jpg = yuv12_alloc(PS_JPEG_MAX);
@@ -510,14 +794,16 @@ static int ps_process_jpeg_native(const char* path,
         return -132;
     }
 
+    uint32_t t_encode = get_ms_clock_value();
     uint32_t out_size = 0;
     int er = JPEG_ROM_EUNSAFE;
-    for (int i = 0; i < 30 && er == JPEG_ROM_EUNSAFE; i++)
+    for (int i = 0; i < 150 && er == JPEG_ROM_EUNSAFE; i++)
     {
         er = jpeg_rom_encode_yuv(img.yuv, w, h, jpg, PS_JPEG_MAX, &out_size);
         if (er == JPEG_ROM_EUNSAFE)
-            msleep(100);
+            msleep(20);
     }
+    ps_t_encode_ms = get_ms_clock_value() - t_encode;
 
     if (er == JPEG_ROM_ETIMEOUT)
     {
@@ -533,6 +819,7 @@ static int ps_process_jpeg_native(const char* path,
     }
 
     statusbar_message("PicStyles: writing", 0);
+    uint32_t t_write = get_ms_clock_value();
     FILE* of = FIO_CreateFile(out_path);
     if (!of)
     {
@@ -546,6 +833,137 @@ static int ps_process_jpeg_native(const char* path,
 
     yuv12_free(jpg);
     jpeg_rom_decode_free(&img);
+
+    ps_t_write_ms = get_ms_clock_value() - t_write;
+
+    if (wrote != (int)out_size)
+    {
+        FIO_RemoveFile(out_path);
+        return -103;
+    }
+
+    return 0;
+}
+
+static int ps_process_jpeg_fast(const char* path, const ps_style_t* style,
+                                char* out_path)
+{
+    if (!path || !style || !out_path)
+        return -1;
+
+    uint32_t t_decode = get_ms_clock_value();
+
+    jpeg_rom_image_t img;
+    int dr = jpeg_rom_decode_file(path, ps_decode_scale(), ps_hw_max_kb, &img);
+    if (dr == JPEG_ROM_DECODE_ESCALE)
+        dr = jpeg_rom_decode_file(path, 0, ps_hw_max_kb, &img);
+    if (dr != JPEG_ROM_DECODE_OK)
+    {
+        ps_log("hardware decode failed: %d", dr);
+        if (dr == JPEG_ROM_DECODE_ETIMEOUT ||
+            dr == JPEG_ROM_DECODE_ERELEASE)
+            return -153;
+        return (dr == JPEG_ROM_DECODE_EMEM) ? -131 : -151;
+    }
+
+    int w = img.w;
+    int h = img.h;
+    int stride = img.stride;
+
+    if (w <= 0 || h <= 0 || (w & 3) || w > PS_MAX_W || h > PS_MAX_H)
+    {
+        jpeg_rom_decode_free(&img);
+        return -120;
+    }
+
+    ps_t_decode_ms = get_ms_clock_value() - t_decode;
+    ps_t_w = (uint32_t)w;
+    ps_t_h = (uint32_t)h;
+
+    uint8_t *work = (uint8_t *)ml_dma_snapshot(img.yuv);
+
+    ps_log("frame %dx%d yuv=%x work=%x canon=%d", w, h,
+           (unsigned)(uintptr_t)img.yuv, (unsigned)(uintptr_t)work,
+           (int)img.canon);
+
+    ps_yuv_ctx ctx;
+    ps_yuv_build(&ctx, style);
+
+    int amt = style->sharpness * 28;
+    if (amt > 255)
+        amt = 255;
+
+    statusbar_message("PicStyles: styling (YUV)", 0);
+
+    uint32_t t_style = get_ms_clock_value();
+
+    for (int y = 0; y < h; y++)
+    {
+        if ((y & 31) == 0 && ps_post_cancel)
+        {
+            ml_dma_commit(work);
+            jpeg_rom_decode_free(&img);
+            return -90;
+        }
+
+        ps_fast_row(work + (uint32_t)y * (uint32_t)stride, w, &ctx, amt);
+    }
+
+    /* The sharpening is fused into ps_fast_row(). */
+    ps_t_style_ms = get_ms_clock_value() - t_style;
+    ps_t_sharp_ms = 0;
+
+    ml_dma_commit(work);
+
+    statusbar_message("PicStyles: encoding", 0);
+    uint8_t* jpg = yuv12_alloc(PS_JPEG_MAX);
+    if (!jpg)
+    {
+        jpeg_rom_decode_free(&img);
+        return -132;
+    }
+
+    uint32_t t_encode = get_ms_clock_value();
+    uint32_t out_size = 0;
+    int er = JPEG_ROM_EUNSAFE;
+    for (int i = 0; i < 150 && er == JPEG_ROM_EUNSAFE; i++)
+    {
+        er = jpeg_rom_encode_yuv(img.yuv, w, h, jpg, PS_JPEG_MAX, &out_size);
+        if (er == JPEG_ROM_EUNSAFE)
+            msleep(20);
+    }
+    ps_t_encode_ms = get_ms_clock_value() - t_encode;
+
+    if (er == JPEG_ROM_ETIMEOUT)
+    {
+        yuv12_free(jpg);
+        jpeg_rom_decode_free(&img);
+        return -100;
+    }
+    if (er != JPEG_ROM_OK || out_size == 0)
+    {
+        yuv12_free(jpg);
+        jpeg_rom_decode_free(&img);
+        return -101;
+    }
+
+    statusbar_message("PicStyles: writing", 0);
+    uint32_t t_write = get_ms_clock_value();
+    FILE* of = FIO_CreateFile(out_path);
+    if (!of)
+    {
+        yuv12_free(jpg);
+        jpeg_rom_decode_free(&img);
+        return -102;
+    }
+
+    int wrote = FIO_WriteFile(of, jpg, (int)out_size);
+    FIO_CloseFile(of);
+
+    yuv12_free(jpg);
+    jpeg_rom_decode_free(&img);
+
+    ps_t_write_ms = get_ms_clock_value() - t_write;
 
     if (wrote != (int)out_size)
     {
@@ -566,15 +984,51 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
         return -1;
 
     ps_last_src_size = 0;
+    ps_last_apply_ms = 0;
+    ps_timing_reset();
+
+    uint32_t t_start = get_ms_clock_value();
 
     if (ps_make_output_path(path, style, out_path, out_len) != 0)
         return -4;
 
     statusbar_message("PicStyles: reading card", 0);
 
+#ifdef FEATURE_ROM_JPEG_DECODER
+    if (ps_hw_jpeg)
+    {
+        /* Only wait for a stable size here; jpeg_rom_decode_file() reads the
+         * file itself.  Reading it into RAM first would be a second full
+         * card read (the old path then usually had to re-read because the
+         * fio_malloc buffer was not 32-byte aligned). */
+        uint32_t size = 0;
+        int wr = ps_wait_file_stable(path, &size);
+        ps_t_read_ms = get_ms_clock_value() - t_start;
+        if (wr)
+            return wr;
+
+        ps_last_src_size = size;
+
+        int hr = ps_post_model
+               ? ps_process_jpeg_fast(path, style, out_path)
+               : ps_process_jpeg_native(path, style, out_path);
+
+        ps_last_apply_ms = get_ms_clock_value() - t_start;
+        ps_log("timing hw=1 model=%d %dx%d read=%d dec=%d style=%d sharp=%d enc=%d write=%d total=%d",
+               ps_post_model,
+               (int)ps_t_w, (int)ps_t_h,
+               (int)ps_t_read_ms, (int)ps_t_decode_ms,
+               (int)ps_t_style_ms, (int)ps_t_sharp_ms,
+               (int)ps_t_encode_ms, (int)ps_t_write_ms,
+               (int)ps_last_apply_ms);
+        return hr;
+    }
+#endif
+
     uint8_t *src_data = 0;
     uint32_t src_size = 0;
     int rr = ps_read_source(path, &src_data, &src_size);
+    ps_t_read_ms = get_ms_clock_value() - t_start;
     if (rr)
         return rr;
 
@@ -585,15 +1039,6 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
     }
 
 #ifdef FEATURE_ROM_JPEG_DECODER
-    if (ps_hw_jpeg)
-    {
-        int hr = ps_process_jpeg_native(path, src_data, src_size, style,
-                                        out_path, out_len);
-        if (hr != -153)     /* timeout/release: job may still use source */
-            fio_free(src_data);
-        return hr;
-    }
-
     if (jpeg_rom_backend_acquire(JPEG_BACKEND_PICO) != JPEG_ROM_DECODE_OK)
     {
         fio_free(src_data);
@@ -678,15 +1123,19 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
     if (has_vib)
         ps_build_vibrance_lut(style->vibrance, ps_post_vib_lut);
     if (has_split)
-        ps_build_split_luts(style->split_balance,
-                            ps_post_ws_lut, ps_post_wh_lut);
+        ps_build_split_delta(style, ps_post_split_lut);
 
     int stride = (int)yuv12_stride(w4);
     int decoded_mcus = 0;
     int mcu_counter = 0;
     int failed = 0;
 
+    ps_t_w = (uint32_t)w4;
+    ps_t_h = (uint32_t)h;
+
     statusbar_message("PicStyles: decoding", 0);
+
+    uint32_t t_decode = get_ms_clock_value();
 
     for (int my = 0; my < info.m_MCUSPerCol && !failed; my++)
     {
@@ -832,12 +1281,10 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
                                     if (has_split)
                                     {
                                         int yy = (77 * r3 + 150 * g3 + 29 * b3 + 128) >> 8;
-                                        int ws = ps_post_ws_lut[yy];
-                                        int wh = ps_post_wh_lut[yy];
 
-                                        r3 = ps_clamp8(r3 + ((style->split_shadow[0] * ws + style->split_high[0] * wh + 128) >> 8));
-                                        g3 = ps_clamp8(g3 + ((style->split_shadow[1] * ws + style->split_high[1] * wh + 128) >> 8));
-                                        b3 = ps_clamp8(b3 + ((style->split_shadow[2] * ws + style->split_high[2] * wh + 128) >> 8));
+                                        r3 = ps_clamp8(r3 + ps_post_split_lut[0][yy]);
+                                        g3 = ps_clamp8(g3 + ps_post_split_lut[1][yy]);
+                                        b3 = ps_clamp8(b3 + ps_post_split_lut[2][yy]);
                                     }
 
                                     rr[i] = r3;
@@ -886,6 +1333,8 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
     }
 
 decode_done:
+    ps_t_decode_ms = get_ms_clock_value() - t_decode;
+
     statusbar_message("PicStyles: decoding finished", 0);
     fio_free(src_data);
     src_data = 0;
@@ -902,11 +1351,11 @@ decode_done:
         return -141;
     }
 
-    statusbar_message("PicStyles: style applied", 0);
-    msleep(100);
     statusbar_message("PicStyles: sharpening", 0);
+    uint32_t t_sharp = get_ms_clock_value();
     int amount = (int)style->sharpness * 32;
     ps_sharpen_yuv(yuv, w4, h, amount, style->sharp_threshold);
+    ps_t_sharp_ms = get_ms_clock_value() - t_sharp;
 
     statusbar_message("PicStyles: encoding", 0);
 
@@ -917,14 +1366,16 @@ decode_done:
         return -132;
     }
 
+    uint32_t t_encode = get_ms_clock_value();
     uint32_t out_size = 0;
     int er = JPEG_ROM_EUNSAFE;
-    for (int i = 0; i < 30 && er == JPEG_ROM_EUNSAFE; i++)
+    for (int i = 0; i < 150 && er == JPEG_ROM_EUNSAFE; i++)
     {
         er = jpeg_rom_encode_yuv(yuv, w4, h, jpg, PS_JPEG_MAX, &out_size);
         if (er == JPEG_ROM_EUNSAFE)
-            msleep(100);
+            msleep(20);
     }
+    ps_t_encode_ms = get_ms_clock_value() - t_encode;
 
     if (er == JPEG_ROM_ETIMEOUT)
     {
@@ -941,6 +1392,7 @@ decode_done:
     }
 
     statusbar_message("PicStyles: writing", 0);
+    uint32_t t_write = get_ms_clock_value();
 
     FILE *of = FIO_CreateFile(out_path);
     if (!of)
@@ -956,11 +1408,20 @@ decode_done:
     yuv12_free(jpg);
     yuv12_free(yuv);
 
+    ps_t_write_ms = get_ms_clock_value() - t_write;
+
     if (wrote != (int)out_size)
     {
         FIO_RemoveFile(out_path);
         return -103;
     }
+
+    ps_last_apply_ms = get_ms_clock_value() - t_start;
+    ps_log("timing hw=0 %dx%d read=%d dec+style=%d sharp=%d enc=%d write=%d total=%d",
+           (int)ps_t_w, (int)ps_t_h,
+           (int)ps_t_read_ms, (int)ps_t_decode_ms,
+           (int)ps_t_sharp_ms, (int)ps_t_encode_ms,
+           (int)ps_t_write_ms, (int)ps_last_apply_ms);
 
     return 0;
 }

@@ -153,27 +153,15 @@ static inline int ps_cap_curve(const uint8_t *c, int y)
     return v;
 }
 
-typedef struct
-{
-    int32_t m[9];          /* Q12: Y',Cb',Cr' from Y,Cb,Cr */
-    int32_t mono_row[3];   /* Q12: weighted mono value from Y,Cb,Cr */
-    uint8_t curve[5];
-    int sat;
-    int mono;
-    int vib;               /* nonzero: vibrance LUT applies */
-    int split;             /* nonzero: split tints apply */
-    int ident;             /* nonzero: gains are 256, use the exact matrix shortcut */
-    int sharp_thr;         /* luma delta below which sharpening is skipped */
-    int tone;              /* nonzero: mono tone applied */
-    int tone_y, tone_cb, tone_cr;  /* mono tint in Y/Cb/Cr, -64..64 */
-    int sh_y, sh_cb, sh_cr;    /* shadow tint in Y/Cb/Cr, -64..64 */
-    int hi_y, hi_cb, hi_cr;    /* highlight tint in Y/Cb/Cr, -64..64 */
-} ps_cap_ctx;
+typedef ps_yuv_ctx ps_cap_ctx;
 
-/* Built once per shot in ps_cap_build(); never divided per pixel. */
-static uint16_t ps_cap_vib_lut[256];
-static uint16_t ps_cap_ws_lut[256];
-static uint16_t ps_cap_wh_lut[256];
+/* Built once per shot in ps_yuv_build(); never divided per pixel.  Shared
+ * with the fast post path. */
+uint16_t ps_cap_vib_lut[256];
+uint16_t ps_cap_ws_lut[256];
+uint16_t ps_cap_wh_lut[256];
+uint8_t ps_cap_curve_lut[256];
+int16_t ps_cap_split_y[256];
 
 static inline int ps_clamp255(int v)
 {
@@ -217,7 +205,7 @@ static int ps_cap_style_noop(const ps_style_t *st)
     return 1;
 }
 
-static void ps_cap_build(ps_cap_ctx *c, const ps_style_t *st)
+void ps_yuv_build(ps_yuv_ctx *c, const ps_style_t *st)
 {
     static const int32_t a[3][3] =
     {
@@ -253,6 +241,10 @@ static void ps_cap_build(ps_cap_ctx *c, const ps_style_t *st)
 
     for (int i = 0; i < 5; i++)
         c->curve[i] = st->curve[i];
+
+    /* 256-entry version for the fast post path; the capture hook keeps the
+     * five-point interpolation in registers. */
+    ps_build_curve(st, ps_cap_curve_lut);
 
     c->sat = st->saturation;
     c->mono = st->mono ? 1 : 0;
@@ -314,6 +306,11 @@ static void ps_cap_build(ps_cap_ctx *c, const ps_style_t *st)
         c->hi_y  = (77 * sr + 150 * sg + 29 * sb + 128) >> 8;
         c->hi_cb = (-43 * sr - 85 * sg + 128 * sb + 128) >> 8;
         c->hi_cr = (128 * sr - 107 * sg - 21 * sb + 128) >> 8;
+
+        for (int y = 0; y < 256; y++)
+            ps_cap_split_y[y] = (int16_t)((c->sh_y * ps_cap_ws_lut[y] +
+                                           c->hi_y * ps_cap_wh_lut[y] +
+                                           128) >> 8);
     }
 }
 
@@ -650,7 +647,7 @@ void ps_capture_apply(uint32_t *regs)
     }
 
     ps_cap_ctx ctx;
-    ps_cap_build(&ctx, st);
+    ps_yuv_build(&ctx, st);
 
     int amt = st->sharpness * 28;
     if (amt > 255)

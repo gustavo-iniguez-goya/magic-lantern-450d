@@ -38,6 +38,8 @@ int ps_hw_max_kb;
 #endif
 CONFIG_INT("ps_post.log", ps_log_enabled, 0);
 CONFIG_INT("ps_post.capture", ps_cap_enabled, 0);
+CONFIG_INT("ps_post.model", ps_post_model, 0);
+CONFIG_INT("ps_post.scale", ps_post_scale, 0);
 CONFIG_INT("ps_post.wbiso", ps_wbiso_on, 1);
 
 /* Camera state saved before the first style-driven WB/ISO change.  The
@@ -241,9 +243,10 @@ void ps_apply_task(int arg)
     if (r == 0)
     {
         snprintf(ps_last_path, sizeof(ps_last_path), "%s", out);
-        ps_set_status("done");
+        ps_set_status("done %d ms", (int)ps_last_apply_ms);
         statusbar_message("PicStyles: done", 5000);
-        ps_log("ok out=%s src_size=%d", out, (int)ps_last_src_size);
+        ps_log("ok out=%s src_size=%d ms=%d", out, (int)ps_last_src_size,
+               (int)ps_last_apply_ms);
     }
     else
     {
@@ -881,6 +884,22 @@ static struct menu_entry ps_menu_children[] =
                  "Do not mix with picojpeg without rebooting.",
     },
     {
+        .name = "Post model",
+        .priv = &ps_post_model,
+        .max = 1,
+        .choices = CHOICES("RGB", "YUV fast"),
+        .help = "RGB matches the PC editor; YUV fast matches the capture hook.",
+        .help2 = "Hardware JPEG only. YUV fast skips the RGB curve stages.",
+    },
+    {
+        .name = "Post scale",
+        .priv = &ps_post_scale,
+        .max = 2,
+        .choices = CHOICES("Auto", "1/2", "1/4"),
+        .help = "Process a smaller frame for speed; hardware JPEG only.",
+        .help2 = "Auto uses hw_max_kb; 1/2 and 1/4 reduce the output size.",
+    },
+    {
         .name = "WB/ISO on select",
         .priv = &ps_wbiso_on,
         .max = 1,
@@ -1003,6 +1022,8 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(ps_log_enabled)
     MODULE_CONFIG(ps_cap_enabled)
     MODULE_CONFIG(ps_wbiso_on)
+    MODULE_CONFIG(ps_post_model)
+    MODULE_CONFIG(ps_post_scale)
 #ifdef FEATURE_ROM_JPEG_DECODER
     MODULE_CONFIG(ps_hw_jpeg)
     MODULE_CONFIG(ps_hw_max_kb)
