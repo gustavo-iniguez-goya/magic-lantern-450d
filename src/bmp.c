@@ -578,10 +578,15 @@ bmp_load(
         return ret;
     }
 
+    /* bmp_load_ram rejected the file; buf is already freed, so do not fall
+     * through to read_fail and free it a second time. */
+    goto fail_msg;
+
 read_fail:
     fio_free( buf );
 malloc_fail:
 getfilesize_fail:
+fail_msg:
     DebugMsg( DM_MAGIC, 3, "bmp_load failed");
     return NULL;
 }
