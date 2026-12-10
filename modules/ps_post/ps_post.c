@@ -24,6 +24,11 @@
 #include <string.h>
 
 volatile int ps_post_cancel;
+volatile int ps_auto_pending;
+
+static volatile int ps_auto_stop;
+static volatile int ps_auto_alive;
+static char ps_auto_last[128];
 
 int ps_style_idx;
 CONFIG_INT("ps_post.style_code", ps_style_code, 0);
@@ -38,6 +43,9 @@ int ps_hw_max_kb;
 #endif
 CONFIG_INT("ps_post.log", ps_log_enabled, 0);
 CONFIG_INT("ps_post.capture", ps_cap_enabled, 0);
+CONFIG_INT("ps_post.cap_cache", ps_cap_cache, 0);
+CONFIG_INT("ps_post.auto", ps_auto_post, 0);
+CONFIG_INT("ps_post.progress", ps_progress_screen, 1);
 CONFIG_INT("ps_post.model", ps_post_model, 0);
 CONFIG_INT("ps_post.scale", ps_post_scale, 0);
 CONFIG_INT("ps_post.wbiso", ps_wbiso_on, 1);
@@ -155,9 +163,15 @@ void ps_log(const char *fmt, ...)
     FIO_CloseFile(f);
 }
 
-static int ps_wait_idle(void)
+void ps_statusbar(const char *msg, int duration)
 {
-    if (PLAY_MODE || QR_MODE)
+    if (ps_overlay_active())
+        return;
+    statusbar_message(msg, duration);
+}
+
+static int ps_wait_idle(void)
+{    if (PLAY_MODE || QR_MODE)
         exit_play_qr_mode();
 
     for (int i = 0; i < 60; i++)
@@ -185,12 +199,12 @@ void ps_apply_task(int arg)
     ps_last_path[0] = 0;
 
     ps_set_status("starting");
-    statusbar_message("PicStyles: starting", 0);
+    ps_statusbar("PicStyles: starting", 0);
 
     if (!ps_wait_idle())
     {
         ps_set_status("camera busy");
-        statusbar_message("PicStyles: camera busy", 5000);
+        ps_statusbar("PicStyles: camera busy", 5000);
         ps_busy = 0;
         return;
     }
@@ -199,7 +213,7 @@ void ps_apply_task(int arg)
     if (!ps_scan_newest_jpeg(path, sizeof(path)))
     {
         ps_set_status("no JPEG found");
-        statusbar_message("PicStyles: no JPEG found", 5000);
+        ps_statusbar("PicStyles: no JPEG found", 5000);
         ps_log("no JPEG found");
         ps_busy = 0;
         return;
@@ -215,13 +229,15 @@ void ps_apply_task(int arg)
     if (!style)
     {
         ps_set_status("no style");
-        statusbar_message("PicStyles: no style", 5000);
+        ps_statusbar("PicStyles: no style", 5000);
         ps_busy = 0;
         return;
     }
 
     ps_style_code = (int)ps_code_pack(style->code);
     ps_style_last_index = ps_style_idx;
+
+    ps_overlay_show(style);
 
     ps_set_status("processing");
     ps_log("start src=%s style=%s idx=%d", path, style->name, ps_style_idx);
@@ -240,23 +256,92 @@ void ps_apply_task(int arg)
             r = ps_process_jpeg(path, style, out, sizeof(out));
     }
 
+    ps_overlay_hide();
+
     if (r == 0)
     {
         snprintf(ps_last_path, sizeof(ps_last_path), "%s", out);
         ps_set_status("done %d ms", (int)ps_last_apply_ms);
-        statusbar_message("PicStyles: done", 5000);
+        ps_statusbar("PicStyles: done", 5000);
         ps_log("ok out=%s src_size=%d ms=%d", out, (int)ps_last_src_size,
                (int)ps_last_apply_ms);
     }
     else
     {
         ps_set_status("error %d", r);
-        statusbar_message("PicStyles: failed", 5000);
+        ps_statusbar("PicStyles: failed", 5000);
         ps_log("failed %d (%s) src=%s size=%d",
                 r, ps_error_name(r), path, (int)ps_last_src_size);
     }
 
     ps_busy = 0;
+}
+
+/* Auto post worker.  The capture hook only sets ps_auto_pending(); this task
+ * waits for the file to appear and reuses the manual apply path. */
+static void ps_auto_task(void *unused)
+{
+    (void)unused;
+
+    ps_auto_alive = 1;
+
+    while (!ps_auto_stop && !ml_shutdown_requested)
+    {
+        msleep(500);
+
+        if (!ps_auto_post)
+            continue;
+
+        /* Establish a baseline once so old photos are not treated as new. */
+        if (ps_auto_last[0] == 0 && !ps_auto_pending)
+        {
+            if (!ps_busy && !lens_info.job_state && !gui_menu_shown() &&
+                !PLAY_MODE && !QR_MODE)
+            {
+                char base[128];
+                if (ps_scan_newest_jpeg(base, sizeof(base)))
+                    snprintf(ps_auto_last, sizeof(ps_auto_last), "%s", base);
+            }
+            continue;
+        }
+
+        if (!ps_auto_pending)
+            continue;
+
+        if (ps_busy || lens_info.job_state || gui_menu_shown() ||
+            PLAY_MODE || QR_MODE)
+            continue;
+
+        /* The hook runs before the file is closed; wait for a new name. */
+        char path[128];
+        int found = 0;
+
+        for (int i = 0; i < 20 && !found; i++)
+        {
+            if (ps_scan_newest_jpeg(path, sizeof(path)) &&
+                (ps_auto_last[0] == 0 || strcmp(path, ps_auto_last) != 0))
+                found = 1;
+            else
+                msleep(250);
+        }
+
+        if (!found)
+        {
+            ps_auto_pending = 0;
+            continue;
+        }
+
+        ps_auto_pending = 0;
+        snprintf(ps_auto_last, sizeof(ps_auto_last), "%s", path);
+
+        if (ps_auto_stop || ml_shutdown_requested)
+            break;
+
+        ps_log("auto: apply %s", path);
+        ps_apply_task(0);
+    }
+
+    ps_auto_alive = 0;
 }
 
 static MENU_UPDATE_FUNC(ps_hw_display)
@@ -295,6 +380,7 @@ MENU_UPDATE_FUNC(ps_cap_q1_display);
 MENU_UPDATE_FUNC(ps_cap_q23_display);
 extern int ps_cap_rows_limit;
 extern int ps_cap_dry;
+extern int ps_cap_cache;
 extern const char *ps_cap_rows_choices[];
 
 static uint32_t ps_code_pack(const char *code)
@@ -787,6 +873,9 @@ static unsigned int ps_quality_cbr(unsigned int ctx)
     if (ps_cap_enabled && !ml_shutdown_requested && !lens_info.job_state)
         ps_capture_refresh_quality();
 
+    if (!ml_shutdown_requested && !lens_info.job_state)
+        ps_capture_log_flush();
+
     return CBR_RET_CONTINUE;
 }
 
@@ -813,6 +902,14 @@ static struct menu_entry ps_debug_children[] =
         .max = 1,
         .choices = CHOICES("OFF", "ON"),
         .help = "Debug: count hook entries without writing the frame.",
+    },
+    {
+        .name = "Capture cache",
+        .priv = &ps_cap_cache,
+        .max = 1,
+        .choices = CHOICES("OFF", "ON"),
+        .help = "Write the styled frame through the cacheable alias.",
+        .help2 = "Per-line flush; test with Capture rows first.",
     },
     {
         .name = "Quality 2f",
@@ -843,6 +940,25 @@ static struct menu_entry ps_debug_children[] =
     MENU_EOL,
 };
 
+static MENU_SELECT_FUNC(ps_auto_toggle)
+{
+    (void)priv;
+    (void)delta;
+
+    ps_auto_post = !ps_auto_post;
+    if (ps_auto_post)
+        ps_auto_pending = 0;
+
+    /* The JpegEncodePath patch is shared with the capture hook: it stays
+     * installed while either option is on. */
+    ps_capture_refresh_install();
+}
+
+static MENU_UPDATE_FUNC(ps_auto_display)
+{
+    MENU_SET_VALUE(ps_auto_post ? "ON" : "OFF");
+}
+
 static struct menu_entry ps_menu_children[] =
 {
     {
@@ -860,6 +976,21 @@ static struct menu_entry ps_menu_children[] =
         .update = ps_cap_display,
         .help = "Apply the selected style before JPEG encode; also applies WB/ISO.",
         .help2 = "JPEG only; RAW/RAW+JPEG skipped. Adds ~9 s.",
+    },
+    {
+        .name = "Auto post",
+        .select = ps_auto_toggle,
+        .update = ps_auto_display,
+        .help = "Style each new JPEG after it is written to the card.",
+        .help2 = "Uses the current style/model/scale. Capture hook wins if ON.",
+    },
+    {
+        .name = "Progress screen",
+        .priv = &ps_progress_screen,
+        .max = 1,
+        .choices = CHOICES("OFF", "ON"),
+        .help = "Full-screen 'Applying <style>' page during post processing.",
+        .help2 = "ON hides the view for a few seconds; OFF keeps the status bar.",
     },
     {
         .name = "Status",
@@ -970,7 +1101,7 @@ static unsigned int ps_post_init(void)
      * Picture Styles menu is opened.  Load user styles now so a saved user
      * style index still resolves on that shot.  The menu reloads later if this
      * early attempt failed (card not ready). */
-    if (ps_cap_enabled)
+    if (ps_cap_enabled || ps_auto_post)
         ps_styles_load();
 
     ps_styles_refresh_menu();
@@ -982,15 +1113,31 @@ static unsigned int ps_post_init(void)
     menu_add("Shoot", ps_menu, COUNT(ps_menu));
 
     ps_editor_init();
+
+    ps_auto_stop = 0;
+    ps_auto_alive = 0;
+    ps_auto_last[0] = 0;
+    ps_auto_pending = 0;
+    if (!task_create("ps_auto", 0x1b, 0x4000, ps_auto_task, 0))
+        ps_log("auto: task create failed");
+
+    ps_overlay_init();
+
     return 0;
 }
 
 static unsigned int ps_post_deinit(void)
 {
     ps_post_cancel = 1;
+    ps_auto_stop = 1;
 
     for (int i = 0; i < 200 && ps_busy; i++)
         msleep(50);
+
+    for (int i = 0; i < 100 && ps_auto_alive; i++)
+        msleep(50);
+
+    ps_overlay_deinit();
 
     /* Do not touch camera properties during a shutdown; the saved state is
      * persistent, so a later explicit unload can still restore it. */
@@ -1024,6 +1171,9 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(ps_wbiso_on)
     MODULE_CONFIG(ps_post_model)
     MODULE_CONFIG(ps_post_scale)
+    MODULE_CONFIG(ps_cap_cache)
+    MODULE_CONFIG(ps_auto_post)
+    MODULE_CONFIG(ps_progress_screen)
 #ifdef FEATURE_ROM_JPEG_DECODER
     MODULE_CONFIG(ps_hw_jpeg)
     MODULE_CONFIG(ps_hw_max_kb)

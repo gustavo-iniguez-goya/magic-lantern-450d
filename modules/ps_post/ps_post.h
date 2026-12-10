@@ -126,6 +126,26 @@ extern int ps_hw_max_kb;
 /* Elapsed milliseconds of the last Apply to last JPEG run. */
 extern uint32_t ps_last_apply_ms;
 
+/* Flush the capture hook's per-shot log line from a safe task. */
+void ps_capture_log_flush(void);
+
+/* Auto post: style each new JPEG after it is written. */
+extern int ps_auto_post;
+extern volatile int ps_auto_pending;
+void ps_capture_refresh_install(void);
+
+/* Full-screen progress page. */
+extern int ps_progress_screen;
+void ps_overlay_init(void);
+void ps_overlay_deinit(void);
+void ps_overlay_show(const ps_style_t *style);
+void ps_overlay_stage(const char *stage);
+void ps_overlay_hide(void);
+int ps_overlay_active(void);
+
+/* Status bar helper: suppressed while the progress page is active. */
+void ps_statusbar(const char *msg, int duration);
+
 /* Loaded user styles.  The name/code pointers point into the static buffers
  * owned by ps_post_store.c. */
 extern ps_style_t ps_user_styles[PS_MAX_USER_STYLES];

@@ -71,8 +71,19 @@ static volatile uint32_t ps_cap_last_sig;
 static volatile uint32_t ps_cap_q1;
 static volatile uint32_t ps_cap_q2;
 static volatile uint32_t ps_cap_q3;
+static volatile uint32_t ps_auto_last_ms;
+static volatile int ps_cap_log_pending;
+static volatile uint32_t ps_cap_log_q2;
+static volatile uint32_t ps_cap_log_base;
+static volatile uint32_t ps_cap_log_guard;
+static volatile int ps_cap_log_rows;
+static volatile int ps_cap_log_cache;
+static volatile int ps_cap_log_calls;
+static volatile int ps_cap_log_applied;
+static volatile int ps_cap_log_ms;
 int ps_cap_rows_limit;
 int ps_cap_dry;
+extern int ps_cap_cache;      /* CONFIG_INT in ps_post.c */
 
 /* The 450D keeps the remembered JPEG size in PROP_PIC_QUALITY (2f) and
  * PROP_PIC_QUALITY3 (31) even when the camera is set to RAW.  Only
@@ -549,6 +560,54 @@ static void ps_cap_row(uint32_t base, const ps_cap_ctx *c, int amt)
     }
 }
 
+/* Cached-line variant: read and write the frame through the cacheable alias
+ * and flush only the frame's own lines.  A global clean_d_cache() would
+ * discard ROM data fakes used by other patches; the per-line maintenance
+ * does not touch them. */
+static void ps_cap_row_cached(uint32_t base, const ps_cap_ctx *c, int amt)
+{
+    uintptr_t ca = (uintptr_t)base & ~(uintptr_t)0x10000000u;
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)ca;
+    uint32_t n = PS_FRAME_STRIDE / 4;   /* 2136 words = 267 lines */
+
+    /* Canon wrote the frame through the uncached alias; drop stale lines
+     * before the CPU reads it. */
+    for (uint32_t off = 0; off < PS_FRAME_STRIDE; off += 32)
+        clean_invalidate_d_cache_line((void *)(ca + off));
+
+    uint32_t wprev = 0;
+    uint32_t wcur = ps_cap_word(p[0], c);
+    uint32_t wnext = (n > 1) ? ps_cap_word(p[1], c) : 0;
+
+    for (uint32_t i = 0; i < n; i++)
+    {
+        int y0 = (int)((wcur >> 8) & 0xFF);
+        int y1 = (int)((wcur >> 24) & 0xFF);
+
+        if (amt > 0)
+        {
+            int prev0 = (i > 0) ? (int)((wprev >> 24) & 0xFF) : y0;
+            int next1 = (i + 1 < n) ? (int)((wnext >> 8) & 0xFF) : y1;
+            int o0 = y0;
+
+            y0 = ps_cap_sharp(y0, prev0, y1, amt, c->sharp_thr);
+            y1 = ps_cap_sharp(y1, o0, next1, amt, c->sharp_thr);
+        }
+
+        p[i] = (wcur & 0x00FF00FFu)
+             | ((uint32_t)y0 << 8)
+             | ((uint32_t)y1 << 24);
+
+        wprev = wcur;
+        wcur = wnext;
+        if (i + 2 < n)
+            wnext = ps_cap_word(p[i + 2], c);
+
+        if ((i & 7) == 7)
+            clean_invalidate_d_cache_line((void *)(ca + (i & ~7u) * 4));
+    }
+}
+
 /* Cheap content signature of the frame, from sampled luma bytes.  Used to
  * detect repeat entries for the same frame within one shot. */
 static uint32_t ps_cap_sig(uint32_t base)
@@ -597,6 +656,21 @@ void ps_capture_apply(uint32_t *regs)
     {
         ps_cap_guard = 0x200;
         ps_cap_last_ms = 0;
+        return;
+    }
+
+    /* Auto post observer: the same patch is kept installed while auto post
+     * is on, but it only marks the shot.  The worker task waits for the file
+     * to appear and runs the post path. */
+    if (ps_auto_post && !ps_cap_enabled)
+    {
+        uint32_t now = (uint32_t)get_ms_clock_value();
+        if ((uint32_t)(now - ps_auto_last_ms) > 1000)
+        {
+            ps_auto_pending = 1;
+            ps_auto_last_ms = now;
+        }
+        ps_cap_guard = 0x800;
         return;
     }
 
@@ -661,7 +735,15 @@ void ps_capture_apply(uint32_t *regs)
     uint32_t t0 = (uint32_t)get_ms_clock_value();
 
     for (uint32_t r = 0; r < rows; r++)
-        ps_cap_row(base + r * PS_FRAME_STRIDE, &ctx, amt);
+    {
+        if (ps_cap_cache)
+            ps_cap_row_cached(base + r * PS_FRAME_STRIDE, &ctx, amt);
+        else
+            ps_cap_row(base + r * PS_FRAME_STRIDE, &ctx, amt);
+    }
+
+    if (ps_cap_cache)
+        drain_write_buffer();
 
     /* The frame is the uncached alias (0x10A14E40 = UNCACHEABLE(0x00A14E40)),
      * so the stores are already in DRAM.  A global clean_d_cache() here would
@@ -671,6 +753,39 @@ void ps_capture_apply(uint32_t *regs)
     ps_cap_total_ms += ps_cap_last_ms;
     ps_cap_applied++;
     ps_cap_last_sig = ps_cap_sig(base);
+
+    /* Do not log from the capture context: FIO can block.  Snapshot the
+     * values and let ps_quality_cbr() write the line from the clock task. */
+    ps_cap_log_q2 = q2;
+    ps_cap_log_base = base;
+    ps_cap_log_guard = ps_cap_guard;
+    ps_cap_log_rows = (int)rows;
+    ps_cap_log_cache = ps_cap_cache;
+    ps_cap_log_calls = (int)ps_cap_calls;
+    ps_cap_log_applied = (int)ps_cap_applied;
+    ps_cap_log_ms = (int)ps_cap_last_ms;
+    ps_cap_log_pending = 1;
+}
+
+void ps_capture_log_flush(void)
+{
+    if (!ps_cap_log_pending)
+        return;
+
+    ps_cap_log_pending = 0;
+
+    uint32_t q2 = ps_cap_log_q2;
+    uint32_t base = ps_cap_log_base;
+    uint32_t guard = ps_cap_log_guard;
+    int rows = ps_cap_log_rows;
+    int cache = ps_cap_log_cache;
+    int calls = ps_cap_log_calls;
+    int applied = ps_cap_log_applied;
+    int ms = ps_cap_log_ms;
+
+    ps_log("capture: q2=%x base=%x g=%x rows=%d cache=%d i=%d a=%d ms=%d",
+           (unsigned)q2, (unsigned)base, (unsigned)guard,
+           rows, cache, calls, applied, ms);
 }
 
 /* Entered from the 0xFFEC0060 trampoline, i.e. before JpegEncodePath's own
@@ -807,6 +922,27 @@ MENU_UPDATE_FUNC(ps_cap_q23_display)
     MENU_SET_VALUE("%x %x", (int)ps_cap_q2, (int)ps_cap_q3);
 }
 
+void ps_capture_refresh_install(void)
+{
+    int want = ps_cap_enabled || ps_auto_post;
+
+    if (!want)
+    {
+        ps_cap_remove();
+        return;
+    }
+
+    ps_quality_seed();
+    ps_cap_install();
+
+    if (!ps_cap_installed)
+    {
+        ps_cap_enabled = 0;
+        ps_auto_post = 0;
+        ps_log("capture hook: patch failed; hook and auto post off");
+    }
+}
+
 MENU_SELECT_FUNC(ps_cap_toggle)
 {
     (void)priv;
@@ -824,17 +960,9 @@ MENU_SELECT_FUNC(ps_cap_toggle)
     ps_cap_q2 = 0;
     ps_cap_q3 = 0;
 
-    if (ps_cap_enabled)
-    {
-        ps_quality_seed();
-        ps_cap_install();
-        if (!ps_cap_installed)
-            ps_cap_enabled = 0;  /* keep the menu honest if patching failed */
-    }
-    else
-    {
-        ps_cap_remove();
-    }
+    /* The patch is shared with Auto post.  Turning the style hook off keeps
+     * it installed while auto post is on. */
+    ps_capture_refresh_install();
 
     /* Apply the current style's WB/ISO when the hook becomes active, or
      * restore the pre-style state when it is turned off. */
@@ -846,15 +974,9 @@ void ps_capture_init(void)
     ps_cap_installed = 0;
 
     /* CONFIG_INT values are loaded before module init, so a persisted hook
-     * can be installed at boot.  If patching fails, clear the setting so the
-     * menu does not claim the hook is active. */
-    if (ps_cap_enabled)
-    {
-        ps_quality_seed();
-        ps_cap_install();
-        if (!ps_cap_installed)
-            ps_cap_enabled = 0;
-    }
+     * or auto post can be installed at boot.  If patching fails, clear both
+     * settings so the menu does not claim they are active. */
+    ps_capture_refresh_install();
 }
 
 void ps_capture_deinit(void)

@@ -26,6 +26,12 @@ values before copying.
 `.PST` files.  After changing any `.PST`, run `build_styles.py --html` to
 regenerate its preset array.
 
+An optional progress-page icon can sit next to a style source as
+`<stem>.bmp`.  `build_styles.py --dist` copies it to `CODE.BMP`; the module
+decodes uncompressed 4/8/24/32-bit BMPs directly and maps their colours to
+the ML 16-colour palette.  Without an icon, the progress page draws a
+generated film strip from the style's own colours.
+
 `PS_MAX_USER_STYLES` is 32; the 14 distributed styles leave room for user
 styles.  The module loads only the first `*.PST` files it finds in the folder
 and stops at 32.

@@ -233,6 +233,22 @@ def copy_dist(styles, files, dist_dir):
         out = os.path.join(dist_dir, st["code"] + ".PST")
         shutil.copyfile(path, out)
 
+        # Optional progress-page icon, named after the style code.  The module
+        # draws it with the ML palette, so it must be an 8-bit BMP whose pixel
+        # values are palette indices 0..15.
+        icon = os.path.splitext(path)[0] + ".bmp"
+        if os.path.exists(icon):
+            with open(icon, "rb") as f:
+                hdr = f.read(54)
+            if len(hdr) < 54 or hdr[0:2] != b"BM":
+                fail("%s: not a BMP" % icon)
+            bpp = int.from_bytes(hdr[28:30], "little")
+            comp = int.from_bytes(hdr[30:34], "little")
+            if bpp not in (4, 8, 24, 32) or comp != 0:
+                fail("%s: icon must be an uncompressed 4/8/24/32-bit BMP"
+                     % icon)
+            shutil.copyfile(icon, os.path.join(dist_dir, st["code"] + ".BMP"))
+
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))

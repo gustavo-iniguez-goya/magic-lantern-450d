@@ -311,11 +311,33 @@ set are documented in
   The choice is saved; when enabled it is installed at module load and also
   applies the style's camera WB/ISO.  JPEG only; RAW-only and RAW+JPEG shots
   are skipped.
+* `Auto post` - style each new JPEG after it is written to the card.  The
+  JpegEncodePath patch stays installed in observe mode and a module task runs
+  the same post path as `Apply to last JPEG`, with the current style, model
+  and scale.  The output is `DCIM/PSTYLE`; the original stays untouched.
+  JPEG only; RAW and RAW+JPEG are skipped.  If the capture hook is also ON,
+  the hook wins and auto post does nothing.
+* `Progress screen` - during post processing, show a black full-screen page
+  with an icon, `Applying <style> picture style` and the current stage.  An
+  optional `ML/PSTYLES/<CODE>.BMP` is decoded directly: uncompressed
+  4/8/24/32-bit BMPs are accepted, the BMP palette is read for 4/8-bit files,
+  and colours are mapped to the nearest ML 16-colour entry.  Without an icon,
+  a generated film strip uses the style's shadow, mid and highlight colours.
+  The page is rendered into the idle buffer and repainted every 20 ms
+  following `platform/450D.110/docs/PHOTO_MODE_WINDOWS.md`.  Status-bar
+  messages are suppressed while the page is visible.  OFF keeps the status
+  bar and leaves the view usable.  Default ON.
 * `Capture debug` - capture diagnostics:
   * `Log` - append results to `A:/ML/LOGS/PSTYLE.LOG` or
     `B:/ML/LOGS/PSTYLE.LOG`.
   * `Capture rows` - limit how many rows the hook writes (`ALL` is normal).
   * `Capture dry` - count hook entries without writing the frame.
+  * `Capture cache` - write the styled frame through the cacheable alias and
+    flush only the frame's own cache lines.  The choice is saved.  Test with
+    `Capture rows` first.  The uncached path writes straight to DRAM and
+    avoids all cache maintenance; the cached path is faster but touches the
+    frame lines only, never the ROM data fakes.  `PSTYLE.LOG` gets one
+    `capture: q2=... rows=... cache=... ms=...` line per applied frame.
   * `Quality 2f`, `Quality 2/3` - the quality words seen at the last encoder
     entry.  The second word (property 30) is the actual capture format:
     `3010000` JPEG, `3060000` RAW, `3070000` RAW+JPEG.

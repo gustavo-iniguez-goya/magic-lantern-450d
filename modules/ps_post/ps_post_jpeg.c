@@ -685,7 +685,8 @@ static int ps_process_jpeg_native(const char* path,
     if (has_split) ctx.flags |= PS_F_SPLIT;
     if (has_tone) ctx.flags |= PS_F_TONE;
 
-    statusbar_message("PicStyles: styling", 0);
+    ps_statusbar("PicStyles: styling", 0);
+    ps_overlay_stage("Styling");
 
     uint32_t t_style = get_ms_clock_value();
 
@@ -777,7 +778,8 @@ static int ps_process_jpeg_native(const char* path,
 
     ps_t_style_ms = get_ms_clock_value() - t_style;
 
-    statusbar_message("PicStyles: sharpening", 0);
+    ps_statusbar("PicStyles: sharpening", 0);
+    ps_overlay_stage("Sharpening");
     uint32_t t_sharp = get_ms_clock_value();
     int amount = (int)style->sharpness * 32;
     ps_sharpen_yuv(work, w, h, amount, style->sharp_threshold);
@@ -786,7 +788,8 @@ static int ps_process_jpeg_native(const char* path,
     /* Make the styled frame visible to the hardware encoder. */
     ml_dma_commit(work);
 
-    statusbar_message("PicStyles: encoding", 0);
+    ps_statusbar("PicStyles: encoding", 0);
+    ps_overlay_stage("Encoding");
     uint8_t* jpg = yuv12_alloc(PS_JPEG_MAX);
     if (!jpg)
     {
@@ -818,7 +821,8 @@ static int ps_process_jpeg_native(const char* path,
         return -101;
     }
 
-    statusbar_message("PicStyles: writing", 0);
+    ps_statusbar("PicStyles: writing", 0);
+    ps_overlay_stage("Writing");
     uint32_t t_write = get_ms_clock_value();
     FILE* of = FIO_CreateFile(out_path);
     if (!of)
@@ -893,7 +897,8 @@ static int ps_process_jpeg_fast(const char* path, const ps_style_t* style,
     if (amt > 255)
         amt = 255;
 
-    statusbar_message("PicStyles: styling (YUV)", 0);
+    ps_statusbar("PicStyles: styling (YUV)", 0);
+    ps_overlay_stage("Styling");
 
     uint32_t t_style = get_ms_clock_value();
 
@@ -915,7 +920,8 @@ static int ps_process_jpeg_fast(const char* path, const ps_style_t* style,
 
     ml_dma_commit(work);
 
-    statusbar_message("PicStyles: encoding", 0);
+    ps_statusbar("PicStyles: encoding", 0);
+    ps_overlay_stage("Encoding");
     uint8_t* jpg = yuv12_alloc(PS_JPEG_MAX);
     if (!jpg)
     {
@@ -947,7 +953,8 @@ static int ps_process_jpeg_fast(const char* path, const ps_style_t* style,
         return -101;
     }
 
-    statusbar_message("PicStyles: writing", 0);
+    ps_statusbar("PicStyles: writing", 0);
+    ps_overlay_stage("Writing");
     uint32_t t_write = get_ms_clock_value();
     FILE* of = FIO_CreateFile(out_path);
     if (!of)
@@ -992,7 +999,8 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
     if (ps_make_output_path(path, style, out_path, out_len) != 0)
         return -4;
 
-    statusbar_message("PicStyles: reading card", 0);
+    ps_statusbar("PicStyles: reading card", 0);
+    ps_overlay_stage("Reading card");
 
 #ifdef FEATURE_ROM_JPEG_DECODER
     if (ps_hw_jpeg)
@@ -1133,7 +1141,8 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
     ps_t_w = (uint32_t)w4;
     ps_t_h = (uint32_t)h;
 
-    statusbar_message("PicStyles: decoding", 0);
+    ps_statusbar("PicStyles: decoding", 0);
+    ps_overlay_stage("Decoding");
 
     uint32_t t_decode = get_ms_clock_value();
 
@@ -1335,7 +1344,8 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
 decode_done:
     ps_t_decode_ms = get_ms_clock_value() - t_decode;
 
-    statusbar_message("PicStyles: decoding finished", 0);
+    ps_statusbar("PicStyles: decoding finished", 0);
+    ps_overlay_stage("Decoding finished");
     fio_free(src_data);
     src_data = 0;
 
@@ -1351,13 +1361,15 @@ decode_done:
         return -141;
     }
 
-    statusbar_message("PicStyles: sharpening", 0);
+    ps_statusbar("PicStyles: sharpening", 0);
+    ps_overlay_stage("Sharpening");
     uint32_t t_sharp = get_ms_clock_value();
     int amount = (int)style->sharpness * 32;
     ps_sharpen_yuv(yuv, w4, h, amount, style->sharp_threshold);
     ps_t_sharp_ms = get_ms_clock_value() - t_sharp;
 
-    statusbar_message("PicStyles: encoding", 0);
+    ps_statusbar("PicStyles: encoding", 0);
+    ps_overlay_stage("Encoding");
 
     uint8_t *jpg = yuv12_alloc(PS_JPEG_MAX);
     if (!jpg)
@@ -1391,7 +1403,8 @@ decode_done:
         return -101;
     }
 
-    statusbar_message("PicStyles: writing", 0);
+    ps_statusbar("PicStyles: writing", 0);
+    ps_overlay_stage("Writing");
     uint32_t t_write = get_ms_clock_value();
 
     FILE *of = FIO_CreateFile(out_path);

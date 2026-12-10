@@ -6,7 +6,7 @@ TOP_DIR=../..
 
 MODULE_NAME=ps_post
 MODULE_OBJS=ps_post.o ps_post_jpeg.o ps_post_style.o ps_post_store.o \
-            ps_post_editor.o ps_post_capture.o picojpeg.o
+            ps_post_editor.o ps_post_capture.o ps_post_overlay.o picojpeg.o
 
 # Module builds do not inherit CONFIG_450D from the core build.  This module
 # is 450D-only and needs the direct WB property writes and 450D ISO helpers.
