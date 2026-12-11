@@ -950,6 +950,13 @@ MENU_SELECT_FUNC(ps_cap_toggle)
 
     ps_cap_enabled = !ps_cap_enabled;
 
+    if (ps_cap_enabled)
+    {
+        /* Auto post and the capture hook are mutually exclusive. */
+        ps_auto_post = 0;
+        ps_auto_pending = 0;
+    }
+
     ps_cap_calls = 0;
     ps_cap_applied = 0;
     ps_cap_total_ms = 0;

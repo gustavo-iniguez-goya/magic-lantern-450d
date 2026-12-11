@@ -29,6 +29,7 @@ volatile int ps_auto_pending;
 static volatile int ps_auto_stop;
 static volatile int ps_auto_alive;
 static char ps_auto_last[128];
+static uint32_t ps_auto_baseline_ms;
 
 int ps_style_idx;
 CONFIG_INT("ps_post.style_code", ps_style_code, 0);
@@ -44,9 +45,9 @@ int ps_hw_max_kb;
 CONFIG_INT("ps_post.log", ps_log_enabled, 0);
 CONFIG_INT("ps_post.capture", ps_cap_enabled, 0);
 CONFIG_INT("ps_post.cap_cache", ps_cap_cache, 0);
-CONFIG_INT("ps_post.auto", ps_auto_post, 0);
+CONFIG_INT("ps_post.auto", ps_auto_post, 1);
 CONFIG_INT("ps_post.progress", ps_progress_screen, 1);
-CONFIG_INT("ps_post.model", ps_post_model, 0);
+CONFIG_INT("ps_post.model", ps_post_model, 1);
 CONFIG_INT("ps_post.scale", ps_post_scale, 0);
 CONFIG_INT("ps_post.wbiso", ps_wbiso_on, 1);
 
@@ -295,9 +296,12 @@ static void ps_auto_task(void *unused)
         /* Establish a baseline once so old photos are not treated as new. */
         if (ps_auto_last[0] == 0 && !ps_auto_pending)
         {
+            uint32_t now = get_ms_clock_value();
             if (!ps_busy && !lens_info.job_state && !gui_menu_shown() &&
-                !PLAY_MODE && !QR_MODE)
+                !PLAY_MODE && !QR_MODE &&
+                (uint32_t)(now - ps_auto_baseline_ms) >= 5000)
             {
+                ps_auto_baseline_ms = now;
                 char base[128];
                 if (ps_scan_newest_jpeg(base, sizeof(base)))
                     snprintf(ps_auto_last, sizeof(ps_auto_last), "%s", base);
@@ -646,13 +650,80 @@ static MENU_SELECT_FUNC(ps_wb_shift_test)
 #endif
 }
 
-static void ps_cam_apply(const ps_style_t *st)
+/* If the camera WB/ISO was changed outside the module while a style value was
+ * applied, make the current values the new baseline before applying another
+ * style.  This is what "restore to the latest known value" means after a
+ * manual change. */
+static void ps_cam_resync_saved(void)
 {
-    if (!st || !ps_wbiso_on || !ps_cap_enabled)
+    if (!ps_cam_saved)
         return;
+
+    int changed = 0;
+
+    if (ps_app_wb)
+    {
+        if ((int)lens_info.wb_mode != ps_app_wb_mode ||
+            (int)lens_info.wbs_gm != ps_app_gm ||
+            (int)lens_info.wbs_ba != ps_app_ba)
+            changed = 1;
+    }
+
+    if (ps_app_iso && (int)lens_info.raw_iso != ps_app_iso_raw)
+        changed = 1;
+
+    if (!changed)
+        return;
+
+    ps_save_wb_mode = (int)lens_info.wb_mode;
+    ps_save_gm = (int)lens_info.wbs_gm;
+    ps_save_ba = (int)lens_info.wbs_ba;
+    ps_save_iso = (int)lens_info.raw_iso;
+    ps_app_wb = 0;
+    ps_app_iso = 0;
+
+    ps_log("camera resync: wb=%d gm=%d ba=%d iso=%d",
+           ps_save_wb_mode, ps_save_gm, ps_save_ba, ps_save_iso);
+}
+
+/* A style without `wb_*` fields must not inherit the previous style's WB.
+ * Restore the value saved before the first style WB change; when no baseline
+ * is known and the style was selected explicitly from the menu, fall back to
+ * Auto WB. */
+static void ps_cam_wb_unstyled(int explicit)
+{
+    if (ps_app_wb && ps_cam_saved)
+    {
+        int mode = (ps_save_wb_mode == WB_KELVIN) ? WB_CUSTOM : ps_save_wb_mode;
+
+        ps_wb_set_mode(mode);
+        ps_wb_set_shift(ps_save_gm, ps_save_ba);
+        ps_app_wb = 0;
+        ps_log("camera WB style without WB: restored mode=%d gm=%d ba=%d",
+               mode, ps_save_gm, ps_save_ba);
+    }
+    else if (explicit && !ps_cam_saved)
+    {
+        ps_wb_set_mode(WB_AUTO);
+        ps_wb_set_shift(0, 0);
+        ps_app_wb = 0;
+        ps_log("camera WB style without WB: no saved value, using Auto");
+    }
+}
+
+static void ps_cam_apply(const ps_style_t *st, int explicit)
+{
+    if (!st || !ps_wbiso_on || (!ps_cap_enabled && !ps_auto_post))
+        return;
+
+    ps_cam_resync_saved();
 
     int want_wb = st->wb_mode >= 0;
     int want_iso = st->iso >= 0;
+
+    if (!want_wb)
+        ps_cam_wb_unstyled(explicit);
+
     if (!want_wb && !want_iso)
         return;
 
@@ -764,8 +835,8 @@ void ps_cam_hook_changed(void)
 {
     ps_cam_apply_pending = 0;
 
-    if (ps_cap_enabled)
-        ps_cam_apply(ps_style_get(ps_style_idx));
+    if (ps_cap_enabled || ps_auto_post)
+        ps_cam_apply(ps_style_get(ps_style_idx), 0);
     else
         ps_cam_restore();
 }
@@ -804,7 +875,7 @@ static MENU_SELECT_FUNC(ps_style_select)
 
     ps_set_style_index(idx);
     ps_cam_apply_pending = 0;
-    ps_cam_apply(ps_style_get(idx));
+    ps_cam_apply(ps_style_get(idx), 1);
 }
 
 void ps_styles_refresh_menu(void)
@@ -863,8 +934,8 @@ static unsigned int ps_quality_cbr(unsigned int ctx)
     if (ps_cam_apply_pending && !ml_shutdown_requested && !lens_info.job_state)
     {
         ps_cam_apply_pending = 0;
-        if (ps_cap_enabled)
-            ps_cam_apply(ps_style_get(ps_style_idx));
+        if (ps_cap_enabled || ps_auto_post)
+            ps_cam_apply(ps_style_get(ps_style_idx), 0);
     }
 
     /* Re-read property 30 even when Canon did not notify the module.  Do not
@@ -946,12 +1017,25 @@ static MENU_SELECT_FUNC(ps_auto_toggle)
     (void)delta;
 
     ps_auto_post = !ps_auto_post;
+
     if (ps_auto_post)
+    {
         ps_auto_pending = 0;
+
+        /* Auto post and the capture hook are mutually exclusive.  Turning
+         * this on releases the capture hook; WB/ISO follows the style while
+         * either mode is active. */
+        if (ps_cap_enabled)
+            ps_cap_enabled = 0;
+    }
 
     /* The JpegEncodePath patch is shared with the capture hook: it stays
      * installed while either option is on. */
     ps_capture_refresh_install();
+
+    /* Apply the current style's WB/ISO when auto post becomes active, or
+     * restore the saved state when it becomes inactive. */
+    ps_cam_hook_changed();
 }
 
 static MENU_UPDATE_FUNC(ps_auto_display)
@@ -959,30 +1043,14 @@ static MENU_UPDATE_FUNC(ps_auto_display)
     MENU_SET_VALUE(ps_auto_post ? "ON" : "OFF");
 }
 
-static struct menu_entry ps_menu_children[] =
+static struct menu_entry ps_options_children[] =
 {
-    {
-        .name = "Style",
-        .priv = &ps_style_idx,
-        .max = 0,
-        .select = ps_style_select,
-        .update = ps_style_update,
-        .help = "Tone curve, colour gains, saturation and sharpness.",
-        .help2 = "Loaded from B:/ML/PSTYLES.",
-    },
-    {
-        .name = "Capture hook",
-        .select = ps_cap_toggle,
-        .update = ps_cap_display,
-        .help = "Apply the selected style before JPEG encode; also applies WB/ISO.",
-        .help2 = "JPEG only; RAW/RAW+JPEG skipped. Adds ~9 s.",
-    },
     {
         .name = "Auto post",
         .select = ps_auto_toggle,
         .update = ps_auto_display,
         .help = "Style each new JPEG after it is written to the card.",
-        .help2 = "Uses the current style/model/scale. Capture hook wins if ON.",
+        .help2 = "Uses the current style/model/scale. Turns Capture hook off.",
     },
     {
         .name = "Progress screen",
@@ -991,18 +1059,6 @@ static struct menu_entry ps_menu_children[] =
         .choices = CHOICES("OFF", "ON"),
         .help = "Full-screen 'Applying <style>' page during post processing.",
         .help2 = "ON hides the view for a few seconds; OFF keeps the status bar.",
-    },
-    {
-        .name = "Status",
-        .update = ps_status_display,
-        .help = "Last result. Warnings are shown here only.",
-    },
-    {
-        .name = "Apply to last JPEG",
-        .select = run_in_separate_task,
-        .priv = ps_apply_task,
-        .help = "Process the newest JPG in DCIM/NNNNCANON folders.",
-        .help2 = "Writes DCIM/PSTYLE/NAME_CODE.JPG.",
     },
     {
         .name = "Hardware JPEG",
@@ -1035,7 +1091,48 @@ static struct menu_entry ps_menu_children[] =
         .priv = &ps_wbiso_on,
         .max = 1,
         .choices = CHOICES("OFF", "ON"),
-        .help = "Apply the style's camera WB and ISO when the style changes; requires the capture hook.",
+        .help = "Apply the style's camera WB and ISO when the style changes.",
+        .help2 = "Requires Capture hook or Auto post.",
+    },
+    MENU_EOL,
+};
+
+static struct menu_entry ps_menu_children[] =
+{
+    {
+        .name = "Style",
+        .priv = &ps_style_idx,
+        .max = 0,
+        .select = ps_style_select,
+        .update = ps_style_update,
+        .help = "Tone curve, colour gains, saturation and sharpness.",
+        .help2 = "Loaded from B:/ML/PSTYLES.",
+    },
+    {
+        .name = "Capture hook",
+        .select = ps_cap_toggle,
+        .update = ps_cap_display,
+        .help = "Apply the selected style before JPEG encode; also applies WB/ISO.",
+        .help2 = "Turning this on turns Auto post off. JPEG only; RAW skipped.",
+    },
+    {
+        .name = "Post options",
+        .select = menu_open_submenu,
+        .children = ps_options_children,
+        .icon_type = IT_SUBMENU,
+        .help = "Auto post, progress page and post-processing options.",
+    },
+    {
+        .name = "Status",
+        .update = ps_status_display,
+        .help = "Last result. Warnings are shown here only.",
+    },
+    {
+        .name = "Apply to last JPEG",
+        .select = run_in_separate_task,
+        .priv = ps_apply_task,
+        .help = "Process the newest JPG in DCIM/NNNNCANON folders.",
+        .help2 = "Writes DCIM/PSTYLE/NAME_CODE.JPG.",
     },
     {
         .name = "Restore camera WB/ISO",
@@ -1106,9 +1203,10 @@ static unsigned int ps_post_init(void)
 
     ps_styles_refresh_menu();
 
-    /* If the hook is persisted ON, configure the camera for the resolved
-     * style once the property system is ready (first clock tick). */
-    ps_cam_apply_pending = ps_cap_enabled && ps_wbiso_on;
+    /* If the capture hook or auto post is persisted ON, configure the camera
+     * for the resolved style once the property system is ready (first clock
+     * tick). */
+    ps_cam_apply_pending = (ps_cap_enabled || ps_auto_post) && ps_wbiso_on;
 
     menu_add("Shoot", ps_menu, COUNT(ps_menu));
 
@@ -1117,6 +1215,7 @@ static unsigned int ps_post_init(void)
     ps_auto_stop = 0;
     ps_auto_alive = 0;
     ps_auto_last[0] = 0;
+    ps_auto_baseline_ms = 0;
     ps_auto_pending = 0;
     if (!task_create("ps_auto", 0x1b, 0x4000, ps_auto_task, 0))
         ps_log("auto: task create failed");
