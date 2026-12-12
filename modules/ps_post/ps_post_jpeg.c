@@ -11,6 +11,7 @@
 #include <shoot.h>
 #include <jpeg-rom.h>
 #include <yuv12.h>
+#include <exif-thumb.h>
 #ifdef FEATURE_ROM_JPEG_DECODER
 #include <jpeg-rom-decode.h>
 #endif
@@ -287,6 +288,14 @@ static int ps_make_output_path(const char *src, const ps_style_t *style,
     if (!src || !style || !out || out_len <= 0)
         return -1;
 
+    /* Direct overwrite: the source path is the output path, so the single
+     * encoded JPEG is written over the original. */
+    if (ps_overwrite_src)
+    {
+        int r = snprintf(out, out_len, "%s", src);
+        return (r > 0 && r < out_len) ? 0 : -4;
+    }
+
     const char *slash = strrchr(src, '/');
     const char *dot = strrchr(src, '.');
     if (!dot || (slash && dot < slash))
@@ -306,6 +315,226 @@ static int ps_make_output_path(const char *src, const ps_style_t *style,
     int r = snprintf(out, out_len, "%s:/DCIM/PSTYLE/%s_%s.JPG",
                      ps_card_drive(), basebuf, style->code);
     return (r > 0 && r < out_len) ? 0 : -4;
+}
+
+/* Minimal EXIF APP1 carrying only the source orientation tag.  The ROM
+ * encoder writes a bare JPEG, so this keeps portrait shots upright without
+ * copying the rest of the source EXIF or its stale thumbnail. */
+#define PS_EXIF_APP1_LEN 36
+
+static int ps_out_orientation;
+
+static int ps_source_orientation(const char *path)
+{
+    exif_scan_t scan;
+
+    memset(&scan, 0, sizeof(scan));
+    if (exif_scan_file(path, 0, &scan) != 0)
+        return 0;
+    if (scan.abi_magic != EXIF_SCAN_ABI_MAGIC)
+        return 0;
+
+    int o = scan.orientation;
+    return (o >= 2 && o <= 8) ? o : 0;
+}
+
+static uint32_t ps_add_orientation(uint8_t *jpg, uint32_t size, uint32_t cap)
+{
+    int o = ps_out_orientation;
+
+    if (o < 2 || o > 8)
+        return size;
+    if (!jpg || size < 2 || size + PS_EXIF_APP1_LEN > cap)
+        return size;
+    if (jpg[0] != 0xFF || jpg[1] != 0xD8)
+        return size;
+
+    uint8_t seg[PS_EXIF_APP1_LEN];
+    uint8_t *p = seg;
+
+    *p++ = 0xFF;
+    *p++ = 0xE1;
+    *p++ = 0x00;
+    *p++ = 0x22;                       /* segment length 34 */
+    memcpy(p, "Exif", 4);
+    p += 4;
+    *p++ = 0;
+    *p++ = 0;
+    *p++ = 'I'; *p++ = 'I';            /* little-endian TIFF */
+    *p++ = 0x2A; *p++ = 0x00;
+    *p++ = 0x08; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00;
+    *p++ = 0x01; *p++ = 0x00;          /* one IFD0 entry */
+    *p++ = 0x12; *p++ = 0x01;          /* Orientation */
+    *p++ = 0x03; *p++ = 0x00;          /* SHORT */
+    *p++ = 0x01; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00;
+    *p++ = (uint8_t)ps_out_orientation;
+    *p++ = 0;
+    *p++ = 0;
+    *p++ = 0;
+    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;   /* next IFD */
+
+    if (p != seg + PS_EXIF_APP1_LEN)
+        return size;
+
+    memmove(jpg + 2 + PS_EXIF_APP1_LEN, jpg + 2, size - 2);
+    memcpy(jpg + 2, seg, PS_EXIF_APP1_LEN);
+    return size + PS_EXIF_APP1_LEN;
+}
+
+static int ps_write_output(const char *out_path, uint8_t *jpg, uint32_t size)
+{
+    uint32_t new_size;
+
+    if (!out_path || !jpg || size == 0)
+        return -1;
+
+    new_size = ps_add_orientation(jpg, size, PS_JPEG_MAX);
+    if (new_size != size)
+    {
+        /* The APP1 was inserted with CPU writes; flush those lines before
+         * FIO/DMA reads the buffer. */
+        ml_dma_commit(jpg);
+        size = new_size;
+    }
+
+    if (ps_overwrite_src)
+        ps_log("overwrite %s size=%d orientation=%d", out_path,
+               (int)size, ps_out_orientation);
+
+    FILE *of = FIO_CreateFile(out_path);
+    if (!of)
+        return -102;
+
+    int wrote = FIO_WriteFile(of, jpg, (int)size);
+    FIO_CloseFile(of);
+
+    if (wrote != (int)size)
+    {
+        FIO_RemoveFile(out_path);
+        return -103;
+    }
+
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Canon card index / thumbnail refresh                                      */
+/* ------------------------------------------------------------------------- */
+
+static int ps_parse_jpg_name(const char *name, int *fn);
+
+int ps_refresh_rescan_rc;
+int ps_refresh_rsc_rc;
+
+#ifdef CONFIG_450D
+extern int FC_ReScanFile(uint32_t handle);
+extern int RemoveFileCacheItem(uint32_t handle);
+#endif
+
+static int ps_ci_prefix(const char *s, const char *prefix)
+{
+    if (!s || !prefix)
+        return 0;
+
+    while (*prefix)
+    {
+        char a = *s++;
+        char b = *prefix++;
+
+        if (a >= 'a' && a <= 'z')
+            a -= 'a' - 'A';
+        if (b >= 'a' && b <= 'z')
+            b -= 'a' - 'A';
+        if (a != b)
+            return 0;
+    }
+
+    return 1;
+}
+
+/* Build the packed Canon FC handle for a DCF still:
+ * drive<<30 | object class(1)<<28 | dir<<18 | file<<4 | byFileType.
+ * byFileType 0 means the whole shot (JPG + CR2). */
+static int ps_fc_handle_for_path(const char *path, uint32_t *handle)
+{
+    if (!path || !handle)
+        return 0;
+
+    const char *p = path;
+    int drive = 2;              /* B: on the 450D */
+
+    if (p[0] && p[1] == ':')
+    {
+        if (p[0] == 'A' || p[0] == 'a')
+            drive = 0;
+        else if (p[0] == 'B' || p[0] == 'b')
+            drive = 2;
+        else
+            return 0;
+        p += 2;
+    }
+
+    while (*p == '/')
+        p++;
+    if (!ps_ci_prefix(p, "DCIM/"))
+        return 0;
+    p += 5;
+
+    int dir = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        dir = dir * 10 + (p[i] - '0');
+    }
+    p += 3;
+
+    if (!ps_ci_prefix(p, "CANON"))
+        return 0;
+    p += 5;
+    if (*p != '/')
+        return 0;
+    p++;
+
+    if (strchr(p, '/'))
+        return 0;
+
+    int file = 0;
+    if (!ps_parse_jpg_name(p, &file))
+        return 0;
+
+    *handle = ((uint32_t)drive << 30) | (1u << 28) |
+              ((uint32_t)dir << 18) | ((uint32_t)file << 4);
+    return 1;
+}
+
+int ps_refresh_canon_path(const char *path)
+{
+    ps_refresh_rescan_rc = -1;
+    ps_refresh_rsc_rc = -1;
+
+#ifdef CONFIG_450D
+    uint32_t handle = 0;
+
+    if (!ps_fc_handle_for_path(path, &handle))
+    {
+        ps_log("refresh: not a DCF still %s", path ? path : "?");
+        return 0;
+    }
+
+    ps_overlay_stage("Refreshing");
+    ps_statusbar("PicStyles: refreshing", 0);
+
+    ps_refresh_rescan_rc = FC_ReScanFile(handle);
+    ps_refresh_rsc_rc = RemoveFileCacheItem(handle);
+
+    ps_log("refresh %s handle=%08x rescan=%d rsc=%d",
+           path, (unsigned)handle, ps_refresh_rescan_rc, ps_refresh_rsc_rc);
+    return 1;
+#else
+    (void)path;
+    return 0;
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -824,27 +1053,15 @@ static int ps_process_jpeg_native(const char* path,
     ps_statusbar("PicStyles: writing", 0);
     ps_overlay_stage("Writing");
     uint32_t t_write = get_ms_clock_value();
-    FILE* of = FIO_CreateFile(out_path);
-    if (!of)
-    {
-        yuv12_free(jpg);
-        jpeg_rom_decode_free(&img);
-        return -102;
-    }
-
-    int wrote = FIO_WriteFile(of, jpg, (int)out_size);
-    FIO_CloseFile(of);
+    int wr = ps_write_output(out_path, jpg, out_size);
 
     yuv12_free(jpg);
     jpeg_rom_decode_free(&img);
 
     ps_t_write_ms = get_ms_clock_value() - t_write;
 
-    if (wrote != (int)out_size)
-    {
-        FIO_RemoveFile(out_path);
-        return -103;
-    }
+    if (wr)
+        return wr;
 
     return 0;
 }
@@ -956,27 +1173,15 @@ static int ps_process_jpeg_fast(const char* path, const ps_style_t* style,
     ps_statusbar("PicStyles: writing", 0);
     ps_overlay_stage("Writing");
     uint32_t t_write = get_ms_clock_value();
-    FILE* of = FIO_CreateFile(out_path);
-    if (!of)
-    {
-        yuv12_free(jpg);
-        jpeg_rom_decode_free(&img);
-        return -102;
-    }
-
-    int wrote = FIO_WriteFile(of, jpg, (int)out_size);
-    FIO_CloseFile(of);
+    int wr = ps_write_output(out_path, jpg, out_size);
 
     yuv12_free(jpg);
     jpeg_rom_decode_free(&img);
 
     ps_t_write_ms = get_ms_clock_value() - t_write;
 
-    if (wrote != (int)out_size)
-    {
-        FIO_RemoveFile(out_path);
-        return -103;
-    }
+    if (wr)
+        return wr;
 
     return 0;
 }
@@ -992,6 +1197,7 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
 
     ps_last_src_size = 0;
     ps_last_apply_ms = 0;
+    ps_out_orientation = 0;
     ps_timing_reset();
 
     uint32_t t_start = get_ms_clock_value();
@@ -1017,6 +1223,9 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
 
         ps_last_src_size = size;
 
+        if (ps_overwrite_src)
+            ps_out_orientation = ps_source_orientation(path);
+
         int hr = ps_post_model
                ? ps_process_jpeg_fast(path, style, out_path)
                : ps_process_jpeg_native(path, style, out_path);
@@ -1029,6 +1238,10 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
                (int)ps_t_style_ms, (int)ps_t_sharp_ms,
                (int)ps_t_encode_ms, (int)ps_t_write_ms,
                (int)ps_last_apply_ms);
+
+        if (hr == 0 && ps_overwrite_src && ps_refresh_index)
+            ps_refresh_canon_path(out_path);
+
         return hr;
     }
 #endif
@@ -1045,6 +1258,9 @@ int ps_process_jpeg(const char *path, const ps_style_t *style,
         fio_free(src_data);
         return -90;
     }
+
+    if (ps_overwrite_src)
+        ps_out_orientation = ps_source_orientation(path);
 
 #ifdef FEATURE_ROM_JPEG_DECODER
     if (jpeg_rom_backend_acquire(JPEG_BACKEND_PICO) != JPEG_ROM_DECODE_OK)
@@ -1406,28 +1622,15 @@ decode_done:
     ps_statusbar("PicStyles: writing", 0);
     ps_overlay_stage("Writing");
     uint32_t t_write = get_ms_clock_value();
-
-    FILE *of = FIO_CreateFile(out_path);
-    if (!of)
-    {
-        yuv12_free(jpg);
-        yuv12_free(yuv);
-        return -102;
-    }
-
-    int wrote = FIO_WriteFile(of, jpg, (int)out_size);
-    FIO_CloseFile(of);
+    int wr = ps_write_output(out_path, jpg, out_size);
 
     yuv12_free(jpg);
     yuv12_free(yuv);
 
     ps_t_write_ms = get_ms_clock_value() - t_write;
 
-    if (wrote != (int)out_size)
-    {
-        FIO_RemoveFile(out_path);
-        return -103;
-    }
+    if (wr)
+        return wr;
 
     ps_last_apply_ms = get_ms_clock_value() - t_start;
     ps_log("timing hw=0 %dx%d read=%d dec+style=%d sharp=%d enc=%d write=%d total=%d",
@@ -1435,6 +1638,9 @@ decode_done:
            (int)ps_t_read_ms, (int)ps_t_decode_ms,
            (int)ps_t_sharp_ms, (int)ps_t_encode_ms,
            (int)ps_t_write_ms, (int)ps_last_apply_ms);
+
+    if (ps_overwrite_src && ps_refresh_index)
+        ps_refresh_canon_path(out_path);
 
     return 0;
 }

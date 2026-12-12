@@ -8,8 +8,10 @@ Picture Styles
 First JPEG-only milestone for post-shot Picture Style processing.  The module
 scans the Canon still folders (`DCIM/NNNNCANON`) for the newest `.JPG`,
 decodes it with picojpeg, applies a style, encodes it with the 450D ROM JPEG
-encoder, and writes a new file to `DCIM/PSTYLE`.  The original is never
-modified.  `DCIM/PSTYLE` is deliberately outside the scanner.
+encoder, and writes a new file to `DCIM/PSTYLE`.  By default the original is
+never modified; `Post options -> Overwrite original` writes the styled JPEG
+back over the source instead.  `DCIM/PSTYLE` is deliberately outside the
+scanner.
 
 The style model is deliberately Canon-like rather than a 3D LUT:
 
@@ -197,7 +199,9 @@ smaller; 0 always applies.  `mono_tone` is a signed RGB tint
 `mono_weights` are raw RGB weights 0..256; 256 is valid.  The
 post and capture paths both apply them before the curve, and
 gains and saturation are ignored in mono.
-`wb_mode` -1 leaves the camera alone; 0 auto, 1 sunny, 2 cloudy,
+`wb_mode` -1 means the style does not set WB: selecting it restores the
+WB saved before the first style change, or **Auto WB** when no saved value
+is known.  0 auto, 1 sunny, 2 cloudy,
 3 tungsten, 4 fluorescent, 5 flash, 6 custom, 8 shade, 9 kelvin.
 On the 450D, mode 9 selects **Custom WB**, because the camera
 has no Kelvin mode; measure the custom WB with a white object.
@@ -205,10 +209,11 @@ has no Kelvin mode; measure the custom WB with a white object.
 450D.  `wb_gm`/`wb_ba` are the WB shift,
 `WB_SHIFT_MIN..WB_SHIFT_MAX` in `property.h`.  `iso` -1
 leaves it alone, 0 is Auto, and 100..1600 are applied once
-when the style is selected while the capture hook is ON.
+when the style is selected while the capture hook or Auto post is active.
 These fields configure the camera; they are not part of the
-JPEG maths.  Turning the capture hook OFF restores the saved
+JPEG maths.  Turning the active mode OFF restores the saved
 pre-style WB/ISO when the values were not changed manually.
+An ISO-only style still restores the WB, because it has no `wb_*` fields.
 The 450D stores custom WB gains but does not apply them.
 Missing keys default to neutral, so older `.PST` files still
 load.  Vibrance and split toning are colour-only; mono styles
@@ -278,13 +283,57 @@ pixel-exact copy.
 Menu: **Shoot -> Picture Styles**
 
 * `Style` - selects the look.  Changing it can also apply the style's camera
-  WB/ISO (below).
-* `WB/ISO on select` - apply the style's `wb_*` and `iso` fields when the
-  Style changes and the capture hook is ON.  Off leaves the camera untouched.
-  Default ON.
-* `Restore camera WB/ISO` - restore the values saved before the first
-  style-driven change.  Unloading the module also restores them, but only for
-  values that still match what the module set; a manual WB/ISO change is kept.
+  WB/ISO when the capture hook is ON.
+* `Capture hook` - apply the style to the developed frame before encode.
+  The choice is saved; when enabled it is installed at module load and also
+  applies the style's camera WB/ISO.  JPEG only; RAW-only and RAW+JPEG shots
+  are skipped.  Turning it on turns `Auto post` off.
+* `Post options` - post-processing options.  All are saved:
+  * `Auto post` - style each new JPEG after it is written to the card.  The
+    JpegEncodePath patch stays installed in observe mode and a module task
+    runs the same post path as `Apply to last JPEG`, with the current style,
+    model and scale.  By default the output is `DCIM/PSTYLE` and the original
+    stays untouched; `Overwrite original` replaces the source instead.  JPEG
+    only; RAW and RAW+JPEG are skipped.  Turning it on
+    turns `Capture hook` off; the two are mutually exclusive.  It also
+    applies the style's camera WB/ISO on selection, and turning Auto post off
+    restores the saved pre-style values.  Default ON.
+  * `Overwrite original` - write the styled JPEG directly over the source
+    JPEG instead of `DCIM/PSTYLE`.  Applies to `Auto post` and `Apply to last
+    JPEG`; the capture hook already writes a styled frame in place.  This is
+    destructive: a failed write can leave the source incomplete and the rest
+    of the EXIF is not kept.  A minimal APP1 with only the source orientation
+    tag is added, so portrait shots stay upright.  Default OFF.
+  * `Refresh index` - after a successful overwrite, re-scan the source in
+    Canon's FC catalog and drop its RSC thumbnail cache item, so Playback
+    shows the new image without a reboot.  Default ON.
+  * `Refresh last file` - manual retry for the same refresh on the last
+    styled file.  Use it if Playback still shows the old image, for example
+    when `Refresh index` is OFF or the automatic rescan found the catalog
+    busy.  The status line shows the two ROM return codes; `PSTYLE.LOG`
+    records the handle and results.
+  * `Progress screen` - during post processing, show a black full-screen page
+    with an icon, `Applying <style> picture style` and the current stage.  An
+    optional `ML/PSTYLES/<CODE>.BMP` is decoded directly: uncompressed
+    4/8/24/32-bit BMPs are accepted, the BMP palette is read for 4/8-bit
+    files, and colours are mapped to the nearest ML 16-colour entry.  Without
+    an icon, a generated film strip uses the style's shadow, mid and highlight
+    colours.  The page is rendered into the idle buffer and repainted every
+    20 ms following `platform/450D.110/docs/PHOTO_MODE_WINDOWS.md`.  Status-bar
+    messages are suppressed while the page is visible.  OFF keeps the status
+    bar and leaves the view usable.  Default ON.
+  * `Hardware JPEG` - use the ROM decoder, then apply the style and
+    re-encode.  Native build only; S full, M/L half scale by default.  Do not
+    mix with picojpeg without rebooting.  Default ON in ROM builds.
+  * `Post model` - `RGB` follows the PC editor's per-channel gain, curve,
+    saturation and split maths.  `YUV fast` uses the capture hook's YUV matrix
+    and curve-on-Y model: much faster, but it is not editor-identical.
+    Default YUV fast.
+  * `Post scale` - hardware JPEG only.  `Auto` uses the `hw_max_kb` cap,
+    `1/2` and `1/4` decode a smaller frame for speed.  Default Auto.
+  * `WB/ISO on select` - apply the style's `wb_*` and `iso` fields when the
+    Style changes and Capture hook or Auto post is ON.  Off leaves the camera
+    untouched.  Default ON.
 
 The camera's WB mode and shift can also be set and read directly from
 `Expo -> White Balance -> WB mode` / `WBShift G/M` / `WBShift B/A`.
@@ -292,41 +341,20 @@ The 450D has no Kelvin mode; `WB mode` offers Auto, Daylight, Shade, Cloudy,
 Tungsten, Fluor., Flash and Custom.  The ROM1 preset table and the valid mode
 set are documented in
 `../../platform/450D.110/docs/investigations/white-balance/README.md`.
+* `Status` - last result.
 * `Apply to last JPEG` - processes the newest JPG in `DCIM/NNNNCANON`.
   It scans every Canon still folder, then picks the highest-numbered folder
   that contains a JPEG and the highest file number inside it.  Folder numbers
   are compared, not raw file numbers, because Canon can reset file numbering
   when it starts a new folder.  `DCIM/PSTYLE` is never scanned.
   The output name is `DCIM/PSTYLE/NAME_CODE.JPG` (for example
-  `DCIM/PSTYLE/IMG_1234_GOLD.JPG`).
-* `Post model` - `RGB` follows the PC editor's per-channel gain, curve,
-  saturation and split maths.  `YUV fast` uses the capture hook's YUV matrix
-  and curve-on-Y model: much faster, but it is not editor-identical.
-* `Post scale` - hardware JPEG only.  `Auto` uses the `hw_max_kb` cap,
-  `1/2` and `1/4` decode a smaller frame for speed.
-* `Status` - last result.
-* `Reload user styles` - rescan `B:/ML/PSTYLES`.
+  `DCIM/PSTYLE/IMG_1234_GOLD.JPG`).  With `Overwrite original` ON the source
+  path is used instead and no `PSTYLE` copy is made.
+* `Restore camera WB/ISO` - restore the values saved before the first
+  style-driven change.  Unloading the module also restores them, but only for
+  values that still match what the module set; a manual WB/ISO change is kept.
 * `Editor` - create/edit user styles; see above.
-* `Capture hook` - apply the style to the developed frame before encode.
-  The choice is saved; when enabled it is installed at module load and also
-  applies the style's camera WB/ISO.  JPEG only; RAW-only and RAW+JPEG shots
-  are skipped.
-* `Auto post` - style each new JPEG after it is written to the card.  The
-  JpegEncodePath patch stays installed in observe mode and a module task runs
-  the same post path as `Apply to last JPEG`, with the current style, model
-  and scale.  The output is `DCIM/PSTYLE`; the original stays untouched.
-  JPEG only; RAW and RAW+JPEG are skipped.  If the capture hook is also ON,
-  the hook wins and auto post does nothing.
-* `Progress screen` - during post processing, show a black full-screen page
-  with an icon, `Applying <style> picture style` and the current stage.  An
-  optional `ML/PSTYLES/<CODE>.BMP` is decoded directly: uncompressed
-  4/8/24/32-bit BMPs are accepted, the BMP palette is read for 4/8-bit files,
-  and colours are mapped to the nearest ML 16-colour entry.  Without an icon,
-  a generated film strip uses the style's shadow, mid and highlight colours.
-  The page is rendered into the idle buffer and repainted every 20 ms
-  following `platform/450D.110/docs/PHOTO_MODE_WINDOWS.md`.  Status-bar
-  messages are suppressed while the page is visible.  OFF keeps the status
-  bar and leaves the view usable.  Default ON.
+* `Reload user styles` - rescan `B:/ML/PSTYLES`.
 * `Capture debug` - capture diagnostics:
   * `Log` - append results to `A:/ML/LOGS/PSTYLE.LOG` or
     `B:/ML/LOGS/PSTYLE.LOG`.
@@ -350,8 +378,9 @@ Limits in this milestone:
   automatically (`Custom 01`, `C01`, ...).  There is no in-camera text input.
 * No in-camera live editor preview; the PC editor above previews `.PST` files,
   and `Apply to last JPEG` remains the in-camera check.
-* No EXIF is written to the output; the orientation tag is therefore lost.
-  Portrait shots may appear rotated in viewers that rely on EXIF.
+* No full EXIF is written to the output.  With `Overwrite original` ON, only
+  the source orientation tag is added; the `DCIM/PSTYLE` copies have no EXIF,
+  so portrait shots there may appear rotated in viewers that rely on EXIF.
 * Full-size L images use about 22.4 MB (18.2 MB YUV12 plus a 4 MB JPEG tail).
   Very large JPEG output fails cleanly instead of risking the heap.
 * The hardware path decodes the file directly, so the JPEG is read from the

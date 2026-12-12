@@ -70,6 +70,11 @@ NSTUB(0xFFBB5738, FC_ReScanFile)
  * Canon's own erase path. */
 NSTUB(0xFFBB50A0, FC_RemoveFile)
 NSTUB(0xFFBB5898, FC_RemoveFileWithFreeCluster)
+
+/* RSC file/thumbnail cache: drop the cached item for one packed FC handle
+ * (450D only).  Canon's erase path calls this after the FC remove.  Returns
+ * 0 on success, 1 when the handle has no cache item. */
+NSTUB(0xFF858B6C, RemoveFileCacheItem)
    
 /** GUI **/   
 NSTUB(0xFF862020, GUI_ChangeMode)                             /* present on 7D.203, 500D.111, 6D.113, 50D.109, 5D2.212, 600D.102, 650D.104, 550D.109, 700D.113 */

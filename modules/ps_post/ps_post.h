@@ -134,6 +134,20 @@ extern int ps_auto_post;
 extern volatile int ps_auto_pending;
 void ps_capture_refresh_install(void);
 
+/* Post output: replace the source JPEG instead of writing DCIM/PSTYLE. */
+extern int ps_overwrite_src;
+
+/* Refresh Canon's FC catalog / RSC thumbnail after an overwrite. */
+extern int ps_refresh_index;
+
+/* Re-scan one DCF still in Canon's FC catalog and drop its RSC thumbnail
+ * cache item.  Returns 1 when the path was a DCF still and the refresh was
+ * attempted, 0 otherwise.  The two ROM return codes are left in the
+ * ps_refresh_* variables for the status line. */
+int ps_refresh_canon_path(const char *path);
+extern int ps_refresh_rescan_rc;
+extern int ps_refresh_rsc_rc;
+
 /* Full-screen progress page. */
 extern int ps_progress_screen;
 void ps_overlay_init(void);

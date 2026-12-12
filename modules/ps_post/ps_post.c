@@ -46,6 +46,8 @@ CONFIG_INT("ps_post.log", ps_log_enabled, 0);
 CONFIG_INT("ps_post.capture", ps_cap_enabled, 0);
 CONFIG_INT("ps_post.cap_cache", ps_cap_cache, 0);
 CONFIG_INT("ps_post.auto", ps_auto_post, 1);
+CONFIG_INT("ps_post.overwrite", ps_overwrite_src, 0);
+CONFIG_INT("ps_post.refresh", ps_refresh_index, 1);
 CONFIG_INT("ps_post.progress", ps_progress_screen, 1);
 CONFIG_INT("ps_post.model", ps_post_model, 1);
 CONFIG_INT("ps_post.scale", ps_post_scale, 0);
@@ -246,7 +248,8 @@ void ps_apply_task(int arg)
     char out[128];
     int r = ps_process_jpeg(path, style, out, sizeof(out));
 
-    if (r != 0 && r != -90 && r != -100)
+    if (r != 0 && r != -90 && r != -100 &&
+        !(ps_overwrite_src && (r == -102 || r == -103)))
     {
         ps_log("retry %d (%s) src=%s size=%d",
                 r, ps_error_name(r), path, (int)ps_last_src_size);
@@ -262,8 +265,16 @@ void ps_apply_task(int arg)
     if (r == 0)
     {
         snprintf(ps_last_path, sizeof(ps_last_path), "%s", out);
-        ps_set_status("done %d ms", (int)ps_last_apply_ms);
-        ps_statusbar("PicStyles: done", 5000);
+        if (ps_overwrite_src)
+        {
+            ps_set_status("replaced %d ms", (int)ps_last_apply_ms);
+            ps_statusbar("PicStyles: replaced", 5000);
+        }
+        else
+        {
+            ps_set_status("done %d ms", (int)ps_last_apply_ms);
+            ps_statusbar("PicStyles: done", 5000);
+        }
         ps_log("ok out=%s src_size=%d ms=%d", out, (int)ps_last_src_size,
                (int)ps_last_apply_ms);
     }
@@ -273,6 +284,51 @@ void ps_apply_task(int arg)
         ps_statusbar("PicStyles: failed", 5000);
         ps_log("failed %d (%s) src=%s size=%d",
                 r, ps_error_name(r), path, (int)ps_last_src_size);
+    }
+
+    ps_busy = 0;
+}
+
+/* Re-scan the last styled file in Canon's FC catalog and drop its RSC
+ * thumbnail cache item.  This is the manual test path; the automatic call
+ * after a successful overwrite can be enabled once this is verified. */
+static void ps_refresh_task(int arg)
+{
+    (void)arg;
+
+    if (ps_busy)
+    {
+        ps_set_status("busy");
+        return;
+    }
+
+    if (!ps_last_path[0])
+    {
+        ps_set_status("no last file");
+        ps_statusbar("PicStyles: no last file", 5000);
+        return;
+    }
+
+    ps_busy = 1;
+
+    if (!ps_wait_idle())
+    {
+        ps_set_status("camera busy");
+        ps_statusbar("PicStyles: camera busy", 5000);
+        ps_busy = 0;
+        return;
+    }
+
+    if (ps_refresh_canon_path(ps_last_path))
+    {
+        ps_set_status("refresh r=%d c=%d",
+                      ps_refresh_rescan_rc, ps_refresh_rsc_rc);
+        ps_statusbar("PicStyles: refresh done", 5000);
+    }
+    else
+    {
+        ps_set_status("not a DCIM file");
+        ps_statusbar("PicStyles: not a DCIM file", 5000);
     }
 
     ps_busy = 0;
@@ -1053,6 +1109,29 @@ static struct menu_entry ps_options_children[] =
         .help2 = "Uses the current style/model/scale. Turns Capture hook off.",
     },
     {
+        .name = "Overwrite original",
+        .priv = &ps_overwrite_src,
+        .max = 1,
+        .choices = CHOICES("OFF", "ON"),
+        .help = "Write the styled JPEG over the source file.",
+        .help2 = "Auto post and Apply only. Destructive; only EXIF orientation is kept.",
+    },
+    {
+        .name = "Refresh index",
+        .priv = &ps_refresh_index,
+        .max = 1,
+        .choices = CHOICES("OFF", "ON"),
+        .help = "Refresh Canon's card index and thumbnail after an overwrite.",
+        .help2 = "ON makes the styled image visible in Playback immediately.",
+    },
+    {
+        .name = "Refresh last file",
+        .select = run_in_separate_task,
+        .priv = ps_refresh_task,
+        .help = "Re-scan the last styled file in Canon's card index.",
+        .help2 = "Use after Overwrite if Playback still shows the old image.",
+    },
+    {
         .name = "Progress screen",
         .priv = &ps_progress_screen,
         .max = 1,
@@ -1132,7 +1211,7 @@ static struct menu_entry ps_menu_children[] =
         .select = run_in_separate_task,
         .priv = ps_apply_task,
         .help = "Process the newest JPG in DCIM/NNNNCANON folders.",
-        .help2 = "Writes DCIM/PSTYLE/NAME_CODE.JPG.",
+        .help2 = "Writes DCIM/PSTYLE or replaces the source if Overwrite is ON.",
     },
     {
         .name = "Restore camera WB/ISO",
@@ -1272,6 +1351,8 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(ps_post_scale)
     MODULE_CONFIG(ps_cap_cache)
     MODULE_CONFIG(ps_auto_post)
+    MODULE_CONFIG(ps_overwrite_src)
+    MODULE_CONFIG(ps_refresh_index)
     MODULE_CONFIG(ps_progress_screen)
 #ifdef FEATURE_ROM_JPEG_DECODER
     MODULE_CONFIG(ps_hw_jpeg)

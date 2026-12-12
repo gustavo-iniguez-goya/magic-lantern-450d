@@ -461,9 +461,11 @@ What it does:
   presets (Sepia, Vintage, ...) that set the weights and tone; the `.PST`
   stores the resulting values, not the preset name;
 - optionally stores camera WB (mode or Kelvin, plus GM/BA shift) and ISO.
-  Selecting the style applies them once while the capture hook is ON; turning
-  the hook off or unloading the module restores the pre-style values when they
-  were not changed manually.  The 450D has no
+  Selecting the style applies them once while the capture hook or Auto post
+  is active; turning the active mode off or unloading the module restores the
+  pre-style values when they were not changed manually.  A style with no
+  `wb_*` fields restores the saved pre-style WB, or Auto WB if no value is
+  saved.  The 450D has no
   Kelvin mode: Kelvin selects Custom WB.  `Expo -> White Balance -> WB mode`
   and `WBShift` set and read the mode and shift.  The 450D writes use
   `prop_request_change_450d()` (PITFALLS 17.13);
@@ -520,7 +522,7 @@ Wall time from shutter press to the camera being ready again:
 | hook off | ~2 s |
 | hook installed, dry run (counts entries, writes nothing) | ~1.6 s |
 | hook on, style applied | ~10-11 s |
-| `Apply to last JPEG` | ~40 s |
+| `Apply to last JPEG`, picojpeg build, before the cache fix | ~40 s |
 
 The hook adds about 8-9 s to the ~2 s baseline.  Its own timer is far smaller:
 one entry per shot, 73-95 ms over two shots (Monochrome, full frame):
@@ -557,9 +559,46 @@ The measurement properties:
 - byte-at-a-time frame access measured ~4 s; 32-bit words with eight in flight
   gave ~0.45 s for the same traffic, so the implementation uses word writes.
 
+The `Capture cache` debug option (under `Capture debug`) is the alternative:
+it reads and writes the frame through the cacheable alias, line by line, and
+flushes only those frame lines with `clean_invalidate_d_cache_line()`.  It
+avoids the global `clean_d_cache()` that would discard ROM data fakes.  Test
+it with `Capture rows` 64/512 before using it for real shots; the expected
+gain is several times on the frame traffic, not on the style maths.
+
 Consequence: the floor for full-frame capture-time styling is about 9 s of
-memory cost, not arithmetic in the style code.  Against ~40 s for
-`Apply to last JPEG`, the capture path is still about 3.6x faster.
+memory cost, not arithmetic in the style code.
+
+Post-path note: the ROM decoder returns its YUV frame through the uncached
+alias as well.  `ps_post` now snapshots the decoded frame with
+`ml_dma_snapshot()` and runs the style and sharpen passes through the
+cacheable alias, then commits before encoding.  The ~40 s row above predates
+the native decoder default and that fix.  The module logs
+`timing hw=... model=... read=... dec=... style=... sharp=... enc=... write=...`
+and the status line shows `done <ms> ms`, so re-measure the post path on
+hardware.  `Post model` selects the RGB path (PC-editor maths) or the YUV
+fast path (capture-hook maths); `Post scale` selects Auto, 1/2 or 1/4.
+
+First L measurement with the timing log (2136x1424 after the ROM decoder's
+scale-2 choice, same source):
+
+| stage | Tri-X 400 (mono) | Kodak Gold 200 |
+|---|---|---|
+| read from card | 1590 ms | 757 ms |
+| decode | 914 ms | 628 ms |
+| style | 5796 ms | 11266 ms |
+| sharpen | 2544 ms | 2576 ms |
+| encode | 108 ms | 129 ms |
+| write | 965 ms | 1702 ms |
+| total | 11921 ms | 17064 ms |
+
+The style pass, not decode or encode, was the bottleneck.  The log also
+showed `source not 32-aligned; re-reading through decoder`: the native path
+read the whole file into an `fio_malloc` buffer, then re-read it through the
+decoder.  The native path now calls `jpeg_rom_decode_file()` directly (one
+read), and the style loop uses separate mono/colour variants with a
+packed-RGB helper instead of `r/g/b[4]` arrays.  Sharpening processes four
+interior pixels per iteration.  The next log shows the new split.
 
 Counter notes from the debugging:
 
@@ -583,11 +622,16 @@ only) per shot, which is below the measurement resolution.
 A first JPEG-only implementation now exists as `modules/ps_post`:
 
 - Menu: **Shoot -> Picture Styles**
-- Source: newest JPG in `DCIM/NNNNCANON` folders only
+- Source: newest JPG in `DCIM/NNNNCANON` folders only.  The scanner takes
+  the highest-numbered folder that contains a JPEG, then the highest file
+  number inside it; Canon can reset file numbers per folder, so folder order
+  is the reliable key
 - Model: five-point tone curve, RGB gains, saturation, monochrome mix/toning,
   unsharp-mask sharpness
-- Output: `DCIM/PSTYLE/NAME_CODE.JPG`; the original is untouched and the
-  scanner never reads `PSTYLE`
+- Output: `DCIM/PSTYLE/NAME_CODE.JPG`; the original is untouched by default.
+  `Post options -> Overwrite original` writes the styled JPEG directly over
+  the source instead (destructive; a minimal orientation APP1 is added, other
+  EXIF is not kept).  The scanner never reads `PSTYLE`
 - Log: `ML/LOGS/PSTYLE.LOG`
 - Source is read into memory after the size is stable, checked for JPEG SOI,
   decoded from RAM and freed before the output buffer is allocated

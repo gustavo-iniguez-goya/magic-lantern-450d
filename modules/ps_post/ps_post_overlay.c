@@ -196,7 +196,10 @@ static uint32_t ps_ov_nearest_color(int r, int g, int b)
     return colors[best].color;
 }
 
-static void ps_ov_draw_fallback(int x, int y, int w, int h)
+/*
+ * Draw the default film icon.
+ */
+static void ps_ov_draw_fallback_icon(int x, int y, int w, int h)
 {
     int frame_w = (w - 16 - 8) / 3;
     int frame_h = h - 34;
@@ -434,7 +437,7 @@ static int ps_ov_render(void)
             }
             else
             {
-                ps_ov_draw_fallback(box_x, box_y, box_w, box_h);
+                ps_ov_draw_fallback_icon(box_x, box_y, box_w, box_h);
             }
 
             bmp_printf(FONT(FONT_LARGE | FONT_ALIGN_CENTER,
