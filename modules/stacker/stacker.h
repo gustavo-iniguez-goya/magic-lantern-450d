@@ -1,11 +1,12 @@
 /**
  * stacker - on-camera multi-frame stacker/blender.
  *
- * Manual, post-sequence module: scans the last N JPEGs produced by the
- * intervalometer and blends them into one BMP or JPEG.  Blends: Max, Min,
- * Average, Sum, Screen, Trails, Median, Robust, Focus, Sharpest, Zones and
- * HDR Fuse.  Focus stacks are translation-aligned and may use a centered
- * crop to fit full-frame L images in RAM.  The originals are left untouched.
+ * Two workflows: post-sequence stacking of the last N JPEGs, and live
+ * accumulation of new JPEGs while the intervalometer runs.  Offline blends:
+ * Max, Min, Average, Sum, Screen, Trails, Median, Robust, Focus, Sharpest,
+ * Zones and HDR Fuse.  Live blends: Max, Min, Average, Sum, Screen and
+ * Trails.  Focus stacks are translation-aligned and may use a centered crop
+ * to fit full-frame L images in RAM.  The originals are left untouched.
  */
 
 #ifndef _stacker_h_
@@ -19,7 +20,7 @@
 #include <fio-ml.h>
 #include <string.h>
 
-#define STACKER_MAX_FRAMES       200
+#define STACKER_MAX_FRAMES       1000
 #define STACKER_MEDIAN_MAX       32
 #define STACKER_MAX_PATH         128
 #define STACKER_MAX_THUMB_W      256
@@ -107,6 +108,22 @@
 #define STACKER_ZONES            3
 #define STACKER_FUSE_MAX         16
 
+/* Live stacking processes new JPEGs one at a time while the camera is
+ * shooting.  Only the streaming pointwise blends are supported. */
+#define STACKER_LIVE_STATE_IDLE      0
+#define STACKER_LIVE_STATE_STARTING  1
+#define STACKER_LIVE_STATE_WAITING   2
+#define STACKER_LIVE_STATE_PROCESSING 3
+#define STACKER_LIVE_STATE_FINALIZING 4
+#define STACKER_LIVE_STATE_SAVING    5
+#define STACKER_LIVE_STATE_DONE      6
+#define STACKER_LIVE_STATE_ERROR     7
+#define STACKER_LIVE_BATCH           16
+#define STACKER_LIVE_CHECKPOINT_MAX  200
+#define STACKER_LIVE_CHECKPOINT_DEFAULT 10
+#define STACKER_LIVE_MODE_START      0
+#define STACKER_LIVE_MODE_FINALIZE   1
+
 #define STACKER_TRACE(fmt, ...) DryosDebugMsg(0, 3, "[STACKER] " fmt, ## __VA_ARGS__)
 
 typedef struct
@@ -139,6 +156,9 @@ extern int stacker_hw_quality;
 extern int stacker_hw_scale;
 extern int stacker_hw_max_kb;
 extern int stacker_trail_decay;
+extern int stacker_live_auto;
+extern int stacker_live_checkpoint_frames;
+extern int stacker_live_snapshot;
 
 /* shared state */
 extern volatile int stacker_request;
@@ -154,6 +174,19 @@ extern volatile int stacker_auto_armed;
 extern char stacker_status[64];
 extern char stacker_warning[64];
 extern volatile int stacker_warn_level;
+extern volatile int stacker_live_state;
+extern volatile int stacker_live_start_request;
+extern volatile int stacker_live_start_mode;
+extern volatile int stacker_live_checkpoint_found;
+extern volatile int stacker_live_checkpoint_count;
+extern volatile int stacker_live_stop_request;
+extern volatile int stacker_live_worker_alive;
+extern volatile int stacker_live_shot_seq;
+extern volatile int stacker_live_processed;
+extern volatile int stacker_live_skipped;
+extern char stacker_live_status[64];
+extern char stacker_live_warning[64];
+extern volatile int stacker_live_warn_level;
 
 /* common helpers (stacker.c) */
 const char* stacker_drive_letter(void);
@@ -165,6 +198,12 @@ int stacker_wait_menu_closed(void);
 
 /* DCIM scanning (stacker_scan.c) */
 int stacker_scan_latest(stacker_frame_t* out, int max_out, int want);
+
+/* Return up to max_out JPEGs newer than (after_folder, after_fn) in capture
+ * order (oldest first).  The live worker uses this so a sequence is never
+ * limited to the newest STACKER_MAX_FRAMES files. */
+int stacker_scan_after(stacker_frame_t* out, int max_out,
+                       int after_folder, int after_fn);
 
 /* EXIF thumbnail decode (stacker_jpeg.c) */
 int stacker_decode_thumbnail_rgb(const char* path, uint8_t** rgb, int* w, int* h);
@@ -222,12 +261,19 @@ int stacker_process_full_focus_hw(const char* path,
 int stacker_process_full_fuse_hw(const char* path, uint8_t** acc,
                                  uint8_t** weight, int* acc_w, int* acc_h,
                                  int force, int total, int scale, int max_kb);
-/* Retain decoded frames and combine them.  `robust` selects a trimmed mean
- * (drop the lowest and highest sample) instead of the median.  Memory caps
- * the number of frames; `used` reports how many were combined. */
+/* Retain decoded frames and combine them with a median.  Memory caps the
+ * number of frames; `used` reports how many were combined. */
 int stacker_process_median_hw(stacker_frame_t* frames, int n,
                               uint8_t** acc, int* acc_w, int* acc_h,
-                              int scale, int max_kb, int* used, int robust);
+                              int scale, int max_kb, int* used);
+
+/* Streaming hardware Robust (trimmed mean): update a per-sample sum/min/max
+ * state one decoded frame at a time, then convert it to YUV12 once. */
+int stacker_process_robust_hw(const char* path, uint8_t** state,
+                              int* state_w, int* state_h, int* count,
+                              int scale, int max_kb);
+int stacker_finalize_robust_hw(uint8_t** state, int w, int h, int count,
+                               uint8_t** acc);
 
 /* Reduced luma decode for Focus alignment, using the ROM decoder at 1/4 and
  * a 2x2 average.  fw/fh are the approximate full-resolution dimensions. */
@@ -266,6 +312,33 @@ int stacker_write_jpeg(const char* path, uint8_t* rgb, int w, int h,
                        uint32_t alloc_bytes);
 int stacker_write_jpeg_yuv(const char* path, const uint8_t* yuv, int w, int h);
 #endif
+
+/* shared output writer (stacker_save.c) */
+typedef struct
+{
+    char path[64];
+    char path2[64];
+    int use_bmp;
+    int use_jpg;
+    int bmp_ok;
+    int jpg_ok;
+} stacker_save_result_t;
+
+/* Write the composite using the current stacker_output setting.  For RGB
+ * accumulators the JPEG path may consume/alter the buffer, so BMP is written
+ * first.  Returns 1 when all selected outputs were written. */
+int stacker_save_composite(const char* prefix, const char* fallback,
+                           uint8_t* accum, int w, int h, int acc_yuv,
+                           stacker_save_result_t* result);
+
+/* live stacking (stacker_live.c) */
+int stacker_live_blend_supported(int blend);
+void stacker_live_start_worker(void);
+void stacker_live_toggle(void);
+void stacker_live_request_finalize(void);
+void stacker_live_request_stop(void);
+void stacker_live_notify_shot(void);
+void stacker_live_checkpoint_probe(void);
 
 /* menu (stacker_menu.c) */
 void stacker_menu_add(void);

@@ -7,6 +7,73 @@ static MENU_SELECT_FUNC(stacker_create_select)
     stacker_request_run();
 }
 
+static MENU_SELECT_FUNC(stacker_live_select)
+{
+    stacker_live_toggle();
+}
+
+static MENU_SELECT_FUNC(stacker_live_finalize_select)
+{
+    stacker_live_request_finalize();
+}
+
+static MENU_UPDATE_FUNC(stacker_live_action_display)
+{
+    if (stacker_live_worker_alive)
+        MENU_SET_VALUE("Stop & save");
+    else if (stacker_live_start_request)
+        MENU_SET_VALUE("Cancel");
+    else if (stacker_live_checkpoint_found)
+        MENU_SET_VALUE("Resume");
+    else
+        MENU_SET_VALUE("Start");
+}
+
+static MENU_UPDATE_FUNC(stacker_live_finalize_display)
+{
+    int can_finalize = stacker_live_checkpoint_found &&
+                       !stacker_live_worker_alive &&
+                       !stacker_live_start_request;
+    MENU_SET_ENABLED(can_finalize);
+    MENU_SET_VALUE("Load & save");
+}
+
+static MENU_UPDATE_FUNC(stacker_live_status_display)
+{
+    if (stacker_live_state == STACKER_LIVE_STATE_IDLE &&
+        stacker_live_checkpoint_found)
+        MENU_SET_VALUE("checkpoint: %d frames",
+                       stacker_live_checkpoint_count);
+    else
+        MENU_SET_VALUE("%s", stacker_live_status);
+
+    /* Warnings are only set from this non-editable row. */
+    if (stacker_live_warn_level > 0)
+        MENU_SET_WARNING(stacker_live_warn_level, "%s",
+                         stacker_live_warning);
+    else if (!stacker_live_worker_alive &&
+             !stacker_live_start_request &&
+             stacker_live_checkpoint_found)
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Unfinished checkpoint; Resume or Finalize.");
+    else if (!stacker_live_worker_alive &&
+             !stacker_live_start_request &&
+             !stacker_live_blend_supported(stacker_blend))
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Live: Max/Min/Average/Sum/Screen/Trails.");
+    else if (!stacker_live_worker_alive &&
+             !stacker_live_start_request &&
+             stacker_source != STACKER_SOURCE_FULL)
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Live needs Source = Full JPEG.");
+    else if (!stacker_live_worker_alive &&
+             !stacker_live_start_request &&
+             (stacker_blend == STACKER_BLEND_SUM ||
+              stacker_blend == STACKER_BLEND_SCREEN))
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Live Sum/Screen saturate; Trails for long runs.");
+}
+
 static MENU_UPDATE_FUNC(stacker_source_display)
 {
     MENU_SET_VALUE(stacker_source == STACKER_SOURCE_FULL
@@ -151,8 +218,7 @@ static MENU_UPDATE_FUNC(stacker_status_display)
         if (stacker_blend == STACKER_BLEND_FUSE &&
             shown_frames > STACKER_FUSE_MAX)
             shown_frames = STACKER_FUSE_MAX;
-        if ((stacker_blend == STACKER_BLEND_MEDIAN ||
-             stacker_blend == STACKER_BLEND_ROBUST) &&
+        if (stacker_blend == STACKER_BLEND_MEDIAN &&
             shown_frames > STACKER_MEDIAN_MAX)
             shown_frames = STACKER_MEDIAN_MAX;
 
@@ -184,18 +250,21 @@ static MENU_UPDATE_FUNC(stacker_status_display)
         MENU_SET_WARNING(MENU_WARN_INFO,
                          "%s uses thumbnails; full JPEG is ignored.",
                          stacker_blend_label(stacker_blend));
-    else if ((stacker_blend == STACKER_BLEND_MEDIAN ||
-              stacker_blend == STACKER_BLEND_ROBUST) &&
+    else if (stacker_blend == STACKER_BLEND_MEDIAN &&
              stacker_frames > STACKER_MEDIAN_MAX)
         MENU_SET_WARNING(MENU_WARN_INFO,
-                         "%s uses the first %d frames.",
-                         stacker_blend_label(stacker_blend),
+                         "Median uses the first %d frames.",
                          STACKER_MEDIAN_MAX);
-    else if ((stacker_blend == STACKER_BLEND_MEDIAN ||
-              stacker_blend == STACKER_BLEND_ROBUST) && stacker_hw_jpeg)
+    else if (stacker_blend == STACKER_BLEND_MEDIAN && stacker_hw_jpeg)
         MENU_SET_WARNING(MENU_WARN_INFO,
-                         "%s: HW frames; memory caps the count.",
-                         stacker_blend_label(stacker_blend));
+                         "Median: HW frames; memory caps the count.");
+    else if (stacker_blend == STACKER_BLEND_ROBUST &&
+             stacker_source == STACKER_SOURCE_FULL && stacker_hw_jpeg)
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Robust: HW streaming sum/min/max; tripod.");
+    else if (stacker_blend == STACKER_BLEND_ROBUST)
+        MENU_SET_WARNING(MENU_WARN_INFO,
+                         "Robust: thumbnail streaming sum/min/max.");
     else if (stacker_blend == STACKER_BLEND_MIN)
         MENU_SET_WARNING(MENU_WARN_INFO,
                          "Min: keeps the darkest sample; tripod.");
@@ -302,10 +371,109 @@ static struct menu_entry stacker_menu[] = {
                 .help2 = "Close menu after blending to save; warnings here.",
             },
             {
+                .name = "Live stack",
+                .select = menu_open_submenu,
+                .help = "Live accumulation while shooting, with checkpoints.",
+                .help2 = "Resume interrupted sessions; optional viewable snapshots.",
+                .children = (struct menu_entry[]) {
+                    {
+                        .name = "Live stack",
+                        .select = stacker_live_select,
+                        .update = stacker_live_action_display,
+                        .help = "Start, Resume or Stop & save a live stack.",
+                        .help2 = "Start before shooting. Stops/saves at interval end\n"
+                                 "or with Stop & save. Needs Full JPEG.\n"
+                                 "Max/Min/Average/Sum/Screen/Trails.",
+                    },
+                    {
+                        .name = "Live status",
+                        .update = stacker_live_status_display,
+                        .help = "Live state, checkpoint info, counts and warnings.",
+                        .help2 = "Only new JPEGs after Start are included.",
+                    },
+                    {
+                        .name = "Finalize checkpoint",
+                        .select = stacker_live_finalize_select,
+                        .update = stacker_live_finalize_display,
+                        .help = "Load the newest checkpoint and save STK output.",
+                        .help2 = "Use after battery loss or to end without new shots.",
+                    },
+                    {
+                        .name = "Live auto save",
+                        .priv = &stacker_live_auto,
+                        .max = 1,
+                        .choices = CHOICES("OFF", "ON"),
+                        .help = "Finish and save live stack when the intervalometer stops.",
+                        .help2 = "OFF: wait for more shots until Stop&save is selected.",
+                    },
+                    {
+                        .name = "Checkpoint every",
+                        .priv = &stacker_live_checkpoint_frames,
+                        .min = 0,
+                        .max = STACKER_LIVE_CHECKPOINT_MAX,
+                        .unit = UNIT_DEC,
+                        .help = "Save a resumable raw accumulator every N frames.",
+                        .help2 = "Default 10; loss is at most the last interval.",
+                    },
+                    {
+                        .name = "Viewable snapshot",
+                        .priv = &stacker_live_snapshot,
+                        .max = 1,
+                        .choices = CHOICES("OFF", "ON"),
+                        .help = "Write BMP/JPEG STKLIVE0/1 after each successful checkpoint.",
+                        .help2 = "Uses Output format: JPEG when selected.",
+                    },
+                    MENU_EOL,
+                },
+            },
+            {
                 .name = "Stack last N",
                 .select = stacker_create_select,
                 .help = "Take shots first. Processes existing JPEGs.",
                 .help2 = "Close menu to start; stop the intervalometer.",
+            },
+            {
+                .name = "Auto stack",
+                .priv = &stacker_auto,
+                .max = 1,
+                .choices = CHOICES("OFF", "ON"),
+                .help = "Stack automatically when the intervalometer stops.",
+                .help2 = "Arm before shooting; uses the last N frames.",
+            },
+            {
+                .name = "Blend",
+                .priv = &stacker_blend,
+                .max = STACKER_BLEND_LAST,
+                .choices = CHOICES("Max", "Average", "Median", "Focus",
+                                   "Zones", "HDR Fuse", "Min", "Sum",
+                                   "Screen", "Trails", "Sharpest", "Robust"),
+                .update = stacker_blend_display,
+                /* One line per blend, in enum order: the menu picks the
+                 * line that matches the selected value. */
+                .help = "Max keeps the brightest sample at each position.\n"
+                        "Average blends every frame into a mean image.\n"
+                        "Median keeps the middle value at each position.\n"
+                        "Focus aligns and keeps the sharpest pixel.\n"
+                        "Zones copies the 3 newest frames by vertical thirds.\n"
+                        "HDR Fuse weights each pixel by exposure and contrast.\n"
+                        "Min keeps the darkest sample at each position.\n"
+                        "Sum adds luma across frames for trails and lightning.\n"
+                        "Screen lightens softly: a+b-a*b/255 on luma.\n"
+                        "Trails fades old light by the Trail decay percent.\n"
+                        "Sharpest keeps the single sharpest frame of the burst.\n"
+                        "Robust takes a trimmed mean, dropping the extremes.",
+                .help2 = "Bright transients: meteors, lightning.\n"
+                         "Reduces noise; moving people become ghosts.\n"
+                         "Thumbnail, or HW at reduced resolution.\n"
+                         "Aligned; full-res ~50 MB or HW.\n"
+                         "Oldest=left, middle=center, newest=right; tripod.\n"
+                         "Bracketed JPEGs; full-res ~48 MB or HW.\n"
+                         "Removes bright transients; tripod.\n"
+                         "Saturates quickly; tripod; 18 MB full.\n"
+                         "Soft lighten; tripod; 18 MB full.\n"
+                         "Static background; tripod; 18 MB full.\n"
+                         "Picks one frame; no averaging; tripod.\n"
+                         "Streaming trimmed mean; sum/min/max; tripod.",
             },
             {
                 .name = "Frames",
@@ -313,9 +481,8 @@ static struct menu_entry stacker_menu[] = {
                 .min = 2,
                 .max = STACKER_MAX_FRAMES,
                 .unit = UNIT_DEC,
-                .help = "Number of recent JPEGs to blend (2-200).",
-                .help2 = "Median/Robust capped at 32; Zones uses 3.\n"
-                         "HDR Fuse is capped at 16.",
+                .help = "Number of recent JPEGs to blend (2-1000).",
+                .help2 = "Median capped at 32; Zones uses 3. HDR Fuse capped at 16.",
             },
             {
                 .name = "Source",
@@ -323,10 +490,8 @@ static struct menu_entry stacker_menu[] = {
                 .max = 1,
                 .choices = CHOICES("Thumbnail", "Full JPEG"),
                 .update = stacker_source_display,
-                .help = "Thumbnail uses the small EXIF preview.\n"
-                        "Full JPEG decodes the real image.",
-                .help2 = "Fast preview; ~160x120/256x192.\n"
-                         "Pico full: 18 MB pointwise; Focus/HDR ~50/48 MB.",
+                .help = "Fast preview; ~160x120/256x192.",
+                .help2 = "Pico full: 18 MB pointwise; Focus/HDR ~50/48 MB.",
             },
             {
                 .name = "Hardware JPEG",
@@ -334,10 +499,8 @@ static struct menu_entry stacker_menu[] = {
                 .max = 1,
                 .choices = CHOICES("OFF", "ON"),
                 .update = stacker_hw_jpeg_display,
-                .help = "Use the ROM decoder for all Full JPEG\n"
-                        "blends. Native ROM builds only.",
-                .help2 = "L -> 1068x712 at scale 4; lower resolution.\n"
-                         "Do not switch to picojpeg modes without rebooting.",
+                .help = "Native ROM builds only. L -> 1068x712 at scale 4; lower resolution.",
+                .help2 = "Do not switch to picojpeg modes without rebooting.",
             },
             {
                 .name = "HW quality",
@@ -375,41 +538,6 @@ static struct menu_entry stacker_menu[] = {
 #endif
             },
             {
-                .name = "Blend",
-                .priv = &stacker_blend,
-                .max = STACKER_BLEND_LAST,
-                .choices = CHOICES("Max", "Average", "Median", "Focus",
-                                   "Zones", "HDR Fuse", "Min", "Sum",
-                                   "Screen", "Trails", "Sharpest", "Robust"),
-                .update = stacker_blend_display,
-                /* One line per blend, in enum order: the menu picks the
-                 * line that matches the selected value. */
-                .help = "Max keeps the brightest sample at each position.\n"
-                        "Average blends every frame into a mean image.\n"
-                        "Median keeps the middle value at each position.\n"
-                        "Focus aligns and keeps the sharpest pixel.\n"
-                        "Zones copies the 3 newest frames by vertical thirds.\n"
-                        "HDR Fuse weights each pixel by exposure and contrast.\n"
-                        "Min keeps the darkest sample at each position.\n"
-                        "Sum adds luma across frames for trails and lightning.\n"
-                        "Screen lightens softly: a+b-a*b/255 on luma.\n"
-                        "Trails fades old light by the Trail decay percent.\n"
-                        "Sharpest keeps the single sharpest frame of the burst.\n"
-                        "Robust takes a trimmed mean, dropping the extremes.",
-                .help2 = "Bright transients: meteors, lightning.\n"
-                         "Reduces noise; moving people become ghosts.\n"
-                         "Thumbnail, or HW at reduced resolution.\n"
-                         "Aligned; full-res ~50 MB or HW.\n"
-                         "Oldest=left, middle=center, newest=right; tripod.\n"
-                         "Bracketed JPEGs; full-res ~48 MB or HW.\n"
-                         "Removes bright transients; tripod.\n"
-                         "Saturates quickly; tripod; 18 MB full.\n"
-                         "Soft lighten; tripod; 18 MB full.\n"
-                         "Static background; tripod; 18 MB full.\n"
-                         "Picks one frame; no averaging; tripod.\n"
-                         "HW trimmed mean; memory caps frames.",
-            },
-            {
                 .name = "Focus crop",
                 .priv = &stacker_focus_crop,
                 .max = STACKER_FOCUS_CROP_50,
@@ -425,9 +553,8 @@ static struct menu_entry stacker_menu[] = {
                 .priv = &stacker_focus_margin,
                 .max = 16,
                 .update = stacker_focus_margin_display,
-                .help = "Hysteresis for the Focus blend.",
-                .help2 = "Higher reduces speckles; 2-4 is a good start.\n"
-                         "Only used with Blend = Focus.",
+                .help = "Hysteresis for the Focus blend. Only used with Blend = Focus.",
+                .help2 = "Higher reduces speckles; 2-4 is a good start.",
             },
             {
                 .name = "Trail decay",
@@ -436,18 +563,8 @@ static struct menu_entry stacker_menu[] = {
                 .max = 100,
                 .unit = UNIT_PERCENT,
                 .update = stacker_trail_decay_display,
-                .help = "Fade applied to older frames in Trails.\n"
-                        "100% keeps full trails; 50-90% fades them.",
-                .help2 = "Only used with Blend = Trails.\n"
-                         "Lower values shorten the visible tails.",
-            },
-            {
-                .name = "Auto stack",
-                .priv = &stacker_auto,
-                .max = 1,
-                .choices = CHOICES("OFF", "ON"),
-                .help = "Stack automatically when the intervalometer stops.",
-                .help2 = "Arm before shooting; uses the last N frames.",
+                .help = "Fade older frames in Trails. 100% keeps full trails; 50-90% fades them.",
+                .help2 = "Only used with Blend = Trails. Lower values shorten the visible tails.",
             },
             {
                 .name = "Log",

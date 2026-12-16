@@ -628,29 +628,9 @@ static int stacker_hw_median_int(int* vals, int n)
     return (vals[n / 2 - 1] + vals[n / 2] + 1) / 2;
 }
 
-/* Trimmed mean: sort, drop the lowest and highest, average the rest. */
-static int stacker_hw_robust_int(int* vals, int n)
-{
-    stacker_hw_median_int(vals, n);
-
-    if (n < 3)
-    {
-        int sum = 0;
-        for (int i = 0; i < n; i++)
-            sum += vals[i];
-        return (sum + n / 2) / n;
-    }
-
-    int sum = 0;
-    for (int i = 1; i < n - 1; i++)
-        sum += vals[i];
-
-    return (sum + (n - 2) / 2) / (n - 2);
-}
-
 int stacker_process_median_hw(stacker_frame_t* frames, int n,
                               uint8_t** acc, int* acc_w, int* acc_h,
-                              int scale, int max_kb, int* used, int robust)
+                              int scale, int max_kb, int* used)
 {
     if (!frames || n < 2 || !acc || !acc_w || !acc_h || !used)
         return STACKER_EFAIL;
@@ -730,8 +710,8 @@ int stacker_process_median_hw(stacker_frame_t* frames, int n,
         imgs[stored++] = img;
         stacker_progress_current = stored;
         stacker_set_status("working %d/%d", stored, n);
-        stacker_logf("hw %s: decoded %d/%d %dx%d",
-                     robust ? "robust" : "median", stored, n, w, h);
+        stacker_logf("hw median: decoded %d/%d %dx%d",
+                     stored, n, w, h);
         msleep(10);
     }
 
@@ -775,9 +755,7 @@ int stacker_process_median_hw(stacker_frame_t* frames, int n,
                     vals[j] = is_signed ? (int)(int8_t)v : (int)v;
                 }
 
-                int med = robust
-                        ? stacker_hw_robust_int(vals, stored)
-                        : stacker_hw_median_int(vals, stored);
+                int med = stacker_hw_median_int(vals, stored);
                 drow[g * 6 + c] = (uint8_t)(is_signed ? (int8_t)med : med);
             }
         }
@@ -793,6 +771,200 @@ int stacker_process_median_hw(stacker_frame_t* frames, int n,
     *acc_w = w;
     *acc_h = h;
     *used = stored;
+    return 0;
+}
+
+
+/* Streaming Robust state, one row:
+ *   sums[groups*6] as uint32_t (signed chroma sums stored two's complement)
+ *   mins[groups*6] as normalized uint8_t (signed chroma + 128)
+ *   maxs[groups*6] as normalized uint8_t
+ * Row bytes = groups * 6 * (4 + 1 + 1) = groups * 36 = w * 9. */
+static int stacker_robust_norm(int v, int is_signed)
+{
+    int n = is_signed ? v + 128 : v;
+    return n < 0 ? 0 : (n > 255 ? 255 : n);
+}
+
+int stacker_process_robust_hw(const char* path, uint8_t** state,
+                              int* state_w, int* state_h, int* count,
+                              int scale, int max_kb)
+{
+    if (!path || !state || !state_w || !state_h || !count)
+        return STACKER_EFAIL;
+    if (stacker_shutdown)
+        return STACKER_ECANCEL;
+
+    jpeg_rom_image_t img;
+    int r = jpeg_rom_decode_file(path, scale, max_kb, &img);
+    if (r != JPEG_ROM_DECODE_OK)
+    {
+        stacker_hw_log_decode_error("robust", path, r);
+        return (r == JPEG_ROM_DECODE_EMEM) ? STACKER_ENOMEM
+                                           : STACKER_EBACKEND;
+    }
+
+    int w = img.w;
+    int h = img.h;
+    if (w <= 0 || h <= 0 || w > STACKER_MAX_IMAGE_W ||
+        h > STACKER_MAX_IMAGE_H || (w & 3))
+    {
+        jpeg_rom_decode_free(&img);
+        return STACKER_EIMAGE;
+    }
+
+    if (!*state)
+    {
+        size_t bytes = (size_t)w * (size_t)h * 9u;
+        uint8_t* st = malloc(bytes);
+        if (!st)
+        {
+            jpeg_rom_decode_free(&img);
+            return STACKER_ENOMEM;
+        }
+        *state = st;
+        *state_w = w;
+        *state_h = h;
+        *count = 0;
+    }
+    else if (w != *state_w || h != *state_h)
+    {
+        jpeg_rom_decode_free(&img);
+        return STACKER_ESIZE;
+    }
+
+    int groups = w / 4;
+    int ng = groups * 6;
+    size_t stride = (size_t)w * 9u;
+    int first = (*count == 0);
+
+    for (int y = 0; y < h; y++)
+    {
+        if (stacker_shutdown)
+        {
+            jpeg_rom_decode_free(&img);
+            return STACKER_ECANCEL;
+        }
+
+        uint8_t* row = *state + (size_t)y * stride;
+        uint32_t* sums = (uint32_t*)row;
+        uint8_t* mins = row + (size_t)ng * 4u;
+        uint8_t* maxs = mins + ng;
+        const uint8_t* src = img.yuv + (uint32_t)y * img.stride;
+
+        for (int g = 0; g < groups; g++)
+        {
+            const uint8_t* q = src + g * 6;
+            int base = g * 6;
+
+            for (int c = 0; c < 6; c++)
+            {
+                int is_signed = (c == 0 || c == 2);
+                int v = is_signed ? (int)(int8_t)q[c] : (int)q[c];
+                int norm = stacker_robust_norm(v, is_signed);
+                int idx = base + c;
+
+                if (first)
+                {
+                    sums[idx] = (uint32_t)v;
+                    mins[idx] = (uint8_t)norm;
+                    maxs[idx] = (uint8_t)norm;
+                }
+                else
+                {
+                    sums[idx] = (uint32_t)((int32_t)sums[idx] + v);
+                    if (norm < (int)mins[idx])
+                        mins[idx] = (uint8_t)norm;
+                    if (norm > (int)maxs[idx])
+                        maxs[idx] = (uint8_t)norm;
+                }
+            }
+        }
+
+        if ((y & 0x3F) == 0)
+            msleep(1);
+    }
+
+    (*count)++;
+    jpeg_rom_decode_free(&img);
+    return 0;
+}
+
+int stacker_finalize_robust_hw(uint8_t** state, int w, int h, int count,
+                               uint8_t** acc)
+{
+    if (!state || !*state || !acc || w <= 0 || h <= 0 || count <= 0 ||
+        (w & 3))
+        return STACKER_EFAIL;
+
+    uint32_t out_bytes = yuv12_bytes(w, h);
+    uint8_t* out = yuv12_alloc(out_bytes);
+    if (!out)
+        return STACKER_ENOMEM;
+
+    int groups = w / 4;
+    int ng = groups * 6;
+    size_t stride = (size_t)w * 9u;
+    int dstride = (int)yuv12_stride(w);
+    int trim = (count >= 3);
+    int denom = trim ? count - 2 : count;
+    uint32_t step = (65536u + (uint32_t)(denom / 2)) / (uint32_t)denom;
+
+    for (int y = 0; y < h; y++)
+    {
+        if (stacker_shutdown)
+        {
+            yuv12_free(out);
+            return STACKER_ECANCEL;
+        }
+
+        uint8_t* row = *state + (size_t)y * stride;
+        const uint32_t* sums = (const uint32_t*)row;
+        const uint8_t* mins = row + (size_t)ng * 4u;
+        const uint8_t* maxs = mins + ng;
+        uint8_t* dst = out + (uint32_t)y * (uint32_t)dstride;
+
+        for (int g = 0; g < groups; g++)
+        {
+            int base = g * 6;
+            for (int c = 0; c < 6; c++)
+            {
+                int is_signed = (c == 0 || c == 2);
+                int idx = base + c;
+                int32_t total = (int32_t)sums[idx];
+
+                if (trim)
+                {
+                    int minv = is_signed
+                             ? (int)mins[idx] - 128 : (int)mins[idx];
+                    int maxv = is_signed
+                             ? (int)maxs[idx] - 128 : (int)maxs[idx];
+                    total -= minv + maxv;
+                }
+
+                int32_t v = (total * (int32_t)step + 32768) >> 16;
+                if (is_signed)
+                {
+                    if (v < -128) v = -128;
+                    if (v > 127) v = 127;
+                    dst[g * 6 + c] = (uint8_t)(int8_t)v;
+                }
+                else
+                {
+                    if (v < 0) v = 0;
+                    if (v > 255) v = 255;
+                    dst[g * 6 + c] = (uint8_t)v;
+                }
+            }
+        }
+
+        if ((y & 0x3F) == 0)
+            msleep(1);
+    }
+
+    free(*state);
+    *state = 0;
+    *acc = out;
     return 0;
 }
 

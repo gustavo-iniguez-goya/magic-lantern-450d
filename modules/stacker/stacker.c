@@ -24,6 +24,10 @@ CONFIG_INT("stacker.focus.crop", stacker_focus_crop, STACKER_FOCUS_CROP_AUTO);
 CONFIG_INT("stacker.focus.margin", stacker_focus_margin, 2);
 CONFIG_INT("stacker.trail.decay", stacker_trail_decay,
            STACKER_TRAIL_DECAY_DEFAULT);
+CONFIG_INT("stacker.live.auto", stacker_live_auto, 1);
+CONFIG_INT("stacker.live.checkpoint", stacker_live_checkpoint_frames,
+           STACKER_LIVE_CHECKPOINT_DEFAULT);
+CONFIG_INT("stacker.live.snapshot", stacker_live_snapshot, 0);
 #ifdef FEATURE_ROM_JPEG_DECODER
 CONFIG_INT("stacker.hw_jpeg", stacker_hw_jpeg, STACKER_DEFAULT_HW_JPEG);
 CONFIG_INT("stacker.hw_quality", stacker_hw_quality, STACKER_HW_FAST);
@@ -51,6 +55,20 @@ volatile int stacker_auto_armed;
 char stacker_status[64] = "idle";
 char stacker_warning[64];
 volatile int stacker_warn_level;
+
+volatile int stacker_live_state = STACKER_LIVE_STATE_IDLE;
+volatile int stacker_live_start_request;
+volatile int stacker_live_start_mode = STACKER_LIVE_MODE_START;
+volatile int stacker_live_checkpoint_found;
+volatile int stacker_live_checkpoint_count;
+volatile int stacker_live_stop_request;
+volatile int stacker_live_worker_alive;
+volatile int stacker_live_shot_seq;
+volatile int stacker_live_processed;
+volatile int stacker_live_skipped;
+char stacker_live_status[64] = "live: idle";
+char stacker_live_warning[64];
+volatile int stacker_live_warn_level;
 
 static volatile int stacker_log_busy;
 
@@ -743,9 +761,8 @@ static void stacker_worker_task(void* unused)
     if (want < 2) want = 2;
     if (want > STACKER_MAX_FRAMES) want = STACKER_MAX_FRAMES;
 
-    /* Median and Robust need all samples in memory; keep them bounded. */
-    if ((blend == STACKER_BLEND_MEDIAN || blend == STACKER_BLEND_ROBUST) &&
-        want > STACKER_MEDIAN_MAX)
+    /* Median needs all samples in memory; keep it bounded. */
+    if (blend == STACKER_BLEND_MEDIAN && want > STACKER_MEDIAN_MAX)
         want = STACKER_MEDIAN_MAX;
 
     /* Zones always uses exactly the three newest frames. */
@@ -786,15 +803,16 @@ static void stacker_worker_task(void* unused)
     int hw_max_kb = 0;
 #endif
 
-    /* Median and Robust keep every sample; without the ROM decoder that is
-     * only practical on thumbnails. */
-    int retain_frames = (blend == STACKER_BLEND_MEDIAN ||
-                         blend == STACKER_BLEND_ROBUST);
+    /* Median keeps every sample and needs the ROM decoder for Full JPEG.
+     * Robust streams a sum/min/max state, so Full JPEG stays one-pass on
+     * the hardware path; without the ROM decoder it uses thumbnails. */
+    int retain_frames = (blend == STACKER_BLEND_MEDIAN);
     int full = (source == STACKER_SOURCE_FULL) &&
-               !(retain_frames && !hw_jpeg);
+               !(retain_frames && !hw_jpeg) &&
+               !(blend == STACKER_BLEND_ROBUST && !hw_jpeg);
 
-    /* Pointwise modes accumulate packed YUV12; Robust does too on the ROM
-     * path.  Sharpest copies one frame, so it is also YUV12 when full. */
+    /* Pointwise modes and Robust accumulate packed YUV12.  Sharpest copies
+     * one frame, so it is also YUV12 when full. */
     int stream_yuv = (blend == STACKER_BLEND_MAX ||
                       blend == STACKER_BLEND_MIN ||
                       blend == STACKER_BLEND_AVERAGE ||
@@ -802,7 +820,8 @@ static void stacker_worker_task(void* unused)
                       blend == STACKER_BLEND_SCREEN ||
                       blend == STACKER_BLEND_TRAILS ||
                       blend == STACKER_BLEND_ZONES ||
-                      blend == STACKER_BLEND_SHARPEST);
+                      blend == STACKER_BLEND_SHARPEST ||
+                      blend == STACKER_BLEND_ROBUST);
     int acc_yuv = (full && stream_yuv) ||
                   (hw_jpeg && retain_frames);
 
@@ -816,7 +835,8 @@ static void stacker_worker_task(void* unused)
         stacker_logf("hw quality=%d scale=%d max_kb=%d",
                      stacker_hw_quality, hw_scale, hw_max_kb);
 
-    if (retain_frames && source == STACKER_SOURCE_FULL && !hw_jpeg)
+    if ((retain_frames || blend == STACKER_BLEND_ROBUST) &&
+        source == STACKER_SOURCE_FULL && !hw_jpeg)
         stacker_logf("%s: full JPEG unsupported, using thumbnails",
                      blend_name);
 
@@ -977,11 +997,9 @@ static void stacker_worker_task(void* unused)
 #ifdef FEATURE_ROM_JPEG_DECODER
     else if (hw_jpeg && retain_frames)
     {
-        int robust = (blend == STACKER_BLEND_ROBUST);
         int used = 0;
         int r = stacker_process_median_hw(frames, n, &accum, &aw, &ah,
-                                          hw_scale, hw_max_kb, &used,
-                                          robust);
+                                          hw_scale, hw_max_kb, &used);
 
         if (r == 0)
         {
@@ -1015,6 +1033,102 @@ static void stacker_worker_task(void* unused)
                                     "JPEGs and HW quality.", blend_name);
             }
         }
+    }
+#endif
+#ifdef FEATURE_ROM_JPEG_DECODER
+    else if (blend == STACKER_BLEND_ROBUST && hw_jpeg)
+    {
+        uint8_t* rob_state = 0;
+        int rob_w = 0, rob_h = 0, rob_count = 0;
+        int rob_fail = 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            if (stacker_shutdown)
+                break;
+
+            int r = stacker_process_robust_hw(frames[i].path, &rob_state,
+                                              &rob_w, &rob_h, &rob_count,
+                                              hw_scale, hw_max_kb);
+            if (r == 0)
+            {
+                blended = rob_count;
+            }
+            else if (r == STACKER_ECANCEL)
+            {
+                break;
+            }
+            else if (r == STACKER_ENOMEM)
+            {
+                stacker_note_mem_failure();
+                stacker_state = STACKER_STATE_ERROR;
+                stacker_set_status("out of memory");
+                stacker_set_warning(MENU_WARN_ADVICE,
+                                    "HW Robust needs more memory; use "
+                                    "HW quality Fast or fewer frames.");
+                rob_fail = 1;
+                break;
+            }
+            else if (r == STACKER_ESIZE || r == STACKER_EIMAGE ||
+                     r == STACKER_ELAYOUT || r == STACKER_EBACKEND)
+            {
+                stacker_logf("hw robust skip %s: %d", frames[i].path, r);
+                continue;
+            }
+            else
+            {
+                stacker_state = STACKER_STATE_ERROR;
+                stacker_set_status("robust failed");
+                stacker_set_warning(MENU_WARN_ADVICE,
+                                    "Hardware Robust failed; check the "
+                                    "JPEGs and HW quality.");
+                rob_fail = 1;
+                break;
+            }
+
+            stacker_progress_current = i + 1;
+            stacker_set_status("working %d/%d", i + 1, n);
+            stacker_statusbar_progress(i + 1, n);
+            msleep(10);
+        }
+
+        if (!rob_fail && !stacker_shutdown && rob_count > 0)
+        {
+            int r = stacker_finalize_robust_hw(&rob_state, rob_w, rob_h,
+                                               rob_count, &accum);
+            if (r == 0)
+            {
+                aw = rob_w;
+                ah = rob_h;
+                blended = rob_count;
+                stacker_logf("hw robust: %d/%d frames, %dx%d",
+                             rob_count, n, aw, ah);
+            }
+            else
+            {
+                if (r == STACKER_ENOMEM)
+                {
+                    stacker_note_mem_failure();
+                    stacker_set_status("out of memory");
+                    stacker_set_warning(MENU_WARN_ADVICE,
+                                        "HW Robust output allocation failed.");
+                }
+                else if (r != STACKER_ECANCEL)
+                {
+                    stacker_state = STACKER_STATE_ERROR;
+                    stacker_set_status("robust failed");
+                    stacker_set_warning(MENU_WARN_ADVICE,
+                                        "Hardware Robust finalization failed.");
+                }
+                if (r != STACKER_ECANCEL)
+                    rob_fail = 1;
+            }
+        }
+
+        if (rob_state)
+            free(rob_state);
+        if (rob_fail)
+            blend_failed = 1;
     }
 #endif
     else if (full)
@@ -1143,7 +1257,6 @@ static void stacker_worker_task(void* unused)
     }
     else if (retain_frames)
     {
-        int robust = (blend == STACKER_BLEND_ROBUST);
         int frame_bytes = 0;
         int k = 0;
         int max_samples = want;
@@ -1252,15 +1365,7 @@ static void stacker_worker_task(void* unused)
                         }
 
                         uint8_t med;
-                        if (robust && m >= 3)
-                        {
-                            /* Trimmed mean: drop the lowest and highest. */
-                            int sum = 0;
-                            for (int v = 1; v < m - 1; v++)
-                                sum += vals[v];
-                            med = (uint8_t)((sum + (m - 2) / 2) / (m - 2));
-                        }
-                        else if (m & 1)
+                        if (m & 1)
                         {
                             med = vals[m / 2];
                         }
@@ -1274,6 +1379,127 @@ static void stacker_worker_task(void* unused)
                     }
                 }
 
+                blended = k;
+            }
+        }
+
+        if (samples)
+        {
+            free(samples);
+            samples = 0;
+        }
+    }
+    else if (blend == STACKER_BLEND_ROBUST)
+    {
+        int k = 0;
+        size_t nvals = 0;
+        uint32_t* sums = 0;
+        uint8_t* mins = 0;
+        uint8_t* maxs = 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            if (stacker_shutdown)
+                break;
+
+            uint8_t* rgb = 0;
+            int w = 0, h = 0;
+            int r = stacker_decode_thumbnail_rgb(frames[i].path, &rgb, &w, &h);
+
+            if (r == 0 && rgb && w > 0 && h > 0)
+            {
+                if (!samples)
+                {
+                    nvals = (size_t)w * (size_t)h * 3u;
+                    samples = malloc(nvals * 4u + nvals * 2u);
+                    if (!samples)
+                    {
+                        stacker_note_mem_failure();
+                        free(rgb);
+                        stacker_state = STACKER_STATE_ERROR;
+                        stacker_set_status("out of memory");
+                        stacker_set_warning(MENU_WARN_ADVICE,
+                                            "Cannot allocate the Robust "
+                                            "accumulator.");
+                        break;
+                    }
+
+                    sums = (uint32_t*)samples;
+                    mins = samples + nvals * 4u;
+                    maxs = mins + nvals;
+                    aw = w;
+                    ah = h;
+                }
+
+                if (w == aw && h == ah)
+                {
+                    int first = (k == 0);
+                    for (size_t p = 0; p < nvals; p++)
+                    {
+                        uint8_t v = rgb[p];
+                        if (first)
+                        {
+                            sums[p] = v;
+                            mins[p] = v;
+                            maxs[p] = v;
+                        }
+                        else
+                        {
+                            sums[p] += v;
+                            if (v < mins[p]) mins[p] = v;
+                            if (v > maxs[p]) maxs[p] = v;
+                        }
+                    }
+                    k++;
+                }
+                else
+                {
+                    stacker_logf("skip %s: thumbnail %dx%d != %dx%d",
+                                 frames[i].path, w, h, aw, ah);
+                }
+            }
+            else
+            {
+                stacker_logf("decode failed %s: %d", frames[i].path, r);
+            }
+
+            if (rgb)
+                free(rgb);
+
+            stacker_progress_current = i + 1;
+            stacker_set_status("working %d/%d", i + 1, n);
+            stacker_statusbar_progress(i + 1, n);
+            msleep(20);
+        }
+
+        if (k > 0 && !stacker_shutdown)
+        {
+            accum = malloc(nvals);
+            if (!accum)
+            {
+                stacker_note_mem_failure();
+                stacker_state = STACKER_STATE_ERROR;
+                stacker_set_status("out of memory");
+                stacker_set_warning(MENU_WARN_ADVICE,
+                                    "Cannot allocate the Robust output.");
+            }
+            else
+            {
+                int trim = (k >= 3);
+                int denom = trim ? k - 2 : k;
+                uint32_t step = (65536u + (uint32_t)(denom / 2)) /
+                                (uint32_t)denom;
+
+                for (size_t p = 0; p < nvals; p++)
+                {
+                    int32_t total = (int32_t)sums[p];
+                    if (trim)
+                        total -= (int32_t)mins[p] + (int32_t)maxs[p];
+                    int32_t v = (total * (int32_t)step + 32768) >> 16;
+                    if (v < 0) v = 0;
+                    if (v > 255) v = 255;
+                    accum[p] = (uint8_t)v;
+                }
                 blended = k;
             }
         }
@@ -1712,112 +1938,16 @@ static void stacker_worker_task(void* unused)
 
     const char* prefix = (blend == STACKER_BLEND_FUSE) ? "HDR" : "STK";
     const char* fallback = (blend == STACKER_BLEND_FUSE) ? "HDR" : "STACKER";
-#ifdef FEATURE_ROM_JPEG_ENCODER
-    int use_bmp = (stacker_output != STACKER_OUTPUT_JPEG);
-    int use_jpg = (stacker_output != STACKER_OUTPUT_BMP);
-#else
-    int use_bmp = 1;
-    int use_jpg = 0;
-#endif
-    const char* out_label = (use_bmp && use_jpg) ? "BMP+JPEG"
-                           : (use_jpg ? "JPEG" : "BMP");
+    stacker_save_result_t saved;
+    int ok = stacker_save_composite(prefix, fallback, accum, aw, ah,
+                                    acc_yuv, &saved);
+    const char* out_label = (saved.use_bmp && saved.use_jpg) ? "BMP+JPEG"
+                           : (saved.use_jpg ? "JPEG" : "BMP");
 
-    char path[64];
-    char path2[64];
-    path[0] = 0;
-    path2[0] = 0;
+    int bmp_ok = saved.bmp_ok;
+    int jpg_ok = saved.jpg_ok;
 
-    if (use_bmp && use_jpg)
-    {
-        char pat_bmp[64];
-        char pat_jpg[64];
-        snprintf(pat_bmp, sizeof(pat_bmp), "%s:/DCIM/%s%%04d.BMP",
-                 stacker_drive_letter(), prefix);
-        snprintf(pat_jpg, sizeof(pat_jpg), "%s:/DCIM/%s%%04d.JPG",
-                 stacker_drive_letter(), prefix);
-
-        int found = -1;
-        for (int num = 0; num <= 9999; num++)
-        {
-            snprintf(path, sizeof(path), pat_bmp, num);
-            snprintf(path2, sizeof(path2), pat_jpg, num);
-            uint32_t s1 = 0, s2 = 0;
-            if (FIO_GetFileSize(path, &s1) != 0 &&
-                FIO_GetFileSize(path2, &s2) != 0)
-            {
-                found = num;
-                break;
-            }
-        }
-
-        if (found < 0)
-        {
-            snprintf(path, sizeof(path), "%s:/%s.BMP",
-                     stacker_drive_letter(), fallback);
-            snprintf(path2, sizeof(path2), "%s:/%s.JPG",
-                     stacker_drive_letter(), fallback);
-        }
-    }
-    else
-    {
-        char pattern[64];
-        if (use_jpg)
-        {
-            snprintf(pattern, sizeof(pattern), "%s:/DCIM/%s%%04d.JPG",
-                     stacker_drive_letter(), prefix);
-        }
-        else
-        {
-            snprintf(pattern, sizeof(pattern), "%s:/DCIM/%s%%04d.BMP",
-                     stacker_drive_letter(), prefix);
-        }
-
-        int num = get_numbered_file_name(pattern, 9999, path, sizeof(path));
-        if (num < 0)
-        {
-            /* The numbered namespace is full; use the fixed fallback rather
-             * than overwriting STR0000.BMP. */
-            if (use_jpg)
-                snprintf(path, sizeof(path), "%s:/%s.JPG",
-                         stacker_drive_letter(), fallback);
-            else
-                snprintf(path, sizeof(path), "%s:/%s.BMP",
-                         stacker_drive_letter(), fallback);
-        }
-    }
-
-    /* Defensive: some paths may have been built without an extension. */
-    stacker_ensure_extension(path, sizeof(path), use_bmp ? "BMP" : "JPG");
-    if (path2[0])
-        stacker_ensure_extension(path2, sizeof(path2), "JPG");
-
-    int bmp_ok = 1;
-    int jpg_ok = 1;
-
-    if (use_bmp)
-    {
-        if (acc_yuv)
-            bmp_ok = stacker_write_bmp_yuv(path, accum, aw, ah);
-        else
-            bmp_ok = stacker_write_bmp(path, accum, aw, ah);
-    }
-
-#ifdef FEATURE_ROM_JPEG_ENCODER
-    if (use_jpg)
-    {
-        /* The RGB path consumes the accumulator; BMP is written first.
-         * The YUV path is read-only. */
-        const char* jpg_path = path2[0] ? path2 : path;
-        if (acc_yuv)
-            jpg_ok = stacker_write_jpeg_yuv(jpg_path, accum, aw, ah);
-        else
-            jpg_ok = stacker_write_jpeg(jpg_path, accum, aw, ah,
-                                        (uint32_t)aw * (uint32_t)ah * 3);
-    }
-#endif
-
-    int ok = (!use_bmp || bmp_ok) && (!use_jpg || jpg_ok);
-    if (!ok && use_bmp && use_jpg && (bmp_ok || jpg_ok))
+    if (!ok && saved.use_bmp && saved.use_jpg && (bmp_ok || jpg_ok))
     {
         stacker_set_warning(MENU_WARN_ADVICE,
                             "Only %s was written.", bmp_ok ? "BMP" : "JPEG");
@@ -1827,6 +1957,7 @@ static void stacker_worker_task(void* unused)
 
     if (ok)
     {
+        const char* path = saved.path;
         const char* base = strrchr(path, '/');
         base = base ? base + 1 : path;
 
@@ -1871,12 +2002,11 @@ static void stacker_worker_task(void* unused)
                                 sharp_best + 1, n,
                                 (unsigned)frames[sharp_best].sharp_score);
         }
-        else if ((blend == STACKER_BLEND_MEDIAN ||
-                  blend == STACKER_BLEND_ROBUST) && hw_jpeg && blended < n)
+        else if (blend == STACKER_BLEND_MEDIAN && hw_jpeg && blended < n)
         {
             stacker_set_warning(MENU_WARN_ADVICE,
-                                "HW %s: used %d/%d frames (memory).",
-                                blend_name, blended, n);
+                                "HW Median: used %d/%d frames (memory).",
+                                blended, n);
         }
         else
         {
@@ -1900,7 +2030,7 @@ static void stacker_worker_task(void* unused)
         stacker_set_status("write failed");
         stacker_set_warning(MENU_WARN_ADVICE,
                             "Cannot write the stacked image.");
-        stacker_logf("write failed: %s", path);
+        stacker_logf("write failed: %s", saved.path);
     }
 
 done:
@@ -1929,7 +2059,7 @@ done:
 
 static void stacker_start_worker(void)
 {
-    if (stacker_busy || stacker_shutdown)
+    if (stacker_busy || stacker_shutdown || stacker_live_worker_alive)
         return;
 
     stacker_busy = 1;
@@ -1977,6 +2107,7 @@ static void stacker_poll_task(void* unused)
     int prev_busy = 0;
     int led_on = 0;
     uint32_t led_next = 0;
+    uint32_t probe_next = 0;
     stacker_auto_armed = stacker_auto && prev_running;
 
     while (!stacker_shutdown)
@@ -1984,6 +2115,16 @@ static void stacker_poll_task(void* unused)
         int running = is_intervalometer_running();
         int auto_mode = stacker_auto;
         uint32_t now = get_ms_clock_value();
+
+        /* Look for an unfinished live checkpoint while the card is idle.
+         * Menu updates cannot do card I/O, so cache the result here. */
+        if (!stacker_live_worker_alive && !stacker_busy &&
+            !stacker_live_checkpoint_found && !gui_menu_shown() &&
+            (int32_t)(now - probe_next) >= 0)
+        {
+            stacker_live_checkpoint_probe();
+            probe_next = now + 10000;
+        }
 
         /* Blink the blue LED while a stack is running.  Keep this
          * non-blocking; completion/error blinks are done on the edge. */
@@ -2029,7 +2170,12 @@ static void stacker_poll_task(void* unused)
         {
             stacker_auto_armed = 0;
 
-            if (stacker_busy)
+            if (stacker_live_worker_alive)
+            {
+                stacker_set_status("auto: live stack active, skipped");
+                stacker_logf("auto: skipped while live stack active");
+            }
+            else if (stacker_busy)
             {
                 stacker_set_status("auto: busy, skipped");
                 stacker_set_warning(MENU_WARN_ADVICE,
@@ -2045,6 +2191,29 @@ static void stacker_poll_task(void* unused)
             }
         }
 
+        if (stacker_live_start_request && !stacker_live_worker_alive)
+        {
+            if (gui_menu_shown())
+            {
+                snprintf(stacker_live_status, sizeof(stacker_live_status),
+                         "live: queued, close menu");
+            }
+            else if (stacker_busy)
+            {
+                stacker_live_start_request = 0;
+                stacker_live_state = STACKER_LIVE_STATE_ERROR;
+                stacker_live_warn_level = MENU_WARN_ADVICE;
+                snprintf(stacker_live_status, sizeof(stacker_live_status),
+                         "live: offline busy");
+                snprintf(stacker_live_warning, sizeof(stacker_live_warning),
+                         "Wait for the current stack to finish.");
+            }
+            else
+            {
+                stacker_live_start_worker();
+            }
+        }
+
         if (stacker_request && !stacker_busy)
         {
             if (gui_menu_shown())
@@ -2057,6 +2226,14 @@ static void stacker_poll_task(void* unused)
                 stacker_set_status("intervalometer running");
                 stacker_set_warning(MENU_WARN_ADVICE,
                                     "Stop the intervalometer before blending.");
+                statusbar_clear();
+            }
+            else if (stacker_live_worker_alive)
+            {
+                stacker_request = 0;
+                stacker_set_status("live stack active");
+                stacker_set_warning(MENU_WARN_ADVICE,
+                                    "Stop live stacking first.");
                 statusbar_clear();
             }
             else
@@ -2085,10 +2262,13 @@ void stacker_request_run(void)
     if (stacker_shutdown)
         return;
 
-    if (stacker_busy)
+    if (stacker_busy || stacker_live_worker_alive)
     {
         stacker_set_status("busy");
-        stacker_set_warning(MENU_WARN_ADVICE, "A blend is already running.");
+        stacker_set_warning(MENU_WARN_ADVICE,
+                            stacker_live_worker_alive
+                            ? "Stop live stacking first."
+                            : "A blend is already running.");
         return;
     }
 
@@ -2133,6 +2313,19 @@ static unsigned int stacker_init(void)
     stacker_state = STACKER_STATE_IDLE;
     stacker_phase = STACKER_PHASE_IDLE;
     stacker_auto_armed = 0;
+    stacker_live_state = STACKER_LIVE_STATE_IDLE;
+    stacker_live_start_request = 0;
+    stacker_live_start_mode = STACKER_LIVE_MODE_START;
+    stacker_live_checkpoint_found = 0;
+    stacker_live_checkpoint_count = 0;
+    stacker_live_stop_request = 0;
+    stacker_live_worker_alive = 0;
+    stacker_live_shot_seq = 0;
+    stacker_live_processed = 0;
+    stacker_live_skipped = 0;
+    stacker_live_warn_level = 0;
+    snprintf(stacker_live_status, sizeof(stacker_live_status), "live: idle");
+    stacker_live_warning[0] = 0;
     stacker_set_status("ready");
     stacker_clear_warning();
     statusbar_clear();
@@ -2154,18 +2347,22 @@ static unsigned int stacker_deinit(void)
     stacker_shutdown = 1;
     stacker_request = 0;
 
-    for (int i = 0; i < 200 && (stacker_poll_alive || stacker_worker_alive); i++)
+    for (int i = 0; i < 200 &&
+         (stacker_poll_alive || stacker_worker_alive ||
+          stacker_live_worker_alive); i++)
         msleep(50);
 
-    if (stacker_poll_alive || stacker_worker_alive)
-        STACKER_TRACE("deinit: tasks still running (poll=%d worker=%d)",
-                    stacker_poll_alive, stacker_worker_alive);
+    if (stacker_poll_alive || stacker_worker_alive ||
+        stacker_live_worker_alive)
+        STACKER_TRACE("deinit: tasks still running (poll=%d worker=%d live=%d)",
+                    stacker_poll_alive, stacker_worker_alive,
+                    stacker_live_worker_alive);
 
     statusbar_clear();
     info_led_off();
 
     /* Do not free the decode buffers under a still-running worker. */
-    if (!stacker_worker_alive)
+    if (!stacker_worker_alive && !stacker_live_worker_alive)
         stacker_release_buffers();
 
     return 0;
@@ -2177,8 +2374,16 @@ MODULE_INFO_START()
     MODULE_LONGNAME("Stacker")
 MODULE_INFO_END()
 
+static unsigned int stacker_interval_cbr(unsigned int ctx)
+{
+    (void)ctx;
+    stacker_live_notify_shot();
+    return 0;
+}
+
 MODULE_CBRS_START()
     /* Polled from stacker_poll_task; CBR_SHOOT_TASK does not fire on this port. */
+    MODULE_CBR(CBR_INTERVALOMETER, stacker_interval_cbr, 0)
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()
@@ -2191,6 +2396,9 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(stacker_focus_crop)
     MODULE_CONFIG(stacker_focus_margin)
     MODULE_CONFIG(stacker_trail_decay)
+    MODULE_CONFIG(stacker_live_auto)
+    MODULE_CONFIG(stacker_live_checkpoint_frames)
+    MODULE_CONFIG(stacker_live_snapshot)
 #ifdef FEATURE_ROM_JPEG_DECODER
     MODULE_CONFIG(stacker_hw_jpeg)
     MODULE_CONFIG(stacker_hw_quality)

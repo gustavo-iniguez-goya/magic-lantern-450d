@@ -5,7 +5,7 @@
 TOP_DIR=../..
 
 MODULE_NAME=stacker
-MODULE_OBJS=stacker.o stacker_menu.o stacker_scan.o stacker_jpeg.o \
+MODULE_OBJS=stacker.o stacker_menu.o stacker_scan.o stacker_save.o stacker_live.o stacker_checkpoint.o stacker_jpeg.o \
             stacker_jpeg_hw.o stacker_align.o stacker_bmp.o stacker_yuv.o \
             stacker_romjpeg.o picojpeg.o
 

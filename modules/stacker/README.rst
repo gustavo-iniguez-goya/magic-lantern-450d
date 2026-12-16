@@ -3,10 +3,13 @@ Stacker
 
 On-camera multi-frame stacker/blender for the Canon EOS 450D.
 
-The module is a post-sequence tool.  It scans the most recent JPEGs in
-``B:/DCIM``, decodes them with picojpeg (or the ROM decoder in a native build)
-and blends them into a single 24-bit BMP or JPEG.  Original JPEGs are never
-modified or deleted.
+The module has two workflows.  ``Stack last N`` is a post-sequence tool: it
+scans the most recent JPEGs in ``B:/DCIM``, decodes them with picojpeg (or
+the ROM decoder in a native build) and blends them into a single 24-bit BMP
+or JPEG.  ``Live stack`` accumulates new JPEGs one at a time while an
+intervalometer sequence is running, so long star-trail or Max/Min sequences
+are not limited by the Stack last N frame cap.  Original JPEGs are never modified or
+deleted in either mode.
 
 The menu is under ``Shoot -> Stacker``:
 
@@ -14,11 +17,31 @@ The menu is under ``Shoot -> Stacker``:
   Progress and the last result are shown here.  Warnings appear on this row.
   After blending, if the ML menu is open, it shows
   ``finished; close menu to save``.
+* ``Live stack`` - submenu for live accumulation while shooting:
+  * ``Live stack`` - starts a session (``Start``), resumes an unfinished
+    checkpoint (``Resume``), or ends the active session (``Stop & save``).
+    Close the menu after selecting Start.  Only JPEGs captured after Start
+    are included.  Supported blends: Max, Min, Average, Sum, Screen and
+    Trails; ``Source`` must be ``Full JPEG``.  The worker is low priority and
+    pauses while the ML menu is open.
+    How it works: Press Start -> enable the intervalometer -> wait until it
+    finishes -> wait for Stacker to finish stacking the final image.
+  * ``Live status`` - live state, checkpoint frame count, stacked/skipped
+    counts and warnings.  ``Live Sum``/``Screen`` use the same 8-bit blends
+    as offline stacking and still saturate on very long runs; use ``Trails``
+    for star trails.
+  * ``Finalize checkpoint`` - loads the newest valid checkpoint and writes
+    the normal ``STKnnnn`` output without waiting for more shots.
+  * ``Live auto save`` - finish and save when the intervalometer stops.
+  * ``Checkpoint every`` - save a resumable raw accumulator every N frames
+    (0 disables checkpoints and snapshots; default 10).
+  * ``Viewable snapshot`` - when ON, also write a viewable BMP/JPEG copy
+    after each completed checkpoint.
 * ``Stack last N`` - blend the last ``Frames`` JPEGs.  **Take the shots
   first**; this processes existing files, it does not trigger or wait for new
   shots.  Close the ML menu to let the worker start.  Refused while the
   intervalometer is running.
-* ``Frames`` - number of recent JPEGs to blend (2..200, default 20).  Median
+* ``Frames`` - number of recent JPEGs to blend (2..1000, default 20).  Median
   is capped at 32 frames (the hardware path may use fewer when memory is
   short), Zones always uses exactly 3 frames, and HDR Fuse is capped at 16
   frames.
@@ -84,6 +107,61 @@ Automatic workflow:
 3. When it stops, Stacker waits briefly for Canon's write queue and then
    stacks the last ``Frames`` JPEGs.
 
+Live workflow (long sequences):
+
+1. Set ``Source = Full JPEG``, ``Blend = Trails``, ``Trail decay = 100%``
+   (or Max/Min/Average/Sum/Screen) and the usual hardware/output settings.
+   In ``Shoot -> Stacker ->Live stack``, set ``Checkpoint every`` (default 10 frames)
+   and optionally enable ``Viewable snapshot``.
+2. Open the ``Live stack`` submenu and select ``Live stack -> Start``, then
+   close the ML menu.  The worker records the newest existing JPEG as a
+   baseline and waits.
+3. Start the intervalometer.  Each new JPEG is detected after the shot
+   callback (with a fallback directory poll for manual shots), waited on
+   until its size is stable, decoded and merged into the single in-RAM
+   accumulator.  JPEGs already on the card before Start are not included.
+4. When the intervalometer stops with ``Live auto save = ON``, the worker
+   drains the last file, waits for Canon to finish writing, and writes
+   ``STKnnnn.BMP``/``JPG``.  With auto save OFF, select ``Live stack`` again
+   to Stop & save, or stop the intervalometer first if it is still running.
+
+Checkpoints and battery loss
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+During a live session the accumulator is periodically written as raw
+YUV12 to alternating files ``B:/STKLIVE0.DAT`` and ``B:/STKLIVE1.DAT``.
+Each slot has a header (blend, size, frame count, skipped count, JPEG mode,
+hardware scale/cap, trail decay, last processed folder/file number) and a
+payload checksum.  The older slot stays valid while the other is rewritten,
+so a battery cutoff during a checkpoint leaves the previous checkpoint
+usable.  After swapping the battery, power on and open ``Shoot -> Stacker ->
+Live stack``: ``Live status`` shows the saved checkpoint, ``Live stack``
+becomes ``Resume`` (continue adding new frames) and ``Finalize checkpoint``
+writes the result immediately.  Resuming requires the same blend and
+hardware JPEG settings (and the same Trail decay for Trails).
+
+With ``Viewable snapshot = ON``, each completed checkpoint also writes
+``B:/DCIM/STKLIVE0.BMP/JPG`` or ``STKLIVE1`` (alternating slots, format
+following ``Output``: JPEG when ``Output`` is JPEG or BMP+JPEG, otherwise
+BMP).  These snapshots can be opened directly on a PC even if the camera
+cannot be powered on again.  The newest snapshot corresponds to the
+newest checkpoint slot.
+
+A successful final save removes the checkpoints and snapshot slots.  Final
+output is written directly under its final ``STK``/``HDR`` name because this
+port's ``FIO_RenameFile`` is a copy+delete fallback rather than an atomic
+rename.  For JPEG output, the file is checked for SOI/EOI markers before the
+save is accepted; if the save fails or is interrupted, the raw accumulator
+checkpoint remains available for Finalize.
+
+Live stacking does not create a file per shot and never rewrites the result
+JPEG; the final encoder runs once.  Decoding still has to keep up with the
+shooting interval: the worker processes one frame at a time, skips
+unreadable/incomplete files, and reports the skipped count.  If decoding is
+slower than the interval, use the hardware JPEG path or a longer interval.
+Without a completed checkpoint, a power loss discards the accumulator since
+the last checkpoint; the original JPEGs remain on the card.
+
 Blend modes:
 
 * **Max** keeps the brightest sample at each pixel.  Use it for meteors,
@@ -99,17 +177,18 @@ Blend modes:
 * **Max**, **Min** and **Average** accumulate Y, U and V separately.  Max
   and Min apply the extreme per YUV component; for unusual mixed-colour
   highlights the chroma may differ slightly from an RGB per-channel result.
+  Max works well to create stars trails or to create a collage of the moon at different posisitions.
 * **Sum** adds the luma of every frame with saturation, while chroma stays a
-  running mean.  This is the classic additive stack for star trails,
-  lightning and fireworks.  It clips quickly in bright areas, so underexpose
+  running mean.  This is the classic additive stack for lightning and fireworks.
+  It clips quickly in bright areas, so underexpose
   or use fewer frames.  Full-resolution support, ~18 MB.
 * **Screen** lightens softly instead of clipping: ``y = a + b - a*b/255`` per
-  luma sample, with the same chroma handling as Sum.  It is usually the best
-  choice for star trails.  Full-resolution support, ~18 MB.
+  luma sample, with the same chroma handling as Sum. Full-resolution support, ~18 MB.
 * **Trails** keeps a decaying maximum: each new frame is merged after the
   previous result has been multiplied by ``Trail decay``.  This gives star
   trails with fading tails; a static background and a tripod are required.
   Full-resolution support, ~18 MB.
+  For stars trails, start with Trail decay: 100%.
 * **Sharpest** captures a burst and keeps the single sharpest frame instead
   of blending.  Each frame is scored by gradient energy on the same 1/8-scale
   luma used for alignment, then only the winner is decoded at full
@@ -123,9 +202,12 @@ Blend modes:
   Status row and the log.
 * **Robust** is a trimmed mean: the lowest and highest sample at each
   position are dropped and the rest averaged.  It removes satellites, rain
-  and people while keeping more faint detail than Median.  Like Median it
-  needs all samples in memory, so the picojpeg path uses thumbnails and the
-  ``Hardware JPEG = ON`` path keeps as many frames as memory allows.
+  and people while keeping more faint detail than Median.  Unlike Median it
+  streams: one sum/min/max state is updated per frame, so memory does not
+  grow with the frame count.  Without the ROM decoder Full JPEG falls back
+  to thumbnails; with ``Hardware JPEG = ON`` the hardware path streams at
+  the selected ``HW quality`` and needs roughly 9 bytes/pixel of state
+  (about 6.8 MB at Fast L, 27 MB at Good L).
 * **Focus** keeps the sharpest pixel at each position using a local 3x3
   Sobel score with hysteresis, and aligns the frames before selecting pixels.
   Alignment is measured on a 1/8-scale decode of each full JPEG and applied
@@ -224,8 +306,9 @@ Use the camera's core focus-bracket menu:
 - The defaults ``Step 1..3 = +2, +3, +15`` are only an example.  Tune them
   for the lens and subject.
 - ``Run 3-shot test`` is a quick uniform check (``front=1, behind=1``) using
-  the current step count and step size.  ``Move focus test`` moves +N/−N
-  without taking photos, for direction/magnitude checks.
+  the current step count and step size.
+- ``Move focus test`` moves +N/−N without taking photos, for
+  direction/magnitude checks.
 - The 450D does not report a usable LiveView focus distance (``fd=0``), so
   distances such as 0.49 m / 3 m / 30 m cannot be entered directly.  They
   must be calibrated into focus-step counts.

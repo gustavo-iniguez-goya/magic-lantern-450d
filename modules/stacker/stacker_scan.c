@@ -221,3 +221,136 @@ int stacker_scan_latest(stacker_frame_t* out, int max_out, int want)
 
     return want;
 }
+
+/* Scan for files newer than an already processed (folder, file number).
+ * Keeps the oldest max_out entries so a long sequence can be consumed in
+ * small batches without allocating a descriptor array proportional to the
+ * number of photos on the card. */
+int stacker_scan_after(stacker_frame_t* out, int max_out,
+                       int after_folder, int after_fn)
+{
+    if (!out || max_out <= 0)
+        return -1;
+
+    if (!stacker_wait_menu_closed())
+        return 0;
+
+    char root[32];
+    int root_len = snprintf(root, sizeof(root), "%s:/DCIM",
+                            stacker_drive_letter());
+    if (root_len < 0 || root_len >= (int)sizeof(root))
+        return -1;
+
+    int count = 0;
+
+    struct fio_file file;
+    struct fio_dirent* dirent = FIO_FindFirstEx(root, &file);
+    if (IS_ERROR(dirent) || !dirent)
+        return -1;
+
+    do
+    {
+        if (stacker_shutdown || !stacker_wait_menu_closed())
+            break;
+
+        file.name[sizeof(file.name) - 1] = 0;
+
+        if (file.name[0] == 0 || file.name[0] == '.')
+            continue;
+        if (!(file.mode & ATTR_DIRECTORY))
+            continue;
+
+        int folder = stacker_folder_number(file.name);
+
+        char dir[STACKER_MAX_PATH];
+        int dl = snprintf(dir, sizeof(dir), "%s/%s", root, file.name);
+        if (dl < 0 || dl >= (int)sizeof(dir))
+            continue;
+
+        struct fio_file sub;
+        struct fio_dirent* subdir = FIO_FindFirstEx(dir, &sub);
+        if (IS_ERROR(subdir) || !subdir)
+            continue;
+
+        do
+        {
+            if (stacker_shutdown || !stacker_wait_menu_closed())
+                break;
+
+            sub.name[sizeof(sub.name) - 1] = 0;
+
+            if (sub.name[0] == 0 || sub.name[0] == '.')
+                continue;
+            if (sub.mode & ATTR_DIRECTORY)
+                continue;
+
+            int fn = 0;
+            char prefix[16];
+            if (!stacker_parse_jpeg_name(sub.name, &fn, prefix,
+                                         sizeof(prefix)))
+                continue;
+
+            if (folder < after_folder ||
+                (folder == after_folder && fn <= after_fn))
+                continue;
+
+            char path[STACKER_MAX_PATH];
+            int pl = snprintf(path, sizeof(path), "%s/%s", dir, sub.name);
+            if (pl < 0 || pl >= (int)sizeof(path))
+                continue;
+
+            stacker_frame_t item;
+            memset(&item, 0, sizeof(item));
+            snprintf(item.path, sizeof(item.path), "%s", path);
+            item.folder = folder;
+            item.fn = fn;
+
+            if (count < max_out)
+            {
+                out[count++] = item;
+            }
+            else
+            {
+                /* Replace the newest kept entry when this candidate is
+                 * older, so the batch is always the next frames in order. */
+                int newest = 0;
+                for (int i = 1; i < count; i++)
+                {
+                    if (stacker_frame_is_newer(&out[i], &out[newest]))
+                        newest = i;
+                }
+                if (stacker_frame_is_newer(&out[newest], &item))
+                    out[newest] = item;
+            }
+        }
+        while (FIO_FindNextEx(subdir, &sub) == 0);
+
+        FIO_FindClose(subdir);
+
+        if (stacker_shutdown)
+            break;
+    }
+    while (FIO_FindNextEx(dirent, &file) == 0);
+
+    FIO_FindClose(dirent);
+
+    if (count <= 0)
+        return 0;
+
+    /* Sort oldest first. */
+    for (int i = 1; i < count; i++)
+    {
+        stacker_frame_t v = out[i];
+        int j = i - 1;
+
+        while (j >= 0 && stacker_frame_is_newer(&out[j], &v))
+        {
+            out[j + 1] = out[j];
+            j--;
+        }
+
+        out[j + 1] = v;
+    }
+
+    return count;
+}
