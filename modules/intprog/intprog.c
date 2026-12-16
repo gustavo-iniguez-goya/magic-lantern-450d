@@ -65,7 +65,7 @@ CONFIG_INT("intprog.log", ip_log, 0);
  * 0      keep the display on
  * 1..3   dim after 10/30/60 s without input
  * 4..6   turn the display off after 10/30/60 s without input */
-static CONFIG_INT("intprog.display", ip_display_mode, 0);
+static CONFIG_INT("intprog.display", ip_display_mode, SCREEN_ON);
 
 /* Palette indices; see the IP_COL_* enum in intprog.h. */
 CONFIG_INT("intprog.color.bg",     ip_color_bg,     IP_COL_BLACK);

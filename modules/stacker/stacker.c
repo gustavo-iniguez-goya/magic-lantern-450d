@@ -2347,7 +2347,7 @@ static unsigned int stacker_deinit(void)
     stacker_shutdown = 1;
     stacker_request = 0;
 
-    for (int i = 0; i < 200 &&
+    for (int i = 0; i < STACKER_MAX_FRAMES &&
          (stacker_poll_alive || stacker_worker_alive ||
           stacker_live_worker_alive); i++)
         msleep(50);
