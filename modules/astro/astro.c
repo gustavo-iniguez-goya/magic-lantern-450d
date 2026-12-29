@@ -165,14 +165,14 @@ static void starfocus_draw(void)
 
 	int y = starfocus_posy;
     if (focus_valid)
-        bmp_printf(fnt, 20, 370, "HFD: %d.%02d px   ", hfd / 100, hfd % 100);
+        bmp_printf(fnt, 20, y, "HFD: %d.%02d px   ", hfd / 100, hfd % 100);
     else
-        bmp_printf(fnt, 20, 370, "HFD: no star    ");
-    bmp_fill(COLOR_BG_DARK, 20, 392, 284, 14);
-    bmp_fill(COLOR_WHITE, 22, 394, hfd_bar, 10);
-    bmp_printf(fnt, 20, 408, "Max: %d   ", focus_star.maxpixel);
-    bmp_fill(COLOR_BG_DARK, 20, 430, 284, 14);
-    bmp_fill(COLOR_WHITE, 22, 432, br_bar, 10);
+        bmp_printf(fnt, 20, y, "HFD: no star    ");
+    bmp_fill(COLOR_BG_DARK, 20, y + 22, 284, 14);
+    bmp_fill(COLOR_WHITE, 22, y + 22, hfd_bar, 10);
+    bmp_printf(fnt, 20, y + 38, "Max: %d   ", focus_star.maxpixel);
+    bmp_fill(COLOR_BG_DARK, 20, y + 60, 284, 14);
+    bmp_fill(COLOR_WHITE, 22, y + 62, br_bar, 10);
 }
 
 static void starfocus_task()
