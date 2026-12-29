@@ -29,6 +29,7 @@ static CONFIG_INT("polalign.enabled", polal_enabled, 0);
 static CONFIG_INT("polalign.hemisphere", polal_hemisphere, 0);
 static CONFIG_INT("polalign.tutorial", polal_tutorial, 1);
 static CONFIG_INT("color.scheme", color_scheme, 0);
+static CONFIG_INT("starfocus.posy", starfocus_posy, 3);			   /* y position of astro menu overlay */
 
 static volatile int starfocus_running = 0;
 static volatile int polalign_running = 0;
@@ -162,6 +163,7 @@ static void starfocus_draw(void)
     int br_bar = COERCE(focus_star.maxpixel * 280 / 255, 1, 280);
     int fnt = FONT(SHADOW_FONT(FONT_MED), COLOR_WHITE, COLOR_GRAY(10));
 
+	int y = starfocus_posy;
     if (focus_valid)
         bmp_printf(fnt, 20, 370, "HFD: %d.%02d px   ", hfd / 100, hfd % 100);
     else
@@ -912,6 +914,11 @@ static void bgrlevel_adjust(void* priv, int delta)
     starfocus_bgrlevel = COERCE(starfocus_bgrlevel + delta * 5, 5, 70);
 }
 
+static void posy_adjust(void* priv, int delta)
+{
+    starfocus_posy = COERCE(starfocus_posy + delta * 5, 0, 400);
+}
+
 static MENU_UPDATE_FUNC(colorscheme_update)
 {
     color_scheme > 0 ? (bmp_color_scheme = 0) : (bmp_color_scheme = 4);
@@ -948,6 +955,15 @@ static struct menu_entry astro_menu[] = {
                 .unit = UNIT_PERCENT,
                 .help = "How many pixels are considered as background pixels (%).",
                 .help2 = "Background pixels are usually sky and noise pixels.",
+            },
+            {
+                .name = "Y position",
+                .priv = &starfocus_posy,
+                .select = posy_adjust,
+                .min = 0,
+                .max = 400,
+                .unit = UNIT_DEC,
+                .help = "Vertical position of the Star Focus overlay (px).",
             },
             MENU_EOL,
         },
@@ -1027,4 +1043,5 @@ MODULE_CONFIG(polal_enabled)
 MODULE_CONFIG(polal_hemisphere)
 MODULE_CONFIG(polal_tutorial)
 MODULE_CONFIG(color_scheme)
+MODULE_CONFIG(starfocus_posy)
 MODULE_CONFIGS_END()
